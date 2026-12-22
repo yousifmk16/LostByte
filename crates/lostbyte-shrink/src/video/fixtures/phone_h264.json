@@ -1,0 +1,35 @@
+{
+    "streams": [
+        {
+            "index": 0, "codec_name": "h264", "codec_type": "video",
+            "width": 1920, "height": 1080, "pix_fmt": "yuv420p",
+            "color_space": "bt709", "color_transfer": "bt709", "color_primaries": "bt709",
+            "r_frame_rate": "30/1", "avg_frame_rate": "30000/1001",
+            "duration": "60.060000", "bit_rate": "16000000", "bits_per_raw_sample": "8",
+            "disposition": { "default": 1, "attached_pic": 0 },
+            "tags": { "creation_time": "2024-05-01T10:00:00.000000Z", "language": "und", "handler_name": "VideoHandle" },
+            "side_data_list": [
+                { "side_data_type": "Display Matrix", "displaymatrix": "\n00000000: 0 65536 0\n", "rotation": -90 }
+            ]
+        },
+        {
+            "index": 1, "codec_name": "aac", "codec_type": "audio",
+            "sample_rate": "48000", "channels": 2, "channel_layout": "stereo",
+            "duration": "60.053333", "bit_rate": "192000",
+            "disposition": { "default": 1, "attached_pic": 0 },
+            "tags": { "creation_time": "2024-05-01T10:00:00.000000Z", "language": "und" }
+        }
+    ],
+    "chapters": [],
+    "format": {
+        "filename": "VID_20240501.mp4", "nb_streams": 2,
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "duration": "60.060000", "size": "121651200", "bit_rate": "16204000",
+        "tags": {
+            "major_brand": "isom", "minor_version": "131072", "compatible_brands": "isom3gp4",
+            "creation_time": "2024-05-01T10:00:00.000000Z",
+            "location": "+37.7749-122.4194/", "location-eng": "+37.7749-122.4194/",
+            "com.android.version": "14"
+        }
+    }
+}

@@ -1,0 +1,309 @@
+//! Runs a scan on a background thread and hands the result back to the UI thread.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use lostbyte_core::cache;
+use lostbyte_core::classify::Labels;
+use lostbyte_core::classify::store::{self, LabelTiming};
+use lostbyte_core::scan::{self, Progress, ScanError, Source, Timed};
+use lostbyte_core::tree::{NodeId, Tree};
+use rayon::prelude::*;
+
+/// Everything the UI needs from one finished scan.
+pub struct Outcome {
+    pub result: Result<Timed, ScanError>,
+    /// Bytes and file count per extension, largest first (computed off the UI thread).
+    pub breakdown: Vec<(String, u64, u64)>,
+    /// Main kind of every folder, by node id, for treemap colors (see `filetype::folder_kinds`).
+    pub kinds: Vec<u8>,
+    /// Time spent building the breakdown, for the spike's measurements.
+    pub breakdown_ms: f64,
+    /// Where the result came from, for the status bar: "updated from the change journal ...",
+    /// "last scan from ...", or why the cache was not used.
+    pub note: Option<String>,
+    /// Set when this is the saved result of an earlier scan shown at startup.
+    pub cached_at: Option<i64>,
+    /// Deep scan labels of the tree (made before the tree is shown, so no delete is ever
+    /// offered without them), and how long they took.
+    pub labels: Labels,
+    pub labels_timing: LabelTiming,
+    /// Total hidden bytes (precomputed off the UI thread).
+    pub hidden_bytes: u64,
+    /// Precomputed visible sizes per node when the tree contains hidden items.
+    pub visible_sizes: Option<Vec<u64>>,
+    /// Precomputed Biggest files lists for hidden off / hidden on.
+    pub biggest_visible: Vec<NodeId>,
+    pub biggest_all: Vec<NodeId>,
+}
+
+struct Derived {
+    breakdown: Vec<(String, u64, u64)>,
+    kinds: Vec<u8>,
+    breakdown_ms: f64,
+    labels: Labels,
+    labels_timing: LabelTiming,
+    hidden_bytes: u64,
+    visible_sizes: Option<Vec<u64>>,
+    biggest_visible: Vec<NodeId>,
+    biggest_all: Vec<NodeId>,
+}
+
+impl Default for Derived {
+    fn default() -> Self {
+        Derived {
+            breakdown: Vec::new(),
+            kinds: Vec::new(),
+            breakdown_ms: 0.0,
+            labels: Labels::default(),
+            labels_timing: LabelTiming { from_cache: false, ms: 0.0 },
+            hidden_bytes: 0,
+            visible_sizes: None,
+            biggest_visible: Vec::new(),
+            biggest_all: Vec::new(),
+        }
+    }
+}
+
+fn derive(tree: &Tree, path: &std::path::Path) -> Derived {
+    let t = Instant::now();
+    let ((breakdown, kinds), ((labels, labels_timing), (hidden_bytes, visible_sizes, biggest_visible, biggest_all))) =
+        rayon::join(
+            || rayon::join(|| tree.extension_breakdown(), || crate::filetype::folder_kinds(tree)),
+            || {
+                rayon::join(
+                    || store::label_with_cache(tree, path, &cache::default_dir()),
+                    || {
+                        let (hidden_files, hidden_bytes) = tree.hidden_total();
+                        let (visible_sizes, (biggest_visible, biggest_all)) = rayon::join(
+                            || (hidden_files > 0).then(|| lostbyte_core::treemap::visible_sizes(tree, tree.root())),
+                            || {
+                                rayon::join(
+                                    || crate::finder::biggest_files(tree, crate::finder::BIGGEST, false),
+                                    || crate::finder::biggest_files(tree, crate::finder::BIGGEST, true),
+                                )
+                            },
+                        );
+                        (hidden_bytes, visible_sizes, biggest_visible, biggest_all)
+                    },
+                )
+            },
+        );
+    let breakdown_ms = t.elapsed().as_secs_f64() * 1000.0;
+    Derived {
+        breakdown,
+        kinds,
+        breakdown_ms,
+        labels,
+        labels_timing,
+        hidden_bytes,
+        visible_sizes,
+        biggest_visible,
+        biggest_all,
+    }
+}
+
+/// The text typed in the scan picker with "All drives" swapped for the drive roots
+/// (read here, on the scan's own thread, so the UI never waits for a slow drive).
+fn expand(path: &std::path::Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    PathBuf::from(crate::places::expand(&text, || {
+        crate::places::all_drive_roots(&lostbyte_core::space::list_volumes().unwrap_or_default())
+    }))
+}
+
+/// The saved scan of `path`, its date and, for several places, the ones with no saved scan
+/// yet. Several places are shown as one tree (the same tree a scan of them makes), dated by
+/// the oldest.
+fn load_saved(path: &std::path::Path) -> Option<(lostbyte_core::scan::ScanResult, i64, Vec<PathBuf>)> {
+    let places = scan::split_places(&path.to_string_lossy());
+    if places.len() <= 1 {
+        return cache::load_result(path).ok().flatten().map(|(r, h)| (r, h.saved_at, Vec::new()));
+    }
+    let loaded: Vec<(PathBuf, Option<(lostbyte_core::scan::ScanResult, cache::CacheHeader)>)> = places
+        .into_par_iter()
+        .map(|p| {
+            let res = cache::load_result(&p).ok().flatten();
+            (p, res)
+        })
+        .collect();
+    let (mut saved, mut found, mut missing) = (Vec::new(), Vec::new(), Vec::new());
+    for (p, res) in loaded {
+        match res {
+            Some(s) => {
+                saved.push(s);
+                found.push(p);
+            }
+            None => missing.push(p),
+        }
+    }
+    if saved.len() == 1 {
+        return saved.pop().map(|(r, h)| (r, h.saved_at, missing));
+    }
+    let first = saved.first()?;
+    let (method, saved_at) = (first.0.method, saved.iter().map(|(_, h)| h.saved_at).min()?);
+    let skipped = saved.iter().map(|(r, _)| r.skipped).sum();
+    let label = found.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ");
+    let tree = lostbyte_core::tree::Tree::combine(&label, saved.into_iter().map(|(r, _)| r.tree).collect());
+    Some((lostbyte_core::scan::ScanResult { tree, method, skipped }, saved_at, missing))
+}
+
+/// A scan that is running.
+pub struct Running {
+    pub progress: Arc<Progress>,
+    pub started: Instant,
+}
+
+/// Starts scanning `path`. `deliver` runs on the scan thread when done; it must hand the
+/// outcome to the UI thread itself (the app uses `slint::invoke_from_event_loop`).
+pub fn spawn(
+    path: PathBuf,
+    deliver: impl FnOnce(Outcome) + Send + 'static,
+) -> std::io::Result<Running> {
+    let progress = Arc::new(Progress::default());
+    let p = progress.clone();
+    std::thread::Builder::new()
+        .name("lostbyte-scan".into())
+        .spawn(move || {
+            let path = expand(&path);
+            let places = scan::split_places(&path.to_string_lossy());
+            let scanned = if places.len() > 1 {
+                scan::scan_many_with_cache(&places, &p)
+            } else {
+                scan::scan_with_cache(&path, &p)
+            };
+            let (result, note) = match scanned {
+                Ok(c) => {
+                    let note = match (&c.source, c.cache_note) {
+                        (Source::Journal(st), _) => Some(format!(
+                            "updated from the change journal ({} changes)",
+                            lostbyte_core::format::count(st.records)
+                        )),
+                        (Source::FullScan, n) => n,
+                    };
+                    (Ok(c.timed), note)
+                }
+                Err(e) => (Err(e), None),
+            };
+            let d = match &result {
+                Ok(timed) => derive(&timed.result.tree, &path),
+                Err(_) => Derived::default(),
+            };
+            deliver(Outcome {
+                result,
+                breakdown: d.breakdown,
+                kinds: d.kinds,
+                breakdown_ms: d.breakdown_ms,
+                note,
+                cached_at: None,
+                labels: d.labels,
+                labels_timing: d.labels_timing,
+                hidden_bytes: d.hidden_bytes,
+                visible_sizes: d.visible_sizes,
+                biggest_visible: d.biggest_visible,
+                biggest_all: d.biggest_all,
+            });
+        })?;
+    Ok(Running {
+        progress,
+        started: Instant::now(),
+    })
+}
+
+/// Loads the saved result of the last scan of `path` on a background thread. `deliver` runs only
+/// when there is one; a missing or unreadable cache is silently ignored (a rescan replaces it).
+pub fn spawn_cached(
+    path: PathBuf,
+    deliver: impl FnOnce(Outcome) + Send + 'static,
+) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("lostbyte-cache".into())
+        .spawn(move || {
+            let path = expand(&path);
+            let Some((result, saved_at, missing)) = load_saved(&path) else {
+                return;
+            };
+            let note = (!missing.is_empty()).then(|| {
+                let names: Vec<String> = missing.iter().map(|p| p.display().to_string()).collect();
+                format!("not in the saved scan yet: {}", names.join(", "))
+            });
+            let d = derive(&result.tree, &path);
+            let result = Ok(Timed {
+                result,
+                elapsed: std::time::Duration::ZERO,
+                fast_scan_note: None,
+            });
+            deliver(Outcome {
+                result,
+                breakdown: d.breakdown,
+                kinds: d.kinds,
+                breakdown_ms: d.breakdown_ms,
+                note,
+                cached_at: Some(saved_at),
+                labels: d.labels,
+                labels_timing: d.labels_timing,
+                hidden_bytes: d.hidden_bytes,
+                visible_sizes: d.visible_sizes,
+                biggest_visible: d.biggest_visible,
+                biggest_all: d.biggest_all,
+            });
+        })?;
+    Ok(())
+}
+
+/// Quotes one argument for a Windows command line (CommandLineToArgvW rules), so that
+/// a path like `C:\` survives the elevated restart: backslashes before a quote are doubled.
+pub fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+                continue;
+            }
+            _ => {}
+        }
+        if c != '\\' {
+            out.extend(std::iter::repeat_n('\\', backslashes));
+            backslashes = 0;
+            out.push(c);
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quoting() {
+        assert_eq!(quote_windows_arg("C:\\"), "\"C:\\\\\"");
+        assert_eq!(quote_windows_arg("D:\\My Files"), "\"D:\\My Files\"");
+        assert_eq!(quote_windows_arg("a\\\\b"), "\"a\\\\b\"");
+        assert_eq!(quote_windows_arg("say \"hi\""), "\"say \\\"hi\\\"\"");
+    }
+
+    #[test]
+    fn scans_a_temp_folder_in_the_background() {
+        let dir = std::env::temp_dir().join(format!("lostbyte-app-scan-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.mp4"), vec![0u8; 4000]).unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), vec![0u8; 100]).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        spawn(dir.clone(), move |o| tx.send(o).unwrap()).unwrap();
+        let outcome = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        let timed = outcome.result.unwrap();
+        assert_eq!(timed.result.tree.node(timed.result.tree.root()).size, 4100);
+        assert_eq!(outcome.breakdown[0].0, "mp4");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

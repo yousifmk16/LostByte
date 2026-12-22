@@ -1,0 +1,274 @@
+//! The Analyze page's two file lists for multi-selection and the right-click menu: the size
+//! tree (keys are node ids; the focused row stays the tree's main selection, which drives the
+//! treemap and the action bar) and Biggest files.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use lostbyte_core::format;
+use lostbyte_core::tree::NodeId;
+use slint::{ComponentHandle, Model, VecModel, Weak};
+
+use crate::lists::{self, Extra, FileList, Item};
+use crate::selection::Selection;
+use crate::{AppWindow, FileItem, Shared};
+
+fn item_of(app: &Shared, id: NodeId) -> Option<Item> {
+    let a = app.borrow();
+    let tree = a.tree.as_ref()?;
+    if id as usize >= tree.len() {
+        return None;
+    }
+    let n = tree.node(id);
+    Some(Item { key: u64::from(id), path: tree.path_buf(id), size: n.size, is_dir: n.is_dir })
+}
+
+fn norm_path(p: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(p.to_string_lossy().replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_path_buf()
+    }
+}
+
+fn top_items(items: &[Item]) -> Vec<&Item> {
+    let norms: Vec<std::path::PathBuf> = items.iter().map(|i| norm_path(&i.path)).collect();
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (idx, it) in items.iter().enumerate() {
+        let p = &norms[idx];
+        let nested = items
+            .iter()
+            .enumerate()
+            .any(|(j, other)| j != idx && other.is_dir && norms[j] != *p && p.starts_with(&norms[j]));
+        if !nested && seen.insert(p.clone()) {
+            out.push(it);
+        }
+    }
+    out
+}
+
+fn recycle_extra(items: &[Item], root: Option<u64>) -> Vec<Extra> {
+    if items.iter().any(|i| Some(i.key) == root) {
+        return Vec::new();
+    }
+    let top = top_items(items);
+    let size: u64 = top.iter().map(|i| i.size).sum();
+    vec![Extra {
+        id: "recycle",
+        label: if crate::settings::current().confirm_before_delete { "Move to Recycle Bin…".into() } else { "Move to Recycle Bin".into() },
+        detail: format!("{} · put back from the bin", format::bytes(size)),
+        danger: true,
+    }]
+}
+
+/// Moves `items` (tree nodes) to the Recycle Bin after the usual confirmation, with the Deep
+/// scan warning of the most sensitive one.
+pub fn recycle(app: &Shared, items: &[Item]) {
+    let (picked, warning) = {
+        let a = app.borrow();
+        let Some(tree) = a.tree.as_ref() else { return };
+        let top = top_items(items);
+        let ids: Vec<NodeId> = top.iter().filter_map(|i| NodeId::try_from(i.key).ok()).filter(|&id| id != tree.root()).collect();
+        let warnings: Vec<_> = ids.iter().filter_map(|&id| crate::deep_scan::warning(tree, &a.labels, id)).collect();
+        let warning = warnings.iter().find(|w| w.danger).or(warnings.first()).cloned();
+        let picked: Vec<_> = ids
+            .iter()
+            .map(|&id| {
+                let n = tree.node(id);
+                (tree.path_buf(id), n.size, n.modified, n.is_dir)
+            })
+            .collect();
+        (picked, warning)
+    };
+    match picked.len() {
+        0 => {}
+        1 => {
+            let (path, size, modified, is_dir) = picked.into_iter().next().unwrap_or_default();
+            crate::temp_files_view::request_trash(path, size, modified, is_dir, warning);
+        }
+        _ => crate::temp_files_view::request_trash_many(picked, warning),
+    }
+}
+
+pub struct TreeList {
+    pub app: Shared,
+    pub ui: Weak<AppWindow>,
+}
+
+impl FileList for TreeList {
+    fn keys(&self) -> Vec<u64> {
+        let model = self.app.borrow().model.clone();
+        model.ids().into_iter().map(u64::from).collect()
+    }
+
+    fn item(&self, row: usize) -> Option<Item> {
+        let id = self.app.borrow().model.entry(row)?.id;
+        item_of(&self.app, id)
+    }
+
+    fn show(&self, sel: &Selection<u64>) {
+        let model = self.app.borrow().model.clone();
+        let marked: HashSet<NodeId> = sel.keys().filter_map(|&k| NodeId::try_from(k).ok()).collect();
+        let focus = sel.focus().and_then(|&k| NodeId::try_from(k).ok());
+        model.set_marked(marked);
+        if focus.is_some() || sel.is_empty() {
+            model.select(focus);
+        }
+        if let Some(ui) = self.ui.upgrade() {
+            ui.set_tree_multi(sel.len() > 1);
+            crate::analyze_actions::show_selection(&ui, &self.app);
+        }
+    }
+
+    fn clicked(&self, row: usize) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.invoke_row_clicked(row as i32);
+        }
+    }
+
+    fn scroll_to(&self, row: usize) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.invoke_scroll_to_row(row as i32);
+        }
+    }
+
+    fn browse_all(&self) -> bool {
+        false
+    }
+
+    fn can_shrink(&self) -> bool {
+        true
+    }
+
+    fn shrink_files(&self, items: &[Item]) -> Vec<(std::path::PathBuf, u64)> {
+        let a = self.app.borrow();
+        let Some(tree) = a.tree.as_ref() else { return Vec::new() };
+        let labelled = a.labels.fits(tree);
+        let top = top_items(items);
+        let mut out = Vec::new();
+        let mut stack: Vec<NodeId> = top.iter().filter_map(|i| NodeId::try_from(i.key).ok()).collect();
+        while let Some(id) = stack.pop() {
+            if id as usize >= tree.len() {
+                continue;
+            }
+            let n = tree.node(id);
+            if n.is_dir {
+                let lbl = if labelled { a.labels.label(tree, id) } else { lostbyte_core::classify::Label::Unknown };
+                if tree.with_name(id, crate::shrink_view::plan::skip_dir_anywhere)
+                    || lbl == lostbyte_core::classify::Label::Windows
+                    || lostbyte_core::classify::is_kept(lbl)
+                {
+                    continue;
+                }
+                stack.extend(tree.children(id));
+            } else {
+                let name = tree.name(id);
+                let lower = name.to_ascii_lowercase();
+                if lower.contains(".lostbyte-orig-") || lower.ends_with(".lostbyte-tmp") {
+                    continue;
+                }
+                if crate::shrink_view::modes::kind_of(std::path::Path::new(name.as_ref())).is_some() {
+                    out.push((tree.path_buf(id), n.size));
+                }
+            }
+        }
+        out
+    }
+
+    fn extras(&self, items: &[Item]) -> Vec<Extra> {
+        let root = self.app.borrow().tree.as_ref().map(|t| u64::from(t.root()));
+        recycle_extra(items, root)
+    }
+
+    fn run_extra(&self, id: &str, items: &[Item]) {
+        if id == "recycle" {
+            recycle(&self.app, items);
+        }
+    }
+
+    fn delete_id(&self) -> Option<&'static str> {
+        Some("recycle")
+    }
+}
+
+pub struct BiggestList {
+    pub app: Shared,
+    pub ui: Weak<AppWindow>,
+    pub model: Rc<VecModel<FileItem>>,
+}
+
+impl FileList for BiggestList {
+    fn keys(&self) -> Vec<u64> {
+        self.app.borrow().biggest.iter().map(|&id| u64::from(id)).collect()
+    }
+
+    fn item(&self, row: usize) -> Option<Item> {
+        let id = *self.app.borrow().biggest.get(row)?;
+        item_of(&self.app, id)
+    }
+
+    fn show(&self, sel: &Selection<u64>) {
+        let keys = self.keys();
+        for (i, k) in keys.iter().enumerate() {
+            if let Some(mut row) = self.model.row_data(i) {
+                let on = sel.contains(k);
+                if row.selected != on {
+                    row.selected = on;
+                    self.model.set_row_data(i, row);
+                }
+            }
+        }
+    }
+
+    fn clicked(&self, row: usize) {
+        if let Some(ui) = self.ui.upgrade() {
+            ui.invoke_biggest_clicked(row as i32);
+        }
+    }
+
+    fn can_shrink(&self) -> bool {
+        true
+    }
+
+    fn extras(&self, items: &[Item]) -> Vec<Extra> {
+        recycle_extra(items, None)
+    }
+
+    fn run_extra(&self, id: &str, items: &[Item]) {
+        if id == "recycle" {
+            recycle(&self.app, items);
+        }
+    }
+
+    fn delete_id(&self) -> Option<&'static str> {
+        Some("recycle")
+    }
+}
+
+pub fn register(ui: &AppWindow, app: &Shared, biggest: Rc<VecModel<FileItem>>) {
+    lists::register(lists::TREE, Rc::new(TreeList { app: app.clone(), ui: ui.as_weak() }));
+    lists::register(lists::BIGGEST, Rc::new(BiggestList { app: app.clone(), ui: ui.as_weak(), model: biggest }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn top_items_dedups_and_prunes_nested_case_insensitively() {
+        let items = vec![
+            Item { key: 1, path: PathBuf::from(r"C:\Photos"), size: 500, is_dir: true },
+            Item { key: 2, path: PathBuf::from(r"c:\photos\a.jpg"), size: 100, is_dir: false },
+            Item { key: 3, path: PathBuf::from(r"C:\PHOTOS"), size: 500, is_dir: true },
+            Item { key: 4, path: PathBuf::from(r"C:\Photos2\b.jpg"), size: 50, is_dir: false },
+        ];
+        let top = top_items(&items);
+        let keys: Vec<u64> = top.iter().map(|i| i.key).collect();
+        assert_eq!(keys, [1, 4]);
+    }
+}

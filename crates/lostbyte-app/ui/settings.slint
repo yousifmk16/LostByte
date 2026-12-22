@@ -1,0 +1,782 @@
+import { ScrollView, LineEdit } from "std-widgets.slint";
+import { Theme, ThemedButton, Card, Enter } from "theme.slint";
+
+export struct PaletteInfo {
+    id: string,
+    name: string,
+    dark: bool,
+    canvas: color,
+    surface: color,
+    panel: color,
+    line: color,
+    text: color,
+    muted: color,
+    accent: color,
+}
+
+export struct AccentInfo {
+    id: string,
+    name: string,
+    color: color,
+}
+
+export global Prefs {
+    in property <[PaletteInfo]> palettes;
+    in property <[AccentInfo]> accents;
+    in-out property <string> palette: "graphite";
+    in-out property <string> accent: "palette";
+    in-out property <int> motion: 0;
+    in-out property <float> animation-speed: 1;
+    in-out property <float> ui-scale: 1;
+    in-out property <int> density: 1;
+    in-out property <int> font: 0;
+    out property <string> font-family: font == 1 ? "Inter" : font == 2 ? "Geist" : font == 3 ? "IBM Plex Sans" : font == 4 ? "Figtree" : font == 5 ? "Segoe UI Variable Text" : "Manrope";
+    in-out property <string> default-path;
+    in-out property <bool> start-with-last-scan: true;
+    in-out property <bool> remember-tab;
+    in-out property <int> treemap-style: 0;
+    in-out property <int> treemap-color: 0;
+    in-out property <bool> treemap-frames: true;
+    in-out property <bool> confirm-before-delete: true;
+    in-out property <bool> show-hidden: false;
+    // CPU use for shrinking, 1..100 percent of the PC: where each run starts (the Shrink
+    // page's slider changes it while a run goes).
+    in-out property <int> cpu-percent: 50;
+    in property <int> cpu-cores: 8;
+    out property <int> cpu-threads: max(1, round(cpu-cores * cpu-percent / 100));
+    // Shows manual CRF quality, encoding speed preset, and audio bitrate controls on Shrink.
+    in-out property <bool> shrink-expert: false;
+    // Analyze splits (shares; see Settings::split_top in Rust). Saved through changed().
+    in-out property <float> split-top: 0.8;
+    in-out property <float> split-tree: 0.66;
+    in-out property <float> split-side: 0.5;
+    in property <string> settings-path;
+    in property <string> save-note;
+    in property <string> memory-text;
+    in property <bool> explorer-menu;
+    in property <string> explorer-menu-note;
+    callback changed();
+    callback reset();
+    callback refresh-memory();
+    callback explorer-menu-toggled(bool);
+}
+
+export component Slider inherits Rectangle {
+    in-out property <float> value;
+    in property <float> minimum: 0;
+    in property <float> maximum: 1;
+    in property <float> step: 0.05;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback edited(float);
+
+    property <float> frac: clamp((value - minimum) / max(0.0001, maximum - minimum), 0, 1);
+    property <length> knob: 18px;
+
+    min-width: 160px;
+    height: 28px;
+    opacity: root.enabled ? 1 : 0.45;
+    accessible-role: slider;
+    accessible-label: accessible-name;
+    accessible-enabled: enabled;
+    accessible-value: round(value * 100) / 100;
+    accessible-value-minimum: minimum;
+    accessible-value-maximum: maximum;
+    accessible-value-step: step;
+    forward-focus: fs;
+
+    function set-from(x: length) {
+        root.value = clamp(minimum + (x - knob / 2) / max(1px, root.width - knob) * (maximum - minimum), minimum, maximum);
+        root.edited(root.value);
+    }
+    function nudge(d: float) {
+        root.value = clamp(root.value + d, minimum, maximum);
+        root.edited(root.value);
+    }
+
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        width: root.frac * (parent.width - root.knob) + root.knob / 2;
+        border-radius: 2px;
+        background: @linear-gradient(90deg, Theme.accent 0%, Theme.accent-2 100%);
+    }
+    Rectangle {
+        x: root.frac * (parent.width - root.knob);
+        y: (parent.height - root.knob) / 2;
+        width: root.knob;
+        height: root.knob;
+        border-radius: root.knob / 2;
+        background: Theme.c.panel;
+        border-width: 1px;
+        border-color: Theme.control-border;
+        Rectangle {
+            width: ta.pressed ? 8px : ta.has-hover || fs.has-focus ? 12px : 10px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: Theme.accent;
+            animate width { duration: Theme.anim-fast; easing: ease-out; }
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down) {
+                fs.focus();
+                root.set-from(self.mouse-x);
+            }
+        }
+        moved => {
+            if (self.pressed) { root.set-from(self.mouse-x); }
+        }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.nudge(-root.step); return accept; }
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) { root.nudge(root.step); return accept; }
+            if (e.text == Key.Home) { root.nudge(root.minimum - root.value); return accept; }
+            if (e.text == Key.End) { root.nudge(root.maximum - root.value); return accept; }
+            reject
+        }
+    }
+}
+
+export component Toggle inherits Rectangle {
+    in-out property <bool> checked;
+    in property <bool> enabled: true;
+    in property <string> accessible-name;
+    callback toggled(bool);
+    width: 40px;
+    height: 22px;
+    border-radius: 11px;
+    opacity: root.enabled ? 1 : 0.45;
+    background: checked ? @linear-gradient(90deg, Theme.accent 0%, Theme.accent-2 100%) : (ta.has-hover && root.enabled ? Theme.hover.mix(Theme.track, 0.5) : Theme.track);
+    border-width: checked ? 0px : 1px;
+    border-color: Theme.check-border.with-alpha(0.6);
+    accessible-role: switch;
+    accessible-label: accessible-name;
+    accessible-enabled: enabled;
+    accessible-checkable: true;
+    accessible-checked: checked;
+    accessible-action-default => { if (root.enabled) { root.flip(); } }
+    forward-focus: fs;
+
+    function flip() {
+        root.checked = !root.checked;
+        root.toggled(root.checked);
+    }
+
+    Rectangle {
+        width: ta.pressed ? 20px : 16px;
+        height: 16px;
+        y: 3px;
+        x: root.checked ? parent.width - self.width - 3px : 3px;
+        border-radius: 8px;
+        background: root.checked ? #ffffff : Theme.text-soft;
+        animate x, width { duration: Theme.anim-slow; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { fs.focus(); root.flip(); }
+    }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.flip(); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        visible: fs.has-focus;
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: 14px;
+        border-width: 2px;
+        border-color: Theme.focus;
+    }
+}
+
+export component Segmented inherits Rectangle {
+    in property <[string]> options;
+    in-out property <int> index;
+    in property <string> accessible-name;
+    callback picked(int);
+    property <length> seg-w: (self.width - 6px) / max(1, options.length);
+
+    min-width: options.length * 92px;
+    height: 34px;
+    border-radius: 10px;
+    background: Theme.c.surface;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    accessible-role: tab-list;
+    accessible-label: accessible-name;
+
+    Rectangle {
+        x: 3px + root.index * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: parent.height - 6px;
+        border-radius: 7px;
+        background: Theme.accent-fill;
+        border-width: 1px;
+        border-color: Theme.accent-ring;
+        animate x { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+    }
+    for opt[i] in root.options: Rectangle {
+        x: 3px + i * root.seg-w;
+        y: 3px;
+        width: root.seg-w;
+        height: parent.height - 6px;
+        border-radius: 7px;
+        accessible-role: tab;
+        accessible-label: opt;
+        accessible-item-selected: i == root.index;
+        accessible-action-default => { root.index = i; root.picked(i); }
+        seg-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { root.index = i; root.picked(i); }
+        }
+        Text {
+            text: opt;
+            color: i == root.index ? Theme.text : seg-ta.has-hover ? Theme.text-soft : Theme.text-muted;
+            font-weight: i == root.index ? 600 : 500;
+            font-size: Theme.font-body;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            animate color { duration: Theme.anim-fast; }
+        }
+    }
+}
+
+component SectionTitle inherits Text {
+    in property <string> title;
+    text: root.title.to-uppercase();
+    font-size: Theme.font-small;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: Theme.text-muted;
+}
+
+component Row inherits Rectangle {
+    in property <string> title;
+    in property <string> hint;
+    min-height: 52px;
+    HorizontalLayout {
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.title;
+                color: Theme.text;
+                font-size: Theme.font-body;
+                font-weight: 600;
+            }
+            if root.hint != "": Text {
+                text: root.hint;
+                color: Theme.text-muted;
+                font-size: Theme.font-small + 1px;
+                wrap: word-wrap;
+            }
+        }
+        HorizontalLayout {
+            alignment: end;
+            VerticalLayout {
+                alignment: center;
+                @children
+            }
+        }
+    }
+}
+
+component Divider inherits Rectangle {
+    height: 1px;
+    background: Theme.line;
+}
+
+component PaletteCard inherits Rectangle {
+    in property <PaletteInfo> info;
+    in property <bool> active;
+    callback picked();
+    width: 148px;
+    height: 112px;
+    border-radius: Theme.radius-large;
+    background: ta.has-hover ? Theme.hover : transparent;
+    accessible-role: radio-button;
+    accessible-label: info.name;
+    accessible-checked: active;
+    accessible-action-default => { root.picked(); }
+    animate background { duration: Theme.anim-fast; }
+
+    Rectangle {
+        x: 6px;
+        y: 6px;
+        width: parent.width - 12px;
+        height: 72px;
+        border-radius: 8px;
+        background: root.info.canvas;
+        border-width: root.active ? 2px : 1px;
+        border-color: root.active ? Theme.accent : Theme.line-strong;
+        clip: true;
+        animate border-color { duration: Theme.anim-fast; }
+        Rectangle {
+            x: 8px;
+            y: 8px;
+            width: parent.width - 16px;
+            height: 12px;
+            border-radius: 3px;
+            background: root.info.surface;
+        }
+        Rectangle {
+            x: 8px;
+            y: 26px;
+            width: (parent.width - 22px) * 0.6;
+            height: 38px;
+            border-radius: 4px;
+            background: root.info.panel;
+            border-width: 1px;
+            border-color: root.info.line;
+            Rectangle { x: 6px; y: 7px; width: parent.width * 0.6; height: 4px; border-radius: 2px; background: root.info.text; }
+            Rectangle { x: 6px; y: 16px; width: parent.width * 0.4; height: 4px; border-radius: 2px; background: root.info.muted; }
+            Rectangle { x: 6px; y: 26px; width: parent.width - 12px; height: 5px; border-radius: 2.5px; background: root.info.accent; }
+        }
+        Rectangle {
+            x: 14px + (parent.width - 22px) * 0.6;
+            y: 26px;
+            width: (parent.width - 22px) * 0.4 - 6px;
+            height: 38px;
+            border-radius: 4px;
+            background: root.info.accent.with-alpha(0.85);
+        }
+    }
+    Text {
+        x: 10px;
+        y: 84px;
+        text: root.info.name;
+        color: root.active ? Theme.text : Theme.text-soft;
+        font-weight: root.active ? 600 : 500;
+        font-size: Theme.font-body;
+    }
+    if root.active: Rectangle {
+        x: parent.width - 28px;
+        y: 84px;
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        background: Theme.accent;
+        Text {
+            text: "✓";
+            color: Theme.on-accent;
+            font-size: 11px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+component AccentDot inherits Rectangle {
+    in property <AccentInfo> info;
+    in property <bool> active;
+    in property <color> fallback;
+    callback picked();
+    width: 34px;
+    height: 34px;
+    border-radius: 17px;
+    border-width: active ? 2px : 0px;
+    border-color: Theme.text;
+    accessible-role: radio-button;
+    accessible-label: info.name;
+    accessible-checked: active;
+    accessible-action-default => { root.picked(); }
+    Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: ta.has-hover ? 26px : 24px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: root.info.id == "palette" ? @linear-gradient(135deg, root.fallback 0%, root.fallback 50%, Theme.text-faint 50%, Theme.text-faint 100%) : root.info.color;
+        animate width { duration: Theme.anim-fast; }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.picked(); }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    callback changed();
+    callback about();
+
+    ScrollView {
+        width: parent.width;
+        height: parent.height;
+        HorizontalLayout {
+            alignment: center;
+            padding: 24px;
+            VerticalLayout {
+                width: min(880px, root.width - 48px);
+                spacing: 18px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+                        Text {
+                            text: "Settings";
+                            font-size: Theme.font-heading + 6px;
+                            font-weight: 700;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: Prefs.save-note != "" ? Prefs.save-note : "Changes apply right away and are saved automatically.";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-body;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            text: "About LostByte";
+                            width: self.min-width;
+                            clicked => { root.about(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            text: "Reset to defaults";
+                            width: self.min-width;
+                            clicked => { Prefs.reset(); }
+                        }
+                    }
+                }
+
+                Enter { delay: 0ms; height: look-card.preferred-height;
+                    look-card := Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            SectionTitle { title: "Color palette"; }
+                            palette-wrap := Rectangle {
+                                property <int> per-row: max(1, floor(self.width / 152px));
+                                height: ceil(Prefs.palettes.length / self.per-row) * 116px;
+                                for p[i] in Prefs.palettes: PaletteCard {
+                                    x: mod(i, palette-wrap.per-row) * 152px;
+                                    y: floor(i / palette-wrap.per-row) * 116px;
+                                    info: p;
+                                    active: Prefs.palette == p.id;
+                                    picked => {
+                                        Prefs.palette = p.id;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Accent color";
+                                hint: "Buttons, selection, links and charts.";
+                                HorizontalLayout {
+                                    spacing: 4px;
+                                    for a in Prefs.accents: AccentDot {
+                                        info: a;
+                                        active: Prefs.accent == a.id;
+                                        fallback: Theme.accent;
+                                        picked => {
+                                            Prefs.accent = a.id;
+                                            Prefs.changed();
+                                        }
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Interface size";
+                                hint: "Scales the whole window: " + round(Prefs.ui-scale * 100) + "%. Applies after a restart.";
+                                Slider {
+                                    width: 240px;
+                                    minimum: 0.75;
+                                    maximum: 1.5;
+                                    step: 0.05;
+                                    accessible-name: "Interface size";
+                                    value: Prefs.ui-scale;
+                                    edited(v) => {
+                                        Prefs.ui-scale = round(v * 20) / 20;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Row {
+                                title: "Density";
+                                hint: "Row height in lists.";
+                                Segmented {
+                                    width: 320px;
+                                    options: ["Compact", "Comfortable", "Spacious"];
+                                    accessible-name: "Density";
+                                    index: Prefs.density;
+                                    picked(i) => {
+                                        Prefs.density = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Row {
+                                title: "Font";
+                                hint: "Used for all text in the window.";
+                                Segmented {
+                                    width: 540px;
+                                    options: ["Manrope", "Inter", "Geist", "IBM Plex", "Figtree", "Segoe UI"];
+                                    accessible-name: "Font";
+                                    index: Prefs.font;
+                                    picked(i) => {
+                                        Prefs.font = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Enter { delay: 50ms; height: card-2.preferred-height;
+                    card-2 := Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            SectionTitle { title: "Motion"; }
+                            Row {
+                                title: "Animations";
+                                hint: "Reduced keeps short fades; Off turns every transition off.";
+                                Segmented {
+                                    width: 320px;
+                                    options: ["Full", "Reduced", "Off"];
+                                    accessible-name: "Animations";
+                                    index: Prefs.motion;
+                                    picked(i) => {
+                                        Prefs.motion = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Animation speed";
+                                hint: round(Prefs.animation-speed * 100) / 100 + "×";
+                                Slider {
+                                    width: 240px;
+                                    minimum: 0.5;
+                                    maximum: 2;
+                                    step: 0.25;
+                                    accessible-name: "Animation speed";
+                                    value: Prefs.animation-speed;
+                                    edited(v) => {
+                                        Prefs.animation-speed = round(v * 4) / 4;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Enter { delay: 100ms; height: card-3.preferred-height;
+                    card-3 := Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            SectionTitle { title: "Scanning"; }
+                            Row {
+                                title: "Default drive or folder";
+                                hint: "Used when LostByte starts without a path. Empty means All drives (every drive on this PC).";
+                                LineEdit {
+                                    width: 260px;
+                                    placeholder-text: "All drives";
+                                    text: Prefs.default-path;
+                                    edited(t) => {
+                                        Prefs.default-path = t;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Show the last scan at startup";
+                                hint: "Opens instantly with the saved result, then you can rescan.";
+                                Toggle {
+                                    accessible-name: "Show the last scan at startup";
+                                    checked: Prefs.start-with-last-scan;
+                                    toggled(v) => {
+                                        Prefs.start-with-last-scan = v;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Reopen the last tab";
+                                Toggle {
+                                    accessible-name: "Reopen the last tab";
+                                    checked: Prefs.remember-tab;
+                                    toggled(v) => {
+                                        Prefs.remember-tab = v;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Enter { delay: 150ms; height: card-4.preferred-height;
+                    card-4 := Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            SectionTitle { title: "Treemap"; }
+                            Row {
+                                title: "Block style";
+                                Segmented {
+                                    width: 240px;
+                                    options: ["Cushion", "Flat"];
+                                    accessible-name: "Block style";
+                                    index: Prefs.treemap-style;
+                                    picked(i) => {
+                                        Prefs.treemap-style = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Color blocks by";
+                                hint: "Age: recent files bright, untouched files dim.";
+                                Segmented {
+                                    width: 240px;
+                                    options: ["File type", "Age"];
+                                    accessible-name: "Color blocks by";
+                                    index: Prefs.treemap-color;
+                                    picked(i) => {
+                                        Prefs.treemap-color = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Folder outlines";
+                                Toggle {
+                                    accessible-name: "Folder outlines";
+                                    checked: Prefs.treemap-frames;
+                                    toggled(v) => {
+                                        Prefs.treemap-frames = v;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Enter { delay: 200ms; height: card-5.preferred-height;
+                    card-5 := Card {
+                        VerticalLayout {
+                            padding: 20px;
+                            spacing: 12px;
+                            SectionTitle { title: "Safety and performance"; }
+                            Row {
+                                title: "Confirm before deleting or moving files";
+                                Toggle {
+                                    accessible-name: "Confirm before deleting or moving files";
+                                    checked: Prefs.confirm-before-delete;
+                                    toggled(v) => {
+                                        Prefs.confirm-before-delete = v;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "“Shrink with LostByte” in Explorer's right-click menu";
+                                hint: Prefs.explorer-menu-note != "" ? Prefs.explorer-menu-note : "For files and folders, just for you. On Windows 11 it is under Show more options.";
+                                Toggle {
+                                    accessible-name: "Shrink with LostByte in Explorer's right-click menu";
+                                    checked: Prefs.explorer-menu;
+                                    toggled(v) => { Prefs.explorer-menu-toggled(v); }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "CPU use for shrinking";
+                                hint: Prefs.cpu-percent + "% of the PC (about " + Prefs.cpu-threads + " of " + Prefs.cpu-cores + " threads, detected automatically for this PC), at low priority. "
+                                    + "Each shrink starts here; the slider on the Shrink page changes it while one runs.";
+                                Slider {
+                                    width: 240px;
+                                    minimum: 1;
+                                    maximum: 100;
+                                    step: 5;
+                                    accessible-name: "CPU use for shrinking, percent";
+                                    value: Prefs.cpu-percent;
+                                    edited(v) => {
+                                        Prefs.cpu-percent = clamp(round(v), 1, 100);
+                                        Prefs.changed();
+                                    }
+                                }
+
+                            }
+                            Divider { }
+                            Row {
+                                title: "Expert mode on Shrink page";
+                                hint: "Shows manual CRF quality, encoding speed preset, and audio bitrate controls in the Shrink options rail.";
+                                Toggle {
+                                    accessible-name: "Expert mode on Shrink page";
+                                    checked: Prefs.shrink-expert;
+                                    toggled(v) => {
+                                        Prefs.shrink-expert = v;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Memory in use";
+                                hint: Prefs.memory-text;
+                                ThemedButton {
+                                    text: "Refresh";
+                                    clicked => { Prefs.refresh-memory(); }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Text {
+                    text: "Settings file: " + Prefs.settings-path;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

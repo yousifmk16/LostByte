@@ -1,0 +1,295 @@
+// LostByte design tokens. Colors come from the palette Rust pushes into `Theme.c`
+// (src/settings/palette.rs); every surface is opaque (the glass backdrop was removed on purpose).
+
+export struct ThemeColors {
+    dark: bool,
+    canvas: color,
+    chrome: color,
+    surface: color,
+    panel: color,
+    control: color,
+    hover: color,
+    selected: color,
+    track: color,
+    line: color,
+    line-strong: color,
+    control-border: color,
+    check-border: color,
+    text: color,
+    text-soft: color,
+    text-muted: color,
+    text-faint: color,
+    accent: color,
+    accent-2: color,
+    accent-hover: color,
+    accent-pressed: color,
+    on-accent: color,
+    focus: color,
+    link: color,
+    link-hover: color,
+    saving: color,
+    ok: color,
+    warn: color,
+    danger: color,
+    tag-info-bg: color,
+    tag-ok-bg: color,
+    tag-ok-fg: color,
+    tag-danger-bg: color,
+    tag-danger-fg: color,
+    popover-border: color,
+}
+
+export global Theme {
+    in-out property <ThemeColors> c: {
+        dark: true,
+        canvas: #08090c,
+        chrome: #0a0b0f,
+        surface: #0d0e12,
+        panel: #111217,
+        control: #15161c,
+        hover: #24262b,
+        selected: #22324d,
+        track: #2a2c31,
+        line: #26282d,
+        line-strong: #2e3036,
+        control-border: #363941,
+        check-border: #87898d,
+        text: #e8e9ec,
+        text-soft: #c9cbd1,
+        text-muted: #b0b3ba,
+        text-faint: #9ea0a7,
+        accent: #7c8cff,
+        accent-2: #a78bfa,
+        accent-hover: #a3c7ff,
+        accent-pressed: #739fe6,
+        on-accent: #0b1220,
+        focus: #ffffff,
+        link: #a8c8ff,
+        link-hover: #d3e3ff,
+        saving: #cfe0ff,
+        ok: #7fd1a0,
+        warn: #e0a33a,
+        danger: #f08080,
+        tag-info-bg: #2a3a55,
+        tag-ok-bg: #1f3a2c,
+        tag-ok-fg: #b5ecc9,
+        tag-danger-bg: #3e2d30,
+        tag-danger-fg: #ecbabb,
+        popover-border: #3a3d45,
+    };
+    in-out property <image> app-icon;
+    in-out property <image> wordmark;
+    out property <float> wordmark-aspect: 4.2162;
+    in-out property <float> motion: 1;
+    in-out property <float> zoom: 1;
+    in-out property <length> row-height: 30px;
+    // A split handle is being dragged: layout animations stop so panes follow the mouse.
+    in-out property <bool> dragging;
+
+    out property <bool> dark: c.dark;
+    out property <bool> animate: motion > 0;
+
+    out property <color> window: c.canvas;
+    out property <color> canvas: c.canvas;
+    out property <color> chrome: c.chrome;
+    out property <color> surface: c.surface;
+    out property <color> panel: c.panel;
+    out property <color> card: c.panel;
+    out property <color> card-border: c.line;
+    out property <color> card-shadow: dark ? #00000048 : #1b1f2c1f;
+    out property <color> control: c.control;
+    out property <color> hover: c.hover;
+    out property <color> selected: c.selected;
+    out property <color> track: c.track;
+    out property <color> line: c.line;
+    out property <color> line-strong: c.line-strong;
+    out property <color> control-border: c.control-border;
+    out property <color> check-border: c.check-border;
+    out property <color> text: c.text;
+    out property <color> text-soft: c.text-soft;
+    out property <color> text-muted: c.text-muted;
+    out property <color> text-faint: c.text-faint;
+    out property <color> accent: c.accent;
+    out property <color> accent-2: c.accent-2;
+    out property <color> accent-hover: c.accent-hover;
+    // Soft fills and rings for the selected tab, segment and row.
+    out property <color> accent-fill: c.accent.with-alpha(dark ? 0.13 : 0.1);
+    out property <color> accent-ring: c.accent.with-alpha(dark ? 0.38 : 0.45);
+    out property <color> accent-pressed: c.accent-pressed;
+    out property <color> accent-soft: c.accent.with-alpha(dark ? 0.16 : 0.12);
+    out property <color> on-accent: c.on-accent;
+    out property <color> focus: c.focus;
+    out property <color> link: c.link;
+    out property <color> link-hover: c.link-hover;
+    out property <color> saving: c.saving;
+    out property <color> ok: c.ok;
+    out property <color> warn: c.warn;
+    out property <color> danger: c.danger;
+    out property <color> tag-info-bg: c.tag-info-bg;
+    out property <color> tag-ok-bg: c.tag-ok-bg;
+    out property <color> tag-ok-fg: c.tag-ok-fg;
+    out property <color> tag-danger-bg: c.tag-danger-bg;
+    out property <color> tag-danger-fg: c.tag-danger-fg;
+    out property <color> popover-border: c.popover-border;
+    out property <color> shadow: dark ? #00000080 : #0000002e;
+    out property <color> highlight: dark ? #ffffff0d : #ffffffb0;
+
+    out property <length> radius: 6px;
+    out property <length> radius-large: 8px;
+    out property <length> radius-card: 12px;
+    out property <length> font-small: 13px * zoom;
+    out property <length> font-body: 16px * zoom;
+    out property <length> font-title: 18px * zoom;
+    out property <length> font-large: 22px * zoom;
+    out property <length> font-heading: 24px * zoom;
+    out property <length> control-height: 36px;
+
+    out property <duration> anim-fast: 80ms * motion;
+    out property <duration> anim: 120ms * motion;
+    out property <duration> anim-slow: 140ms * motion;
+    // Entrances (popups, disclosures, row slides).
+    out property <duration> anim-enter: 140ms * motion;
+    // Highlights that glide (tabs, segments, the tree selection).
+    out property <duration> anim-glide: 140ms * motion;
+    // The CPU limit switch stretching into a slider.
+    out property <duration> anim-morph: 160ms * motion;
+    // Layout changes (split sizes): none while a handle is dragged.
+    out property <duration> anim-layout: dragging ? 0ms : 120ms * motion;
+}
+
+export component ThemedButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    in property <string> accessible-name: text;
+    callback clicked();
+
+    min-width: label.preferred-width + 30px;
+    height: Theme.control-height;
+    border-radius: Theme.radius + 1px;
+    border-width: 1px;
+    border-color: primary ? Theme.accent.mix(#ffffff, touch.has-hover && enabled ? 0.55 : 0.75).with-alpha(enabled ? 0.9 : 0.4)
+        : danger ? Theme.danger.with-alpha(touch.has-hover && enabled ? 0.6 : 0.35)
+        : touch.has-hover && enabled ? Theme.line-strong.mix(Theme.text, 0.75) : Theme.control-border;
+    background: !enabled ? (primary ? Theme.accent.with-alpha(0.4) : Theme.control)
+        : primary ? (touch.pressed ? @linear-gradient(180deg, Theme.accent-pressed 0%, Theme.accent-pressed 100%)
+            : touch.has-hover ? @linear-gradient(180deg, Theme.accent-hover 0%, Theme.accent 100%)
+            : @linear-gradient(180deg, Theme.accent.mix(#ffffff, 0.85) 0%, Theme.accent.mix(Theme.accent-pressed, 0.4) 100%))
+        : touch.pressed ? Theme.track
+        : touch.has-hover ? Theme.hover
+        : Theme.control;
+    animate border-color { duration: Theme.anim-fast; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: accessible-name;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (enabled) { root.clicked(); } }
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { fs.focus(); root.clicked(); }
+    }
+    label := Text {
+        y: (parent.height - self.height) / 2 + (touch.pressed ? 1px : 0px);
+        text: root.text;
+        color: !root.enabled ? Theme.text-faint : root.primary ? Theme.on-accent : root.danger ? Theme.danger : Theme.text;
+        font-size: Theme.font-body;
+        font-weight: root.primary ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    Rectangle {
+        visible: fs.has-focus;
+        x: -3px;
+        y: -3px;
+        width: parent.width + 6px;
+        height: parent.height + 6px;
+        border-radius: Theme.radius + 4px;
+        border-width: 2px;
+        border-color: Theme.focus;
+    }
+}
+
+export component ShareBar inherits Rectangle {
+    in property <float> share;
+    in property <color> fill: Theme.accent;
+    in property <length> thickness: 6px;
+    height: thickness;
+    border-radius: thickness / 2;
+    background: Theme.track;
+    clip: true;
+    Rectangle {
+        x: 0;
+        width: parent.width * clamp(root.share, 0, 1);
+        border-radius: root.thickness / 2;
+        background: root.fill;
+        animate width { duration: Theme.anim-slow; easing: ease-out-quart; }
+    }
+}
+
+// The card every page is built from: 1px subtle edge, 14px corners, and a faint highlight along
+// the top edge. Children fill it (put a layout inside).
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: Theme.radius-card;
+    border-width: 1px;
+    border-color: Theme.card-border;
+    Rectangle {
+        x: Theme.radius-card;
+        y: 1px;
+        width: max(0px, parent.width - 2 * Theme.radius-card);
+        height: 1px;
+        background: Theme.highlight;
+    }
+}
+
+// Lightweight y-only entrance slide (avoids offscreen opacity buffers on software renderers).
+export component Enter inherits Rectangle {
+    in property <length> lift: 8px;
+    in property <duration> delay: 0ms;
+    property <bool> shown;
+    init => { shown = true; }
+    Rectangle {
+        y: root.shown || Theme.motion == 0 ? 0px : root.lift;
+        width: parent.width;
+        height: parent.height;
+        animate y { duration: Theme.anim-enter; delay: root.delay; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+        @children
+    }
+}
+
+// Lightweight moving highlight sweep for progress that is running (clipped by the parent's shape).
+export component Stripes inherits Rectangle {
+    in property <bool> running: true;
+    clip: true;
+    if Theme.animate && root.running: Rectangle {
+        width: max(28px, parent.width * 0.25);
+        height: parent.height;
+        x: -self.width + mod(animation-tick(), 1200ms) / 1200ms * (parent.width + self.width);
+        border-radius: parent.height / 2;
+        background: #ffffff22;
+    }
+}
+
+export component Shimmer inherits Rectangle {
+    in property <length> radius: 4px;
+    border-radius: radius;
+    clip: true;
+    background: Theme.track;
+    if Theme.animate: Rectangle {
+        width: parent.width * 0.35;
+        height: parent.height;
+        x: -self.width + mod(animation-tick(), 1400ms) / 1400ms * (parent.width + self.width);
+        border-radius: root.radius;
+        background: Theme.highlight.with-alpha(Theme.dark ? 0.08 : 0.45);
+    }
+}

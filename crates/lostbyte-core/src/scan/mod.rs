@@ -1,0 +1,446 @@
+//! Scanners. [`scan`] picks the fastest one that works for a path:
+//! the MFT reader for the root of an NTFS drive when elevated, the folder walk otherwise.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::{Duration, Instant};
+
+use crate::cache::VolumeCache;
+use crate::tree::Tree;
+
+pub mod changes;
+pub mod mft;
+pub mod ntfs;
+pub mod records;
+#[cfg(windows)]
+pub mod usn;
+pub mod walk;
+
+/// Which scanner produced a result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Method {
+    /// Read the NTFS master file table directly (needs admin).
+    Mft,
+    /// Listed folders one by one.
+    Walk,
+}
+
+impl Method {
+    pub fn label(self) -> &'static str {
+        match self {
+            Method::Mft => "fast scan (MFT)",
+            Method::Walk => "folder walk",
+        }
+    }
+}
+
+/// Shared counters a UI can poll while a scan runs on another thread.
+#[derive(Debug, Default)]
+pub struct Progress {
+    /// Files and folders found so far.
+    pub found: AtomicU64,
+    /// Set by the UI to ask the scan to stop early. The MFT scanner checks it between chunks,
+    /// the folder walk before each folder; both then return an error.
+    pub cancel: AtomicBool,
+}
+
+#[derive(Debug)]
+pub struct ScanResult {
+    pub tree: Tree,
+    pub method: Method,
+    /// Folders or entries that could not be read (access denied and similar).
+    pub skipped: u64,
+}
+
+#[derive(Debug)]
+pub struct Timed {
+    pub result: ScanResult,
+    pub elapsed: Duration,
+    /// Why the fast scan was not used, if it was tried and failed.
+    pub fast_scan_note: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ScanError {
+    Io(String, std::io::Error),
+    NotADirectory(String),
+    Mft(String),
+    /// Stopped through [`Progress::cancel`].
+    Cancelled,
+}
+
+impl std::fmt::Display for ScanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ScanError::Io(p, e) => write!(f, "{p}: {e}"),
+            ScanError::NotADirectory(p) => write!(f, "{p} is not a folder"),
+            ScanError::Mft(e) => write!(f, "MFT scan failed: {e}"),
+            ScanError::Cancelled => write!(f, "scan cancelled"),
+        }
+    }
+}
+
+impl std::error::Error for ScanError {}
+
+/// Scans `path` with the best available method and times it.
+pub fn scan(path: &Path, progress: &Progress) -> Result<Timed, ScanError> {
+    let _running = RunningGuard::new();
+    let start = Instant::now();
+    #[allow(unused_mut)]
+    let mut fast_scan_note = None;
+
+    #[cfg(windows)]
+    if let Some(letter) = mft::drive_root_letter(path) {
+        if crate::elevation::is_elevated() {
+            match mft::scan(letter, progress) {
+                Ok(result) => return Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note }),
+                // A cancelled scan stops here instead of starting the slow walk.
+                Err(e) if progress.cancel.load(std::sync::atomic::Ordering::Relaxed) => return Err(e),
+                Err(e) => fast_scan_note = Some(e.to_string()),
+            }
+        } else {
+            fast_scan_note = Some("not running as administrator".into());
+        }
+    }
+
+    let result = walk::scan(path, progress)?;
+    Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note })
+}
+
+/// Where a [`scan_with_cache`] result came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A full scan (MFT or folder walk).
+    FullScan,
+    /// The cached scan, brought up to date from the USN change journal.
+    Journal(changes::ApplyStats),
+}
+
+/// The result of [`scan_with_cache`].
+#[derive(Debug)]
+pub struct CachedScan {
+    pub timed: Timed,
+    pub source: Source,
+    /// Why the journal was not used, or why the cache could not be read or saved.
+    pub cache_note: Option<String>,
+}
+
+/// Scans `path` using the cache in the default folder ([`crate::cache::default_dir`]):
+/// for an elevated NTFS drive root, the cached scan is updated from the USN journal when it
+/// can be (a second or less); otherwise a full [`scan`] runs. The result is saved for next time.
+///
+/// To show the last result right away at startup, call [`crate::cache::load_result`] first.
+pub fn scan_with_cache(path: &Path, progress: &Progress) -> Result<CachedScan, ScanError> {
+    scan_with_cache_in(path, progress, &crate::cache::default_dir())
+}
+
+/// Splits a place list typed as `C:\; D:\; \\server\share` into its paths.
+pub fn split_places(text: &str) -> Vec<PathBuf> {
+    text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+}
+
+/// Scans every path in `paths` (each with [`scan_with_cache`]) and shows them as one tree
+/// under a root labelled with the list. Places that fail are left out and named in the note;
+/// it fails only when none could be scanned.
+pub fn scan_many_with_cache(paths: &[PathBuf], progress: &Progress) -> Result<CachedScan, ScanError> {
+    scan_many_with_cache_in(paths, progress, &crate::cache::default_dir())
+}
+
+pub fn scan_many_with_cache_in(paths: &[PathBuf], progress: &Progress, cache_dir: &Path) -> Result<CachedScan, ScanError> {
+    let start = Instant::now();
+    if paths.len() <= 1 {
+        let Some(p) = paths.first() else {
+            return Err(ScanError::Cancelled);
+        };
+        let c = scan_with_cache_in(p, progress, cache_dir)?;
+        let tree = crate::tree::Tree::combine(&p.display().to_string(), vec![c.timed.result.tree]);
+        let timed = Timed {
+            result: ScanResult { tree, method: c.timed.result.method, skipped: c.timed.result.skipped },
+            elapsed: start.elapsed(),
+            fast_scan_note: c.timed.fast_scan_note,
+        };
+        return Ok(CachedScan { timed, source: c.source, cache_note: c.cache_note });
+    }
+
+    let results: Vec<Result<CachedScan, ScanError>> = std::thread::scope(|s| {
+        let handles: Vec<_> = paths
+            .iter()
+            .map(|p| s.spawn(move || scan_with_cache_in(p, progress, cache_dir)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err(ScanError::Mft("scan thread panicked".into()))))
+            .collect()
+    });
+
+    if progress.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(ScanError::Cancelled);
+    }
+
+    let mut trees = Vec::new();
+    let mut notes = Vec::new();
+    let mut skipped = 0;
+    let mut method = Method::Walk;
+    let mut last_err = None;
+    for (p, res) in paths.iter().zip(results) {
+        match res {
+            Ok(c) => {
+                if c.timed.result.method == Method::Mft {
+                    method = Method::Mft;
+                } else if trees.is_empty() {
+                    method = c.timed.result.method;
+                }
+                skipped += c.timed.result.skipped;
+                trees.push(c.timed.result.tree);
+            }
+            Err(ScanError::Cancelled) => return Err(ScanError::Cancelled),
+            Err(e) => {
+                notes.push(format!("{}: {e}", p.display()));
+                last_err = Some(e);
+            }
+        }
+    }
+    if trees.is_empty() {
+        return Err(last_err.unwrap_or(ScanError::Cancelled));
+    }
+    let label = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ");
+    let tree = crate::tree::Tree::combine(&label, trees);
+    let timed = Timed { result: ScanResult { tree, method, skipped }, elapsed: start.elapsed(), fast_scan_note: None };
+    Ok(CachedScan { timed, source: Source::FullScan, cache_note: (!notes.is_empty()).then(|| format!("not scanned: {}", notes.join("; "))) })
+}
+
+/// [`scan_with_cache`] with an explicit cache folder.
+/// True while any scan runs in this process, so background work can wait instead of competing for the disk.
+pub fn is_running() -> bool {
+    RUNNING.load(std::sync::atomic::Ordering::Relaxed) > 0
+}
+
+static RUNNING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+static CACHE_SAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
+    (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+/// Runs a cache save off the scan critical path. Call [`flush_cache_saves`] before reading back
+/// a cache written moments ago or when exiting the app.
+fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
+    {
+        let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+    }
+    let res = std::thread::Builder::new().name("lostbyte-cache-save".into()).spawn(move || {
+        job();
+        let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            CACHE_SAVES.1.notify_all();
+        }
+    });
+    if res.is_err() {
+        let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
+        *count -= 1;
+        if *count == 0 {
+            CACHE_SAVES.1.notify_all();
+        }
+    }
+}
+
+/// Blocks until every background cache save started by [`scan_with_cache`] has finished.
+pub fn flush_cache_saves() {
+    let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        count = CACHE_SAVES.1.wait(count).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+pub(crate) struct RunningGuard;
+
+impl RunningGuard {
+    pub(crate) fn new() -> Self {
+        RUNNING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        RunningGuard
+    }
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        RUNNING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub fn scan_with_cache_in(path: &Path, progress: &Progress, cache_dir: &Path) -> Result<CachedScan, ScanError> {
+    let _running = RunningGuard::new();
+    match walk::scan_pool() {
+        Some(pool) => pool.install(|| scan_with_cache_here(path, progress, cache_dir)),
+        None => scan_with_cache_here(path, progress, cache_dir),
+    }
+}
+
+fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> Result<CachedScan, ScanError> {
+    use std::sync::atomic::Ordering;
+    let start = Instant::now();
+    let mut notes: Vec<String> = Vec::new();
+
+    let cached = match VolumeCache::load(cache_dir, path) {
+        Ok(c) => c,
+        Err(e) => {
+            notes.push(e.to_string());
+            None
+        }
+    };
+
+    #[cfg(windows)]
+    if let (Some(letter), Some(mut cache)) = (mft::drive_root_letter(path), cached) {
+        match usn::rescan(letter, &mut cache, progress) {
+            Ok(usn::RescanOutcome::Updated(r)) => {
+                progress.found.store(r.result.tree.len() as u64, Ordering::Relaxed);
+                let dir = cache_dir.to_path_buf();
+                spawn_cache_save(move || {
+                    let _ = cache.save(&dir);
+                });
+                let timed = Timed { result: r.result, elapsed: start.elapsed(), fast_scan_note: None };
+                return Ok(CachedScan { timed, source: Source::Journal(r.stats), cache_note: join(notes) });
+            }
+            Ok(usn::RescanOutcome::NeedsFullScan(why)) => notes.push(format!("full scan: {why}")),
+            Err(ScanError::Cancelled) => return Err(ScanError::Cancelled),
+            Err(e) => notes.push(format!("full scan: {e}")),
+        }
+    }
+    #[cfg(not(windows))]
+    drop(cached);
+
+    let timed = full_scan(path, progress, cache_dir, &mut notes)?;
+    let timed = Timed { elapsed: start.elapsed(), ..timed };
+    Ok(CachedScan { timed, source: Source::FullScan, cache_note: join(notes) })
+}
+
+/// Like [`scan`], saving the cache to `cache_dir`: for an MFT scan with the record numbers
+/// and the journal position taken before the scan started, saved before `into_built()` moves
+/// record names into the tree (halving peak RAM).
+fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec<String>) -> Result<Timed, ScanError> {
+    use std::sync::atomic::Ordering;
+    let start = Instant::now();
+    #[allow(unused_mut)]
+    let mut fast_scan_note = None;
+
+    #[cfg(windows)]
+    if let Some(letter) = mft::drive_root_letter(path) {
+        if crate::elevation::is_elevated() {
+            let journal = usn::current_position(letter).map_err(|e| notes.push(format!("no journal: {e}"))).ok();
+            match mft::scan_records(letter, progress) {
+                Ok(table) => {
+                    let root_rec = table.root();
+                    let skipped = table
+                        .iter()
+                        .filter(|&(n, r)| n != root_rec && (r.parent == n || table.get(r.parent).is_none()))
+                        .count() as u64;
+                    let cache = VolumeCache {
+                        header: crate::cache::CacheHeader {
+                            path: crate::cache::cache_key(path),
+                            volume_serial: usn::volume_serial(letter).unwrap_or(0),
+                            method: Method::Mft,
+                            saved_at: crate::cache::now(),
+                            journal,
+                            skipped,
+                        },
+                        table,
+                    };
+                    let built = cache.table.build();
+                    let result = ScanResult { tree: built.tree, method: Method::Mft, skipped: built.skipped };
+                    if !progress.cancel.load(Ordering::Relaxed) {
+                        let dir = cache_dir.to_path_buf();
+                        spawn_cache_save(move || {
+                            let _ = cache.save(&dir);
+                        });
+                    }
+                    return Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note });
+                }
+                Err(e) if progress.cancel.load(Ordering::Relaxed) => return Err(e),
+                Err(e) => fast_scan_note = Some(e.to_string()),
+            }
+        } else {
+            fast_scan_note = Some("not running as administrator".into());
+        }
+    }
+    let _ = &notes;
+
+    let result = walk::scan(path, progress)?;
+    if !progress.cancel.load(Ordering::Relaxed) {
+        let cache = VolumeCache::from_scan(path, &result);
+        if let Err(e) = cache.save(cache_dir) {
+            notes.push(e.to_string());
+        }
+    }
+    Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note })
+}
+
+fn join(notes: Vec<String>) -> Option<String> {
+    (!notes.is_empty()).then(|| notes.join("; "))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn scan_with_cache_saves_and_rescans() {
+        let dir = std::env::temp_dir().join(format!("lostbyte-swc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scanned = dir.join("data");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(scanned.join("a")).unwrap();
+        std::fs::write(scanned.join("a/one.bin"), [0u8; 300]).unwrap();
+
+        let first = scan_with_cache_in(&scanned, &Progress::default(), &cache_dir).unwrap();
+        assert_eq!(first.source, Source::FullScan);
+        assert_eq!(first.cache_note, None);
+        flush_cache_saves();
+        let (cached, header) = crate::cache::load_result_in(&cache_dir, &scanned).unwrap().unwrap();
+        assert_eq!(header.method, Method::Walk);
+        assert_eq!(cached.tree.node(cached.tree.root()).size, 300);
+
+        // A walk has no journal: the next call scans again and sees the change.
+        std::fs::write(scanned.join("two.bin"), [0u8; 50]).unwrap();
+        let second = scan_with_cache_in(&scanned, &Progress::default(), &cache_dir).unwrap();
+        let t = &second.timed.result.tree;
+        assert_eq!(t.node(t.root()).size, 350);
+        flush_cache_saves();
+        let (cached, _) = crate::cache::load_result_in(&cache_dir, &scanned).unwrap().unwrap();
+        assert_eq!(cached.tree.node(cached.tree.root()).size, 350);
+
+        // An unreadable cache is reported and replaced.
+        let file = VolumeCache::path_in(&cache_dir, &scanned);
+        std::fs::write(&file, b"garbage").unwrap();
+        let third = scan_with_cache_in(&scanned, &Progress::default(), &cache_dir).unwrap();
+        assert!(third.cache_note.unwrap().contains("unreadable"));
+        flush_cache_saves();
+        assert!(crate::cache::load_result_in(&cache_dir, &scanned).unwrap().is_some());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod many_tests {
+    use super::*;
+
+    #[test]
+    fn several_places_in_one_tree() {
+        let base = std::env::temp_dir().join(format!("lostbyte-many-{}", std::process::id()));
+        let (a, b, cache) = (base.join("a"), base.join("b"), base.join("cache"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("x.bin"), [0u8; 100]).unwrap();
+        std::fs::write(b.join("y.bin"), [0u8; 50]).unwrap();
+        let text = format!("{}; {} ;{}", a.display(), b.display(), base.join("missing").display());
+        let places = split_places(&text);
+        assert_eq!(places.len(), 3);
+        let r = scan_many_with_cache_in(&places, &Progress::default(), &cache).unwrap();
+        let t = &r.timed.result.tree;
+        assert!(t.virtual_root);
+        assert_eq!(t.node(t.root()).size, 150);
+        assert!(r.cache_note.unwrap().contains("missing"));
+        let first = t.children(t.root()).start;
+        assert_eq!(t.path_buf(t.children(first).start), a.join("x.bin"));
+        assert!(scan_many_with_cache_in(&[base.join("missing")], &Progress::default(), &cache).is_err());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

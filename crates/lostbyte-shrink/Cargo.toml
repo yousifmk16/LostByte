@@ -1,0 +1,50 @@
+[package]
+name = "lostbyte-shrink"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "LostByte shrink engine: the safe replace pipeline and one shrinker per file type."
+
+# pipeline (Windows-only: file times and attributes)
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    # queue: background thread priority for shrink workers
+    "Win32_System_Threading",
+    # cpu: Job Object CPU rate cap and suspending child processes
+    "Win32_System_JobObjects",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Security",
+] }
+
+[features]
+default = ["jpeg"]
+# image: JPEG shrinker via mozjpeg (needs a C compiler; nasm on Windows for SIMD)
+jpeg = ["dep:mozjpeg", "dep:mozjpeg-sys", "dep:libc"]
+
+[dev-dependencies]
+# image
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+tempfile = "3"
+
+[dependencies]
+# pipeline
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+fs4 = "1.1"
+trash = "5.2"
+# image
+oxipng = { version = "10.2", default-features = false, features = ["parallel"] }
+png = "0.18"
+mozjpeg = { version = "0.10.13", optional = true }
+mozjpeg-sys = { version = "2.2", optional = true }
+libc = { version = "0.2", optional = true }
+# video: FFmpeg runs as a child process; only uses serde/serde_json (listed under pipeline)
+# queue
+rayon = "1"
+crossbeam-channel = "0.5"
+# pdf: lopdf (MIT) parses and rewrites PDFs; qpdf runs as a sidecar exe
+lopdf = { version = "0.48", default-features = false }

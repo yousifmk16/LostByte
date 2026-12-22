@@ -1,0 +1,640 @@
+//! Windows temporary-file locations for the Temporary files page: where they are, how much they
+//! hold, and deleting their contents safely. No UI.
+//!
+//! Rules for every clean: only what is inside the folder goes, never the folder itself;
+//! links (symlinks, junctions, other reparse points) are left alone and never followed;
+//! files in use or locked are skipped; in the two temp folders anything changed in the last
+//! 24 hours is kept (installers may still need it). Files are deleted directly, not moved to
+//! the Recycle Bin: they are temporary by definition.
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
+
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+
+/// One of the locations: the temp folders, Recent and Prefetch, then the graphics shader
+/// caches Deep scan knows (shown only when the folder exists on this PC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Place {
+    UserTemp,
+    WindowsTemp,
+    Recent,
+    Prefetch,
+    NvidiaDx,
+    NvidiaDxLow,
+    NvidiaGl,
+    NvidiaNv,
+    NvidiaNvShared,
+    AmdDx,
+    AmdDxc,
+    AmdVk,
+    AmdGl,
+    IntelShader,
+    D3dShader,
+    SteamShader,
+}
+
+/// The note every shader cache gets.
+pub const SHADER_NOTE: &str = "Safe to delete; it rebuilds itself. Games may stutter on first launch while it does.";
+
+/// How long a temp file must be left untouched before it is deleted.
+pub const KEEP_NEWER_THAN: Duration = Duration::from_secs(24 * 3600);
+
+impl Place {
+    pub const ALL: [Place; 16] = [
+        Place::UserTemp,
+        Place::WindowsTemp,
+        Place::Recent,
+        Place::Prefetch,
+        Place::NvidiaDx,
+        Place::NvidiaDxLow,
+        Place::NvidiaGl,
+        Place::NvidiaNv,
+        Place::NvidiaNvShared,
+        Place::AmdDx,
+        Place::AmdDxc,
+        Place::AmdVk,
+        Place::AmdGl,
+        Place::IntelShader,
+        Place::D3dShader,
+        Place::SteamShader,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Place::UserTemp => "Your temporary files (%TEMP%)",
+            Place::WindowsTemp => "Windows temporary files",
+            Place::Recent => "Recent items",
+            Place::Prefetch => "Prefetch",
+            Place::NvidiaDx => "NVIDIA DirectX shader cache",
+            Place::NvidiaDxLow => "NVIDIA DirectX shader cache (LocalLow)",
+            Place::NvidiaGl => "NVIDIA OpenGL shader cache",
+            Place::NvidiaNv => "NVIDIA shader cache (NV_Cache)",
+            Place::NvidiaNvShared => "NVIDIA shader cache for all users",
+            Place::AmdDx => "AMD DirectX shader cache",
+            Place::AmdDxc => "AMD DirectX 12 shader cache",
+            Place::AmdVk => "AMD Vulkan shader cache",
+            Place::AmdGl => "AMD OpenGL shader cache",
+            Place::IntelShader => "Intel shader cache",
+            Place::D3dShader => "DirectX shader cache (Windows)",
+            Place::SteamShader => "Steam shader cache",
+        }
+    }
+
+    /// A graphics shader cache: shown only when its folder exists.
+    pub fn is_shader_cache(self) -> bool {
+        !matches!(self, Place::UserTemp | Place::WindowsTemp | Place::Recent | Place::Prefetch)
+    }
+
+    /// One line under the name.
+    pub fn note(self) -> &'static str {
+        match self {
+            Place::UserTemp => "Left behind by programs. Files changed in the last 24 hours are kept.",
+            Place::WindowsTemp => "Left behind by Windows and installers. Files changed in the last 24 hours are kept.",
+            Place::Recent => "Clearing this empties the recent-files lists and jump lists.",
+            Place::Prefetch => "Apps start slower for a while, until Windows rebuilds it.",
+            _ => SHADER_NOTE,
+        }
+    }
+
+    pub fn ticked_by_default(self) -> bool {
+        matches!(self, Place::UserTemp | Place::WindowsTemp)
+    }
+
+    /// Only an administrator can read or clean it.
+    pub fn needs_admin(self) -> bool {
+        matches!(self, Place::WindowsTemp | Place::Prefetch | Place::NvidiaNvShared)
+    }
+
+    /// Files changed more recently than this are kept.
+    pub fn keep_newer_than(self) -> Option<Duration> {
+        match self {
+            Place::UserTemp | Place::WindowsTemp => Some(KEEP_NEWER_THAN),
+            _ => None,
+        }
+    }
+}
+
+/// Where `place` is on this PC, from the Windows known-folder and temp-path APIs (with the
+/// environment as a fallback). `None` when it cannot be found or is not a safe folder to
+/// empty (see [`safe_to_empty`]).
+pub fn path_of(place: Place) -> Option<PathBuf> {
+    let p = match place {
+        Place::UserTemp => Some(std::env::temp_dir()),
+        Place::WindowsTemp => windows_dir().map(|w| w.join("Temp")),
+        Place::Prefetch => windows_dir().map(|w| w.join("Prefetch")),
+        Place::Recent => recent_dir(),
+        _ => return shader_cache_dir(place).filter(|p| p.is_dir() && safe_to_empty(p)),
+    }?;
+    safe_to_empty(&p).then_some(p)
+}
+
+/// Where a shader cache lives, from `%LOCALAPPDATA%`, `%ProgramData%` and Steam's folder.
+fn shader_cache_dir(place: Place) -> Option<PathBuf> {
+    let local = || std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let join = |base: Option<PathBuf>, parts: &[&str]| base.map(|b| parts.iter().fold(b, |p, x| p.join(x)));
+    match place {
+        Place::NvidiaDx => join(local(), &["NVIDIA", "DXCache"]),
+        Place::NvidiaDxLow => join(local().and_then(|l| l.parent().map(|p| p.join("LocalLow"))), &["NVIDIA", "DXCache"]),
+        Place::NvidiaGl => join(local(), &["NVIDIA", "GLCache"]),
+        Place::NvidiaNv => join(local(), &["NVIDIA Corporation", "NV_Cache"]),
+        Place::NvidiaNvShared => join(std::env::var_os("ProgramData").map(PathBuf::from), &["NVIDIA Corporation", "NV_Cache"]),
+        Place::AmdDx => join(local(), &["AMD", "DxCache"]),
+        Place::AmdDxc => join(local(), &["AMD", "DxcCache"]),
+        Place::AmdVk => join(local(), &["AMD", "VkCache"]),
+        Place::AmdGl => join(local(), &["AMD", "GLCache"]),
+        Place::IntelShader => join(local().and_then(|l| l.parent().map(|p| p.join("LocalLow"))), &["Intel", "ShaderCache"]),
+        Place::D3dShader => join(local(), &["D3DSCache"]),
+        Place::SteamShader => join(lostbyte_core::classify::installed::steam_dir(), &["steamapps", "shadercache"]),
+        Place::UserTemp | Place::WindowsTemp | Place::Recent | Place::Prefetch => None,
+    }
+}
+
+/// Refuses drive roots and very short paths, so a strange `TEMP=C:\` can never empty a drive.
+pub fn safe_to_empty(p: &Path) -> bool {
+    p.is_absolute() && p.components().filter(|c| matches!(c, Component::Normal(_))).count() >= 2
+}
+
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+    let mut raw: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `raw` receives a CoTaskMem string that is freed below on every path.
+    let hr = unsafe { SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw) };
+    let out = if hr >= 0 && !raw.is_null() {
+        // SAFETY: on success `raw` is a NUL-terminated UTF-16 string.
+        let len = (0..).take_while(|&i| unsafe { *raw.add(i) } != 0).count();
+        let wide = unsafe { std::slice::from_raw_parts(raw, len) };
+        Some(PathBuf::from(std::ffi::OsString::from_wide(wide)))
+    } else {
+        None
+    };
+    // SAFETY: freeing null is allowed.
+    unsafe { CoTaskMemFree(raw as *const _) };
+    out.filter(|p| p.is_absolute())
+}
+
+#[cfg(windows)]
+fn windows_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Windows)
+        .or_else(|| std::env::var_os("SystemRoot").map(PathBuf::from))
+}
+
+#[cfg(windows)]
+fn recent_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Recent).or_else(|| {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Microsoft").join("Windows").join("Recent"))
+    })
+}
+
+#[cfg(not(windows))]
+fn windows_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(not(windows))]
+fn recent_dir() -> Option<PathBuf> {
+    None
+}
+
+/// A symlink, junction or other reparse point: never followed, never deleted.
+fn is_link(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_recent(meta: &fs::Metadata, keep: Option<Duration>, now: SystemTime) -> bool {
+    let Some(keep) = keep else { return false };
+    match meta.modified() {
+        // A time in the future counts as recent too.
+        Ok(t) => now.duration_since(t).map_or(true, |age| age < keep),
+        Err(_) => false,
+    }
+}
+
+/// What a folder holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Stats {
+    pub files: u64,
+    pub bytes: u64,
+    /// Files kept because they changed recently (included in `files` / `bytes`).
+    pub recent_files: u64,
+    pub recent_bytes: u64,
+}
+
+impl Stats {
+    /// What a clean could free at most.
+    pub fn removable_bytes(&self) -> u64 {
+        self.bytes.saturating_sub(self.recent_bytes)
+    }
+}
+
+/// Counts the files under `dir` (links are not followed). Fails when `dir` itself cannot be
+/// read, for example without administrator rights.
+pub fn measure(dir: &Path, keep: Option<Duration>, now: SystemTime) -> io::Result<Stats> {
+    measure_dir(dir, keep, now, true)
+}
+
+fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) -> io::Result<Stats> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if root => return Err(e),
+        Err(_) => return Ok(Stats::default()),
+    };
+    let mut stats = Stats::default();
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if is_link(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            subdirs.push(entry.path());
+        } else {
+            stats.files += 1;
+            stats.bytes += meta.len();
+            if is_recent(&meta, keep, now) {
+                stats.recent_files += 1;
+                stats.recent_bytes += meta.len();
+            }
+        }
+    }
+    if subdirs.len() >= 2 {
+        let sub_stats: Vec<Stats> = subdirs
+            .par_iter()
+            .filter_map(|p| measure_dir(p, keep, now, false).ok())
+            .collect();
+        for s in sub_stats {
+            stats.files += s.files;
+            stats.bytes += s.bytes;
+            stats.recent_files += s.recent_files;
+            stats.recent_bytes += s.recent_bytes;
+        }
+    } else {
+        for p in subdirs {
+            if let Ok(s) = measure_dir(&p, keep, now, false) {
+                stats.files += s.files;
+                stats.bytes += s.bytes;
+                stats.recent_files += s.recent_files;
+                stats.recent_bytes += s.recent_bytes;
+            }
+        }
+    }
+    Ok(stats)
+}
+
+/// What a clean did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Report {
+    pub freed: u64,
+    pub deleted: u64,
+    /// Files that could not be deleted (in use, locked or no permission).
+    pub in_use: u64,
+    /// Files kept because they changed recently.
+    pub recent: u64,
+    /// Links left alone.
+    pub links: u64,
+}
+
+impl Report {
+    pub fn skipped(&self) -> u64 {
+        self.in_use + self.recent + self.links
+    }
+
+    pub fn add(&mut self, o: &Report) {
+        self.freed += o.freed;
+        self.deleted += o.deleted;
+        self.in_use += o.in_use;
+        self.recent += o.recent;
+        self.links += o.links;
+    }
+}
+
+/// Deletes what is inside `dir` under the rules in the module docs. `freed` is raised as
+/// bytes go; `cancel` stops between files. Fails only when `dir` cannot be read or is not a
+/// safe folder to empty.
+pub fn clean(
+    dir: &Path,
+    keep: Option<Duration>,
+    now: SystemTime,
+    cancel: &AtomicBool,
+    freed: &AtomicU64,
+) -> io::Result<Report> {
+    if !safe_to_empty(dir) {
+        return Err(io::Error::other(format!("{} is not a folder LostByte empties", dir.display())));
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    if is_link(&meta) || !meta.is_dir() {
+        return Err(io::Error::other(format!("{} is not a plain folder", dir.display())));
+    }
+    let mut report = Report::default();
+    clean_dir(dir, keep, now, cancel, freed, &mut report, true)?;
+    Ok(report)
+}
+
+fn clean_dir(
+    dir: &Path,
+    keep: Option<Duration>,
+    now: SystemTime,
+    cancel: &AtomicBool,
+    freed: &AtomicU64,
+    r: &mut Report,
+    root: bool,
+) -> io::Result<()> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if root => return Err(e),
+        Err(_) => {
+            r.in_use += 1;
+            return Ok(());
+        }
+    };
+    for entry in entries.flatten() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let path = entry.path();
+        // symlink_metadata: the entry itself, never what a link points to.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            r.in_use += 1;
+            continue;
+        };
+        if is_link(&meta) {
+            r.links += 1;
+            continue;
+        }
+        if meta.is_dir() {
+            clean_dir(&path, keep, now, cancel, freed, r, false)?;
+            // Only goes when empty; a folder still holding kept files stays.
+            let _ = fs::remove_dir(&path);
+            continue;
+        }
+        if is_recent(&meta, keep, now) {
+            r.recent += 1;
+            continue;
+        }
+        if remove_file(&path, &meta).is_ok() {
+            r.deleted += 1;
+            r.freed += meta.len();
+            freed.fetch_add(meta.len(), Ordering::Relaxed);
+        } else {
+            r.in_use += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Deletes a file; a read-only one gets its flag cleared first.
+fn remove_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
+            let mut p = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            fs::set_permissions(path, p)?;
+            fs::remove_file(path)
+        }
+        other => other,
+    }
+}
+
+// ---------------------------------------------------------------- History log
+
+/// One temp clean, as listed in History (cannot be undone).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogEntry {
+    /// Unix seconds.
+    pub time: u64,
+    pub place: String,
+    pub path: String,
+    pub freed: u64,
+    pub deleted: u64,
+    pub skipped: u64,
+}
+
+/// The temp-clean log next to the change journal.
+pub fn log_path(journal: &Path) -> PathBuf {
+    journal.with_file_name("temp-cleanup.jsonl")
+}
+
+pub fn append_log(path: &Path, entry: &LogEntry) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut line = serde_json::to_vec(entry).map_err(io::Error::other)?;
+    line.push(b'\n');
+    let mut f = fs::OpenOptions::new().create(true).append(true).open(path)?;
+    f.write_all(&line)?;
+    f.sync_data()
+}
+
+/// Every logged clean, oldest first; unreadable lines are skipped.
+pub fn read_log(path: &Path) -> Vec<LogEntry> {
+    let Ok(f) = fs::File::open(path) else { return Vec::new() };
+    io::BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str(&l).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(p: &Path, len: usize) {
+        if let Some(d) = p.parent() {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(p, vec![7u8; len]).unwrap();
+    }
+
+    fn age(p: &Path, by: Duration) {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(SystemTime::now() - by).unwrap();
+    }
+
+    const OLD: Duration = Duration::from_secs(3 * 24 * 3600);
+
+    /// Makes a directory link (a junction on Windows, a symlink elsewhere). `false` if the
+    /// system refused.
+    fn dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn cleans_old_files_keeps_recent_and_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        let (a, b, c) = (dir.join("a.tmp"), dir.join("sub").join("b.log"), dir.join("fresh.msi"));
+        write(&a, 100);
+        write(&b, 50);
+        write(&c, 30);
+        age(&a, OLD);
+        age(&b, OLD);
+        let ro = dir.join("readonly.tmp");
+        write(&ro, 10);
+        age(&ro, OLD);
+        let mut p = fs::metadata(&ro).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&ro, p).unwrap();
+
+        let now = SystemTime::now();
+        let m = measure(&dir, Some(KEEP_NEWER_THAN), now).unwrap();
+        assert_eq!((m.files, m.bytes, m.recent_files, m.recent_bytes), (4, 190, 1, 30));
+        assert_eq!(m.removable_bytes(), 160);
+
+        let freed = AtomicU64::new(0);
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &freed).unwrap();
+        assert_eq!((r.deleted, r.freed, r.recent, r.in_use), (3, 160, 1, 0));
+        assert_eq!(freed.load(Ordering::Relaxed), 160);
+        assert!(dir.is_dir(), "the folder itself stays");
+        assert!(c.exists(), "recent file kept");
+        assert!(!a.exists() && !b.exists() && !ro.exists());
+        assert!(!dir.join("sub").exists(), "emptied subfolder removed");
+    }
+
+    #[test]
+    fn without_an_age_rule_everything_goes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Recent");
+        write(&dir.join("x.lnk"), 5);
+        write(&dir.join("AutomaticDestinations").join("y.automaticDestinations-ms"), 7);
+        let r = clean(&dir, None, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0)).unwrap();
+        assert_eq!((r.deleted, r.freed, r.recent), (2, 12, 0));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn links_are_not_followed_out_of_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        let outside = tmp.path().join("precious");
+        write(&outside.join("keep.doc"), 40);
+        age(&outside.join("keep.doc"), OLD);
+        fs::create_dir_all(&dir).unwrap();
+        if !dir_link(&dir.join("link"), &outside) {
+            eprintln!("skipped: could not create a directory link");
+            return;
+        }
+        let m = measure(&dir, Some(KEEP_NEWER_THAN), SystemTime::now()).unwrap();
+        assert_eq!(m.files, 0, "the link's target is not counted");
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0))
+            .unwrap();
+        assert_eq!((r.deleted, r.links), (0, 1));
+        assert!(outside.join("keep.doc").exists(), "nothing outside the folder is touched");
+        assert!(fs::symlink_metadata(dir.join("link")).is_ok(), "the link itself is left alone");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_files_are_skipped() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        let locked = dir.join("in-use.tmp");
+        let free = dir.join("free.tmp");
+        write(&locked, 20);
+        write(&free, 10);
+        age(&locked, OLD);
+        age(&free, OLD);
+        // No sharing: nobody else may read, write or delete it while this handle is open.
+        let handle = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0))
+            .unwrap();
+        assert_eq!((r.deleted, r.in_use, r.freed), (1, 1, 10));
+        assert_eq!(r.skipped(), 1);
+        drop(handle);
+        assert!(locked.exists());
+    }
+
+    #[test]
+    fn cancel_stops_between_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        write(&dir.join("a"), 1);
+        let r = clean(&dir, None, SystemTime::now(), &AtomicBool::new(true), &AtomicU64::new(0)).unwrap();
+        assert_eq!(r.deleted, 0);
+    }
+
+    #[test]
+    fn roots_and_links_are_refused() {
+        assert!(!safe_to_empty(Path::new(if cfg!(windows) { "C:\\" } else { "/" })));
+        assert!(!safe_to_empty(Path::new("relative\\Temp")));
+        let one = if cfg!(windows) { "C:\\Temp" } else { "/tmp" };
+        assert!(!safe_to_empty(Path::new(one)));
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(clean(Path::new(one), None, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0)).is_err());
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("linked");
+        if dir_link(&link, &real) {
+            assert!(clean(&link, None, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0)).is_err());
+        }
+        assert!(measure(&tmp.path().join("missing"), None, SystemTime::now()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn places_resolve_on_windows() {
+        let temp = path_of(Place::UserTemp).expect("temp");
+        assert!(temp.is_absolute());
+        let wt = path_of(Place::WindowsTemp).expect("windows temp");
+        assert!(wt.ends_with("Temp") && wt.parent().unwrap().join("System32").is_dir());
+        assert!(path_of(Place::Prefetch).unwrap().ends_with("Prefetch"));
+        let recent = path_of(Place::Recent).expect("recent");
+        assert!(recent.ends_with("Recent"), "{}", recent.display());
+        assert!(Place::ALL.iter().filter(|p| p.ticked_by_default()).count() == 2);
+        for p in Place::ALL.iter().filter(|p| p.is_shader_cache()) {
+            assert!(!p.ticked_by_default(), "{p:?} must start unticked");
+            assert_eq!(p.note(), SHADER_NOTE);
+            assert!(p.keep_newer_than().is_none());
+            if let Some(dir) = path_of(*p) {
+                assert!(dir.is_dir() && safe_to_empty(&dir), "{}", dir.display());
+            }
+        }
+        assert!(Place::WindowsTemp.needs_admin() && !Place::Recent.needs_admin());
+    }
+
+    #[test]
+    fn log_round_trips() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = log_path(&tmp.path().join("x").join("journal.jsonl"));
+        assert!(read_log(&path).is_empty());
+        let e = LogEntry { time: 5, place: "Prefetch".into(), path: "C:\\Windows\\Prefetch".into(), freed: 9, deleted: 2, skipped: 1 };
+        append_log(&path, &e).unwrap();
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"garbage\n").unwrap();
+        append_log(&path, &LogEntry { time: 6, ..e.clone() }).unwrap();
+        let back = read_log(&path);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0], e);
+    }
+}

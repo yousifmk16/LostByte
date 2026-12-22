@@ -1,0 +1,1972 @@
+// Shrink page: the plan (what to shrink, how much it saves, safety rules) and the running queue.
+// Rust side: src/shrink_view.rs. Talks to Rust only through the ShrinkState global.
+
+import { ScrollView, ListView, LineEdit } from "std-widgets.slint";
+import { Theme, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
+import { Check, LinkButton, Tag, Divider, PageHeader, CardTitle, EmptyHero, SkeletonRows, Icons24, Pills } from "widgets.slint";
+import { Slider, Toggle, Prefs } from "settings.slint";
+import { RowFill, RowTouch, ListKeys } from "lists.slint";
+
+// One codec card in the Iteration 3 Video Hero Deck (AV1, H.265, H.264).
+export struct VideoCodecCard {
+    codec: string,
+    tagline: string,
+    save: string,
+    fast-label: string,
+    slow-label: string,
+    fast-mode: int,
+    slow-mode: int,
+    available: bool,
+    note: string,
+}
+
+// One group row ("Videos", "Photos (JPEG)", ...).
+export struct ShrinkGroup {
+    title: string,
+    // 0 = visually lossless (info), 1 = lossless (ok), 2 = muted ("Coming later")
+    tag-kind: int,
+    tag: string,
+    detail: string,
+    // Why the group cannot run here (no FFmpeg, not Windows); shown in the warning color.
+    note: string,
+    presets: [string],
+    preset-index: int,
+    save: string,
+    from-to: string,
+    swatch: color,
+    checked: bool,
+    available: bool,
+    // Has a file list that can be opened.
+    expandable: bool,
+    expanded: bool,
+}
+
+// One file in an opened group.
+export struct ShrinkFile {
+    name: string,
+    folder: string,
+    meta: string,
+    size: string,
+    after: string,
+    saving: string,
+    // Plain-English loss/game/app/container disclosure shown under the filename.
+    warning: string,
+    // 0 = none, 1 = amber loss/game/app/container warning, 2 = muted already-compact note.
+    warn-kind: int,
+    checked: bool,
+    // Highlighted by the list selection.
+    selected: bool,
+}
+
+// One file of the running queue, for the progress view's list.
+export struct RunFile {
+    // Queue job id, for skip-file.
+    id: int,
+    name: string,
+    folder: string,
+    // 0 waiting (or stopped), 1 running, 2 done, 3 skipped, 4 failed, 5 cancelled
+    state: int,
+    // "Waiting", "42%", "Verifying", "Saved 120 MB", "Skipped", "Failed"
+    tag: string,
+    // Reason, note, "1.2 GB → 850 MB", "2.3× · 3 min left"
+    detail: string,
+    size: string,
+    swatch: color,
+    // A real percent is known (video encodes); otherwise a running file shows a busy bar.
+    has-percent: bool,
+    percent: float,
+    // Can be left out (waiting) or skipped (a running video encode).
+    can-skip: bool,
+    // Video encoded in segments: "12 of 40 segments kept"; empty otherwise.
+    kept: string,
+    // The same as numbers, for the segment strip (0 total = not encoded in segments).
+    seg-kept: int,
+    seg-total: int,
+    // "2.5× real time" for a video encode; empty otherwise.
+    speed: string,
+}
+
+// One kind of file in the run, for "In this run".
+export struct RunGroup {
+    title: string,
+    // "40 files · 12 done"
+    detail: string,
+    // "−3.1 GB" (saved so far), or "about −4 GB" before any is done
+    saved: string,
+    swatch: color,
+}
+
+export global ShrinkState {
+    // Badge on the Shrink tab, e.g. "71 GB"; empty hides it.
+    in property <string> badge;
+    // 0 = nothing scanned, 1 = scanning, 2 = estimating, 3 = plan ready
+    in property <int> phase;
+    in property <string> phase-text;
+    in property <string> drive;
+
+    // ---- Plan (left) ----
+    in property <[ShrinkGroup]> groups;
+    // Non-video groups (JPEG, PNG, PDF) shown in the compact Photos & Documents card.
+    in property <[ShrinkGroup]> media-groups;
+    in property <string> media-combined-save;
+    in property <string> total-saving;
+    in property <string> selected-summary;
+    // ---- Video Hero Deck (6 direct modes: 0=AV1 Fast, 1=AV1 Slow, 2=H.265 Fast, 3=H.265 Slow, 4=H.264 Fast, 5=H.264 Slow) ----
+    in property <int> video-mode: 1;
+    in property <[VideoCodecCard]> video-cards;
+    in property <string> video-count-text;
+    in property <string> video-save;
+    in property <string> video-time;
+    in property <bool> video-checked;
+    in property <bool> video-available;
+    in property <bool> video-expandable;
+    in property <bool> video-expanded;
+    in property <string> video-note;
+    // Files of the opened group, and the "Show all" link under them (empty hides it).
+    in property <[ShrinkFile]> files;
+    in property <string> more-files;
+
+    // ---- Plan (right) ----
+    in property <string> free-now;
+    in property <string> free-after;
+    in property <float> free-share;
+    in property <float> freed-share;
+    in property <[string]> checks;
+    in property <string> est-time;
+    in property <bool> gpu-available;
+    in property <bool> use-gpu;
+    in property <string> gpu-note;
+    in property <string> start-text: "Shrink";
+    in property <bool> can-start;
+    in property <string> hint;
+    // Why Start was refused (not enough free space...); empty hides it.
+    in property <string> start-error;
+
+    // ---- Progress view (shown instead of the plan while a run is on screen) ----
+    in property <bool> show-strip;
+    in property <bool> running;
+    in property <bool> paused;
+    // Live CPU use of the run, 0..100 percent of the PC (0 = paused); starts at the Settings default.
+    in-out property <int> cpu-percent: 50;
+    in property <string> run-label;
+    // "Shrinking 12 of 40 files", "Paused", "Finished: 38 files smaller"...
+    in property <string> run-title;
+    // Header chip: "Shrinking 12 / 40".
+    in property <string> chip-text;
+    in property <[RunGroup]> run-groups;
+    // Whole run: "12 of 40", "3.1 GB", "4 min 10 s", "about 10 min" (empty = not known yet).
+    in property <string> run-done;
+    in property <string> run-freed;
+    in property <string> run-elapsed;
+    in property <string> run-left;
+    in property <float> run-progress;
+    // "2 skipped · 1 failed"; empty hides it.
+    in property <string> run-issues;
+    // Files being worked on now (the first few), and a line under them ("Paused after the
+    // current file", "+ 6 more at once", the summary when finished).
+    in property <[RunFile]> current;
+    in property <string> current-note;
+    // Every file of the run, filtered by run-filter (0 all, 1 to do, 2 done, 3 problems).
+    in property <[RunFile]> run-files;
+    in property <[string]> run-filter-choices;
+    in property <int> run-filter;
+    in property <string> run-list-empty;
+    callback run-filter-chosen(int);
+    callback skip-file(int);
+    // Stop was pressed: the current files end now and what is left is saved for later.
+    in property <bool> stopping;
+    // The run on screen was stopped with files left (Resume continues it).
+    in property <bool> can-resume;
+    callback stop();
+    callback resume-stopped();
+
+    // A stopped run saved on disk: "Resume shrink run (28 of 40 files left)" (empty hides it).
+    in property <string> resume-text;
+    in property <string> resume-detail;
+    in property <string> discard-text: "Discard";
+    callback resume-saved();
+    callback discard-saved();
+
+    // "Stop on its own": 0 off, 1 after N more files, 2 at a time of day, 3 after X hours.
+    in property <[string]> auto-choices;
+    in property <int> auto-mode;
+    in property <int> auto-files: 3;
+    in property <int> auto-hours: 2;
+    in property <string> auto-time: "23:00";
+    // "Stops after 3 more files", "Stops at 23:00 (in 2 h 10 min)"
+    in property <string> auto-status;
+    callback auto-mode-chosen(int);
+    callback auto-files-edited(int);
+    callback auto-hours-edited(int);
+    callback auto-time-edited(string);
+
+    // ---- Options ----
+    in property <[string]> min-saving-choices;
+    in property <int> min-saving-index;
+    in property <[string]> vmaf-choices;
+    in property <int> vmaf-index;
+    in property <[string]> audio-choices;
+    in property <int> expert-crf: 28;
+    in property <int> expert-speed: 4;
+    in property <int> expert-audio: 1;
+    in property <bool> tight-disk;
+    in property <string> exclude-text;
+    in property <bool> options-locked;
+    // 0 = minimum saving, 1 = video quality check
+    callback option-chosen(int, int);
+    callback tight-toggled();
+    callback exclude-edited(string);
+    callback video-mode-chosen(int);
+    callback expert-crf-edited(int);
+    callback expert-speed-edited(int);
+    callback expert-audio-chosen(int);
+    callback go-settings();
+
+    callback group-toggled(int);
+    callback preset-chosen(int, int);
+    callback expand-toggled(int);
+    callback file-toggled(int);
+    callback more-files-clicked();
+    callback gpu-toggled();
+    callback start();
+    callback pause();
+    callback cpu-edited(int);
+    callback cancel();
+    callback dismiss();
+    callback go-analyze();
+    in property <bool> drop-hover;
+    in property <string> drop-note;
+    in property <bool> has-dropped;
+    in property <string> clear-dropped-text: "Clear";
+    callback pick-files();
+    callback pick-folder();
+    callback clear-dropped();
+}
+
+
+// One mode button ("Fast · 11m" or "Slow · 34m") inside a VideoCodecCard.
+component ModeButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> active;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 42px;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.active && root.enabled ? Theme.accent
+        : ta.has-hover && root.enabled ? Theme.line-strong.mix(Theme.text, 0.75)
+        : Theme.line;
+    background: root.active && root.enabled ? Theme.accent
+        : ta.pressed && root.enabled ? Theme.track
+        : ta.has-hover && root.enabled ? Theme.hover
+        : Theme.c.surface;
+    animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { fs.focus(); root.clicked(); }
+    }
+    Text {
+        text: root.text;
+        color: !root.enabled ? Theme.text-faint : root.active ? Theme.on-accent : Theme.text-soft;
+        font-size: Theme.font-small;
+        font-weight: root.active ? 600 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        visible: fs.has-focus;
+        x: -2px;
+        y: -2px;
+        width: parent.width + 4px;
+        height: parent.height + 4px;
+        border-radius: Theme.radius + 2px;
+        border-width: 2px;
+        border-color: Theme.focus;
+    }
+}
+
+// One side-by-side codec card (AV1, H.265, H.264) in the Video Hero Deck.
+component CodecOptionCard inherits Rectangle {
+    in property <VideoCodecCard> card;
+    in property <bool> group-live;
+    property <bool> fast-active: ShrinkState.video-mode == card.fast-mode;
+    property <bool> slow-active: ShrinkState.video-mode == card.slow-mode;
+    property <bool> selected: fast-active || slow-active;
+    property <bool> live: card.available && group-live;
+
+    border-radius: Theme.radius-large;
+    border-width: 1px;
+    border-color: root.selected && root.card.available ? Theme.accent : Theme.line;
+    background: root.selected && root.card.available ? Theme.selected.mix(Theme.control, 0.5) : Theme.c.surface;
+    opacity: root.card.available ? (root.group-live ? 1 : 0.72) : 0.55;
+    animate border-color, background { duration: Theme.anim-fast; }
+
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.card.codec;
+                    font-size: Theme.font-title;
+                    font-weight: 600;
+                    color: Theme.text;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: root.card.save;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    color: root.live ? Theme.saving : Theme.text-faint;
+                    horizontal-alignment: right;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                text: root.card.available ? root.card.tagline : root.card.note;
+                font-size: Theme.font-small;
+                color: root.card.available ? Theme.text-muted : Theme.warn;
+                overflow: elide;
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            ModeButton {
+                horizontal-stretch: 1;
+                text: root.card.fast-label;
+                active: root.fast-active;
+                enabled: root.live;
+                clicked => { ShrinkState.video-mode-chosen(root.card.fast-mode); }
+            }
+            ModeButton {
+                horizontal-stretch: 1;
+                text: root.card.slow-label;
+                active: root.slow-active;
+                enabled: root.live;
+                clicked => { ShrinkState.video-mode-chosen(root.card.slow-mode); }
+            }
+        }
+    }
+}
+
+component FileRow inherits Rectangle {
+    in property <ShrinkFile> file;
+    in property <int> index;
+    in property <bool> enabled;
+    callback focus-list();
+    height: root.file.warning != "" ? Theme.row-height + 18px : Theme.row-height;
+
+    RowFill {
+        selected: root.file.selected;
+        hovered: touch.has-hover;
+        pressed: touch.pressed;
+    }
+    touch := RowTouch {
+        list: 2;
+        index: root.index;
+        row-height: root.height;
+        focus-list => { root.focus-list(); }
+    }
+    HorizontalLayout {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        padding-left: 8px;
+        padding-right: 8px;
+        padding-top: root.file.warning != "" ? 4px : 0px;
+        padding-bottom: root.file.warning != "" ? 4px : 0px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Check {
+                checked: root.file.checked;
+                enabled: root.enabled;
+                label: root.file.folder == "" ? root.file.name : root.file.folder + "\\" + root.file.name;
+                toggled => { ShrinkState.file-toggled(root.index); }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.file.name;
+                    color: root.file.checked ? Theme.text : Theme.text-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                    min-width: 60px;
+                    max-width: root.width * 0.44;
+                }
+                Text {
+                    text: root.file.folder;
+                    color: Theme.text-faint;
+                    font-size: Theme.font-small + 1px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                }
+                Text {
+                    text: root.file.meta;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small + 1px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                }
+            }
+            if root.file.warning != "": Text {
+                text: (root.file.warn-kind == 1 ? "⚠ " : "") + root.file.warning;
+                color: root.file.warn-kind == 1 ? Theme.warn : Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+        }
+        Text {
+            width: 72px;
+            text: root.file.size;
+            color: Theme.text-muted;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 14px;
+            text: "→";
+            color: Theme.text-faint;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 72px;
+            text: root.file.after;
+            color: root.file.checked ? Theme.text-soft : Theme.text-faint;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+        Text {
+            width: 74px;
+            text: root.file.saving;
+            color: root.file.checked && root.file.saving != "~0 B" ? Theme.saving : Theme.text-faint;
+            font-weight: 600;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component ExpandedFilesDrawer inherits VerticalLayout {
+    in property <bool> enabled;
+    padding-left: 44px;
+    padding-right: 18px;
+    padding-bottom: 12px;
+    padding-top: 4px;
+    shrink-keys := ListKeys { list: 2; }
+    for f[j] in ShrinkState.files: FileRow {
+        file: f;
+        index: j;
+        enabled: root.enabled;
+        focus-list => { shrink-keys.focus(); }
+    }
+    if ShrinkState.more-files != "": HorizontalLayout {
+        padding-left: 8px;
+        padding-top: 6px;
+        alignment: start;
+        LinkButton {
+            text: ShrinkState.more-files;
+            clicked => { ShrinkState.more-files-clicked(); }
+        }
+    }
+}
+
+// Iteration 3: Videos top billing with 3 side-by-side Codec Cards (zero dropdowns).
+component VideoHeroCard inherits Card {
+    clip: true;
+    VerticalLayout {
+        padding: 22px;
+        spacing: 18px;
+
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: start;
+                padding-top: 3px;
+                Check {
+                    checked: ShrinkState.video-checked;
+                    enabled: ShrinkState.video-available;
+                    label: "Include Videos";
+                    toggled => { ShrinkState.group-toggled(0); }
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                padding-top: 6px;
+                Rectangle {
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 3px;
+                    background: ShrinkState.video-available ? #e2655f : #e2655f66;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 3px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Text {
+                        text: "Videos";
+                        font-size: Theme.font-title;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        text: ShrinkState.video-count-text;
+                        font-size: Theme.font-small;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    if ShrinkState.video-expandable: VerticalLayout {
+                        alignment: center;
+                        LinkButton {
+                            text: ShrinkState.video-expanded ? "Hide files" : "Show files";
+                            clicked => { ShrinkState.expand-toggled(0); }
+                        }
+                    }
+                }
+                Text {
+                    text: ShrinkState.video-note != "" ? ShrinkState.video-note : "Pick a codec and speed directly — zero dropdown menus.";
+                    font-size: Theme.font-small;
+                    color: ShrinkState.video-note != "" ? Theme.warn : Theme.text-muted;
+                    wrap: word-wrap;
+                }
+            }
+            VerticalLayout {
+                alignment: start;
+                spacing: 2px;
+                Text {
+                    text: ShrinkState.video-save;
+                    horizontal-alignment: right;
+                    font-size: Theme.font-large;
+                    font-weight: 700;
+                    color: ShrinkState.video-available && ShrinkState.video-checked ? Theme.saving : Theme.text-faint;
+                }
+                if ShrinkState.video-time != "": Text {
+                    text: ShrinkState.video-time;
+                    horizontal-alignment: right;
+                    font-size: Theme.font-small;
+                    color: Theme.text-muted;
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            for card in ShrinkState.video-cards: CodecOptionCard {
+                horizontal-stretch: 1;
+                card: card;
+                group-live: ShrinkState.video-available && ShrinkState.video-checked;
+            }
+        }
+
+        Rectangle {
+            clip: true;
+            height: ShrinkState.video-expanded ? vfiles.preferred-height : 0px;
+            animate height { duration: Theme.anim-slow; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+            vfiles := VerticalLayout {
+                y: 0;
+                height: self.preferred-height;
+                if ShrinkState.video-expanded: VerticalLayout {
+                    Divider { }
+                    ExpandedFilesDrawer {
+                        padding-left: 24px;
+                        padding-right: 0px;
+                        padding-top: 8px;
+                        enabled: ShrinkState.video-available && ShrinkState.video-checked;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compact Photos & Documents card with inline Pills (no dropdowns).
+component MediaGroupRow inherits Rectangle {
+    in property <ShrinkGroup> group;
+    in property <int> group-index;
+    in property <bool> show-divider;
+    property <bool> live: group.available && group.checked;
+
+    background: hover.has-hover ? Theme.hover.with-alpha(0.45) : transparent;
+    animate background { duration: Theme.anim-fast; }
+    hover := TouchArea { }
+
+    Divider { x: 0; y: 0; width: parent.width; show: root.show-divider; }
+    HorizontalLayout {
+        padding-left: 22px;
+        padding-right: 22px;
+        padding-top: 16px;
+        padding-bottom: 16px;
+        spacing: 12px;
+
+        Check {
+            y: (parent.height - self.height) / 2;
+            checked: root.group.checked;
+            enabled: root.group.available;
+            label: "Include " + root.group.title;
+            toggled => { ShrinkState.group-toggled(root.group-index); }
+        }
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 10px;
+                height: 10px;
+                border-radius: 3px;
+                background: root.group.available ? root.group.swatch : root.group.swatch.with-alpha(0.4);
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 130px;
+            alignment: center;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Text {
+                    text: root.group.title;
+                    font-size: Theme.font-body;
+                    font-weight: 600;
+                    color: root.group.available ? Theme.text : Theme.text-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                if root.group.expandable: VerticalLayout {
+                    alignment: center;
+                    LinkButton {
+                        text: root.group.expanded ? "Hide" : "Files";
+                        clicked => { ShrinkState.expand-toggled(root.group-index); }
+                    }
+                }
+            }
+            Text {
+                text: root.group.detail;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+        }
+        if root.group.presets.length > 0: VerticalLayout {
+            alignment: center;
+            Pills {
+                options: root.group.presets;
+                selected: root.group.preset-index;
+                label: root.group.title + " quality";
+                seg-width: 74px;
+                enabled: root.live;
+                chosen(p) => { ShrinkState.preset-chosen(root.group-index, p); }
+            }
+        }
+        Text {
+            width: 88px;
+            text: root.group.save;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            font-size: Theme.font-body;
+            font-weight: 600;
+            color: root.live ? Theme.saving : Theme.text-faint;
+        }
+    }
+}
+
+component MediaGroupsCard inherits Card {
+    clip: true;
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 16px;
+            padding-bottom: 12px;
+            spacing: 12px;
+            CardTitle { title: "Photos & documents"; }
+            if ShrinkState.media-combined-save != "": Text {
+                text: ShrinkState.media-combined-save;
+                font-size: Theme.font-small;
+                color: Theme.text-muted;
+                vertical-alignment: center;
+            }
+        }
+        for g[i] in ShrinkState.media-groups: VerticalLayout {
+            MediaGroupRow {
+                group: g;
+                group-index: i + 1;
+                show-divider: true;
+            }
+            Rectangle {
+                clip: true;
+                height: g.expanded ? mfiles.preferred-height : 0px;
+                animate height { duration: Theme.anim-slow; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+                mfiles := VerticalLayout {
+                    y: 0;
+                    height: self.preferred-height;
+                    if g.expanded: ExpandedFilesDrawer {
+                        enabled: g.available && g.checked;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Top-right card in Iteration 3: Free space bar, savings readout, and primary CTA.
+component PlanActionCard inherits Card {
+    clip: true;
+    VerticalLayout {
+        padding: 22px;
+        spacing: 16px;
+
+        VerticalLayout {
+            spacing: 8px;
+            HorizontalLayout {
+                spacing: 4px;
+                Text {
+                    text: "Free space · " + ShrinkState.drive;
+                    font-size: Theme.font-small;
+                    color: Theme.text-muted;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                }
+                Text { text: ShrinkState.free-now; font-size: Theme.font-small; color: Theme.text; }
+                Text { text: "→"; font-size: Theme.font-small; color: Theme.text-muted; }
+                Text { text: ShrinkState.free-after; font-size: Theme.font-small; color: Theme.saving; font-weight: 600; }
+            }
+            Rectangle {
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.track;
+                clip: true;
+                accessible-role: text;
+                accessible-label: "Free space " + ShrinkState.free-now + " now, " + ShrinkState.free-after + " after shrinking";
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(ShrinkState.free-share, 0, 1);
+                    background: Theme.ok;
+                    animate width { duration: Theme.anim-slow; easing: ease-out-quart; }
+                }
+                Rectangle {
+                    x: parent.width * clamp(ShrinkState.free-share, 0, 1) + 1px;
+                    width: parent.width * clamp(ShrinkState.freed-share, 0, 1);
+                    background: Theme.accent;
+                    animate x, width { duration: Theme.anim-slow; easing: ease-out-quart; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: "Reclaims " + ShrinkState.total-saving;
+                    font-size: Theme.font-small;
+                    font-weight: 600;
+                    color: Theme.text;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "Est. " + ShrinkState.est-time;
+                    font-size: Theme.font-small;
+                    color: Theme.text-muted;
+                }
+            }
+        }
+
+        if ShrinkState.start-error != "": Text {
+            text: ShrinkState.start-error;
+            color: Theme.warn;
+            font-size: Theme.font-small + 1px;
+            wrap: word-wrap;
+        }
+        ThemedButton {
+            height: 48px;
+            primary: true;
+            text: ShrinkState.start-text;
+            enabled: ShrinkState.can-start;
+            clicked => { ShrinkState.start(); }
+        }
+        Text {
+            text: ShrinkState.hint;
+            font-size: Theme.font-small;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            wrap: word-wrap;
+        }
+    }
+}
+
+// Bottom-right card in Iteration 3: Options + optional Expert Mode tuning section.
+component RightOptionsCard inherits Card {
+    clip: true;
+    VerticalLayout {
+        padding: 22px;
+        spacing: 16px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            CardTitle {
+                horizontal-stretch: 1;
+                title: Prefs.shrink-expert ? "Expert encoder tuning" : "Options";
+            }
+            VerticalLayout {
+                alignment: center;
+                LinkButton {
+                    text: Prefs.shrink-expert ? "Expert: On" : "Settings → Expert";
+                    font-size: Theme.font-small;
+                    clicked => { ShrinkState.go-settings(); }
+                }
+            }
+        }
+
+        if Prefs.shrink-expert: VerticalLayout {
+            spacing: 12px;
+
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    Text { text: "Quality (CRF) · lower = sharper"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
+                    Text { text: "CRF " + ShrinkState.expert-crf; font-size: Theme.font-small + 1px; font-weight: 700; color: Theme.text; }
+                }
+                Slider {
+                    minimum: 18;
+                    maximum: 40;
+                    step: 1;
+                    enabled: !ShrinkState.options-locked;
+                    accessible-name: "Expert video quality CRF";
+                    value: ShrinkState.expert-crf;
+                    edited(v) => { ShrinkState.expert-crf-edited(round(v)); }
+                }
+                HorizontalLayout {
+                    Text { text: "18 (Near lossless)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; horizontal-stretch: 1; }
+                    Text { text: "40 (Tiny)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 4px;
+                HorizontalLayout {
+                    Text { text: "Encoding speed preset"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
+                    Text { text: "Preset " + ShrinkState.expert-speed + " / 10"; font-size: Theme.font-small + 1px; font-weight: 700; color: Theme.text; }
+                }
+                Slider {
+                    minimum: 1;
+                    maximum: 10;
+                    step: 1;
+                    enabled: !ShrinkState.options-locked;
+                    accessible-name: "Expert encoding speed preset";
+                    value: ShrinkState.expert-speed;
+                    edited(v) => { ShrinkState.expert-speed-edited(round(v)); }
+                }
+                HorizontalLayout {
+                    Text { text: "1 (Slowest)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; horizontal-stretch: 1; }
+                    Text { text: "10 (Fastest)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; }
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+                Text { text: "Audio bitrate (Opus / AAC)"; font-size: Theme.font-small + 1px; color: Theme.text; }
+                Pills {
+                    stretch: true;
+                    options: ShrinkState.audio-choices;
+                    selected: ShrinkState.expert-audio;
+                    label: "Audio bitrate";
+                    seg-width: 72px;
+                    enabled: !ShrinkState.options-locked;
+                    chosen(i) => { ShrinkState.expert-audio-chosen(i); }
+                }
+            }
+
+            Divider { }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            Text { text: "Minimum saving"; font-size: Theme.font-small; color: Theme.text; }
+            Pills {
+                stretch: true;
+                options: ShrinkState.min-saving-choices;
+                selected: ShrinkState.min-saving-index;
+                label: "Minimum saving";
+                seg-width: 60px;
+                enabled: !ShrinkState.options-locked;
+                chosen(i) => { ShrinkState.option-chosen(0, i); }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            Text { text: "Video quality check (VMAF)"; font-size: Theme.font-small; color: Theme.text; }
+            Pills {
+                stretch: true;
+                options: ShrinkState.vmaf-choices;
+                selected: ShrinkState.vmaf-index;
+                label: "Video quality check";
+                seg-width: 60px;
+                enabled: !ShrinkState.options-locked;
+                chosen(i) => { ShrinkState.option-chosen(1, i); }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                Text { text: "CPU limit"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
+                Text {
+                    text: Prefs.cpu-percent >= 100 ? "No limit" : Prefs.cpu-percent + "%";
+                    font-size: Theme.font-small + 1px;
+                    font-weight: 700;
+                    color: Theme.text;
+                }
+            }
+            Slider {
+                minimum: 1;
+                maximum: 100;
+                step: 5;
+                accessible-name: "CPU limit for shrinking, percent";
+                value: Prefs.cpu-percent;
+                edited(v) => {
+                    Prefs.cpu-percent = clamp(round(v), 1, 100);
+                    Prefs.changed();
+                }
+            }
+        }
+
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 2px;
+                Text { text: "Tight-disk mode"; font-size: Theme.font-small + 1px; color: Theme.text; }
+                Text { text: "Skip Recycle Bin for lossless originals"; font-size: Theme.font-small; color: Theme.text-muted; wrap: word-wrap; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Toggle {
+                    checked: ShrinkState.tight-disk;
+                    enabled: !ShrinkState.options-locked;
+                    accessible-name: "Tight-disk mode";
+                    toggled => { ShrinkState.tight-toggled(); }
+                }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            Text { text: "Excluded folders"; font-size: Theme.font-small + 1px; color: Theme.text; }
+            HorizontalLayout {
+                spacing: 8px;
+                ex := LineEdit {
+                    horizontal-stretch: 1;
+                    text: ShrinkState.exclude-text;
+                    placeholder-text: "D:\\Work; C:\\Raw";
+                    enabled: !ShrinkState.options-locked;
+                    accepted(t) => { ShrinkState.exclude-edited(t); }
+                }
+                ThemedButton {
+                    text: "Apply";
+                    width: self.min-width;
+                    horizontal-stretch: 0;
+                    enabled: !ShrinkState.options-locked;
+                    clicked => { ShrinkState.exclude-edited(ex.text); }
+                }
+            }
+        }
+    }
+}
+
+// Moving bar for work that has no real percent (photos, PDFs, checks).
+component BusyBar inherits Rectangle {
+    in property <length> thickness: 6px;
+    in property <bool> active: true;
+    height: thickness;
+    border-radius: thickness / 2;
+    background: Theme.track;
+    clip: true;
+    accessible-role: progress-indicator;
+    if Theme.animate && root.active: Rectangle {
+        width: parent.width * 0.3;
+        border-radius: root.thickness / 2;
+        background: Theme.accent.with-alpha(0.9);
+        // Back and forth across the track; never polls animation-tick() when inactive or motion is off.
+        x: (parent.width - self.width) * (0.5 - 0.5 * cos(mod(animation-tick(), 1600ms) / 1600ms * 360deg));
+    }
+    if !Theme.animate || !root.active: Rectangle {
+        x: (parent.width - self.width) / 2;
+        width: parent.width * 0.3;
+        border-radius: root.thickness / 2;
+        background: Theme.accent.with-alpha(root.active ? 0.9 : 0.35);
+    }
+}
+
+// A run stopped earlier and saved on disk: resume it or throw the rest away.
+component ResumeCard inherits Card {
+    vertical-stretch: 0;
+    background: Theme.card.mix(Theme.accent, 0.92);
+    border-color: Theme.accent.with-alpha(0.45);
+    HorizontalLayout {
+        padding: 14px;
+        padding-left: 18px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            Text { text: ShrinkState.resume-text; font-weight: 700; color: Theme.text; overflow: elide; }
+            Text { text: ShrinkState.resume-detail; color: Theme.text-muted; font-size: Theme.font-small + 1px; overflow: elide; }
+        }
+        VerticalLayout {
+            alignment: center;
+            LinkButton {
+                text: ShrinkState.discard-text;
+                font-size: Theme.font-body;
+                accessible-name: "Discard the saved run; files already shrunk stay shrunk";
+                clicked => { ShrinkState.discard-saved(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ThemedButton {
+                width: self.min-width;
+                text: "Resume";
+                primary: true;
+                accessible-name: ShrinkState.resume-text;
+                clicked => { ShrinkState.resume-saved(); }
+            }
+        }
+    }
+}
+
+// Striped progress of the whole run (stripes move while it runs).
+export component RunBar inherits Rectangle {
+    in property <float> progress: ShrinkState.run-progress;
+    in property <bool> moving: ShrinkState.running && !ShrinkState.paused && ShrinkState.cpu-percent > 0;
+    border-radius: self.height / 2;
+    background: Theme.track;
+    clip: true;
+    accessible-role: progress-indicator;
+    accessible-label: "Progress of the whole run";
+    accessible-value: round(root.progress * 100) + "%";
+    Rectangle {
+        x: 0;
+        width: max(root.height, parent.width * clamp(root.progress, 0, 1));
+        border-radius: root.height / 2;
+        background: @linear-gradient(90deg, Theme.accent 0%, Theme.accent-2 100%);
+        clip: true;
+        animate width { duration: Theme.anim-slow; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+        Stripes {
+            width: parent.width;
+            height: parent.height;
+            running: root.moving;
+        }
+    }
+}
+
+// CPU limit: an off switch that stretches into a full-width slider when turned on, the knob
+// gliding to the current value. 100 = no limit; with `minimum` 0, 0% pauses the run.
+export component CpuLimit inherits VerticalLayout {
+    in property <int> value;
+    in property <int> minimum: 0;
+    in property <bool> show-title: true;
+    in property <string> help: "Changes apply to the running encode within a second. 0% pauses the run.";
+    callback edited(int);
+    property <bool> on: value < 100;
+    property <bool> drag;
+    // Knob position as a share of the track; glides, except while dragged.
+    property <float> knob-at: on ? value / 100 : 0;
+    animate knob-at { duration: root.drag ? 0ms : Theme.anim-morph; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+
+    function turn-on() {
+        root.edited(Prefs.cpu-percent < 100 ? max(root.minimum, Prefs.cpu-percent) : 50);
+    }
+    function set-from(x: length) {
+        root.edited(clamp(round((x - 11px) / max(1px, track.width - 22px) * 100 / 5) * 5, root.minimum, 99));
+    }
+
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 8px;
+        if root.show-title: Text {
+            text: "CPU LIMIT";
+            font-size: Theme.font-small;
+            font-weight: 700;
+            letter-spacing: 0.9px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: !root.on ? "No limit" : root.value == 0 ? "0% = paused" : root.value + "%";
+            font-size: Theme.font-title;
+            font-weight: 700;
+            color: root.on && root.value == 0 ? Theme.warn : Theme.text;
+            vertical-alignment: center;
+        }
+    }
+    area := Rectangle {
+        height: 26px;
+        accessible-role: slider;
+        accessible-label: "CPU limit for shrinking, percent; 100 means no limit";
+        accessible-value: root.value;
+        accessible-value-minimum: root.minimum;
+        accessible-value-maximum: 100;
+        accessible-value-step: 5;
+        forward-focus: fs;
+        track := Rectangle {
+            x: 0;
+            y: 2px;
+            width: root.on ? parent.width : 40px;
+            height: 22px;
+            border-radius: 11px;
+            background: root.on ? Theme.c.surface.mix(Theme.accent, 0.88) : (ta.has-hover ? Theme.hover.mix(Theme.track, 0.4) : Theme.track);
+            border-width: root.on ? 0px : 1px;
+            border-color: Theme.check-border.with-alpha(0.6);
+            animate width { duration: Theme.anim-morph; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+            animate background { duration: Theme.anim; }
+            Rectangle {
+                x: 0;
+                width: 11px + root.knob-at * (parent.width - 22px) + 8px;
+                height: parent.height;
+                border-radius: 11px;
+                background: @linear-gradient(90deg, Theme.accent.with-alpha(0.75) 0%, Theme.accent-2.with-alpha(0.9) 100%);
+                opacity: root.on ? 1 : 0;
+                animate opacity { duration: Theme.anim; }
+            }
+            Rectangle {
+                x: 3px + root.knob-at * (parent.width - 22px) - 4px;
+                y: -1px;
+                width: 24px;
+                height: 24px;
+                border-radius: 12px;
+                background: Theme.accent.with-alpha(0.28);
+                opacity: root.on && (ta.has-hover || fs.has-focus || root.drag) ? 1 : 0;
+                animate opacity { duration: Theme.anim-fast; }
+            }
+            Rectangle {
+                x: 3px + root.knob-at * (parent.width - 22px);
+                y: 3px;
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                background: root.on ? #ffffff : Theme.text-soft;
+            }
+        }
+        ta := TouchArea {
+            mouse-cursor: pointer;
+            pointer-event(e) => {
+                if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                    fs.focus();
+                    if (!root.on) {
+                        root.turn-on();
+                    } else {
+                        root.drag = true;
+                        root.set-from(self.mouse-x);
+                    }
+                }
+                if (e.kind == PointerEventKind.up) { root.drag = false; }
+            }
+            moved => {
+                if (self.pressed && root.drag) { root.set-from(self.mouse-x); }
+            }
+        }
+        fs := FocusScope {
+            key-pressed(e) => {
+                if (e.text == " " && !root.on) { root.turn-on(); return accept; }
+                if (e.text == Key.LeftArrow || e.text == Key.DownArrow) {
+                    root.edited(root.on ? max(root.minimum, root.value - 5) : 95);
+                    return accept;
+                }
+                if (e.text == Key.RightArrow || e.text == Key.UpArrow) {
+                    if (root.on) { root.edited(min(100, root.value + 5)); }
+                    return accept;
+                }
+                reject
+            }
+        }
+        Rectangle {
+            visible: fs.has-focus;
+            x: -3px;
+            y: -1px;
+            width: track.width + 6px;
+            height: 28px;
+            border-radius: 14px;
+            border-width: 2px;
+            border-color: Theme.focus;
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.help;
+            color: Theme.text-muted;
+            font-size: Theme.font-small + 1px;
+            wrap: word-wrap;
+        }
+        if root.on: VerticalLayout {
+            alignment: start;
+            LinkButton {
+                text: "Remove limit";
+                accessible-name: "Remove the CPU limit";
+                clicked => { root.edited(100); }
+            }
+        }
+    }
+}
+
+// One big figure of the whole run: caption over value.
+component RunStat inherits VerticalLayout {
+    in property <string> value;
+    in property <string> caption;
+    in property <color> tone: Theme.text;
+    spacing: 3px;
+    horizontal-stretch: 1;
+    Text { text: root.caption; font-size: Theme.font-small + 1px; color: Theme.text-muted; overflow: elide; }
+    Text { text: root.value == "" ? "—" : root.value; font-size: Theme.font-large; font-weight: 700; color: root.tone; overflow: elide; }
+}
+
+// Segments of a video encode: one box per segment (or per few, for long videos), filled as
+// segments are kept; the one being encoded pulses.
+component SegmentStrip inherits Rectangle {
+    in property <int> kept;
+    in property <int> total;
+    property <int> boxes: min(total, 40);
+    property <int> filled: total > 0 ? floor(kept * boxes / total) : 0;
+    property <length> box-w: (self.width - (boxes - 1) * 4px) / max(1, boxes);
+    height: 14px;
+    for b in root.boxes: Rectangle {
+        x: b * (root.box-w + 4px);
+        width: root.box-w;
+        height: parent.height;
+        border-radius: 3px;
+        background: b < root.filled ? Theme.accent.mix(Theme.accent-2, 0.75)
+            : b == root.filled && ShrinkState.running && Theme.animate && !ShrinkState.paused ? Theme.accent.with-alpha(0.3 + 0.35 * abs(sin(animation-tick() / 1200ms * 180deg)))
+            : b == root.filled && ShrinkState.running ? Theme.accent.with-alpha(0.45)
+            : Theme.track;
+        animate background { duration: Theme.anim-slow; }
+    }
+}
+
+// A file being worked on now: name, percent, and the segment strip or a bar.
+component CurrentRow inherits VerticalLayout {
+    in property <RunFile> file;
+    spacing: 10px;
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 9px; height: 9px; border-radius: 2.5px; background: root.file.swatch; }
+        }
+        Text { text: root.file.name; font-weight: 600; font-size: Theme.font-body + 1px; color: Theme.text; overflow: elide; horizontal-stretch: 0; min-width: 60px; vertical-alignment: center; }
+        Text { text: root.file.folder; color: Theme.text-muted; font-size: Theme.font-small + 1px; overflow: elide; horizontal-stretch: 1; min-width: 20px; vertical-alignment: center; }
+        if root.file.can-skip && ShrinkState.running: VerticalLayout {
+            alignment: center;
+            LinkButton {
+                text: "Skip";
+                accessible-name: "Skip " + root.file.name;
+                clicked => { ShrinkState.skip-file(root.file.id); }
+            }
+        }
+        Text {
+            text: root.file.has-percent ? round(root.file.percent * 100) + "%" : root.file.tag;
+            color: Theme.text;
+            font-weight: 700;
+            font-size: root.file.has-percent ? Theme.font-heading : Theme.font-body;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+    if root.file.seg-total > 0: SegmentStrip {
+        kept: root.file.seg-kept;
+        total: root.file.seg-total;
+        accessible-role: progress-indicator;
+        accessible-label: root.file.kept;
+    }
+    if root.file.seg-total == 0 && root.file.has-percent: ShareBar {
+        share: root.file.percent;
+        thickness: 8px;
+        accessible-role: progress-indicator;
+        accessible-label: "Progress of " + root.file.name;
+        accessible-value: round(root.file.percent * 100) + "%";
+    }
+    if root.file.seg-total == 0 && !root.file.has-percent: BusyBar {
+        thickness: 8px;
+        active: ShrinkState.running && !ShrinkState.paused && ShrinkState.cpu-percent > 0;
+        accessible-label: root.file.name + ": " + root.file.tag;
+    }
+    Text {
+        text: root.file.kept != "" ? root.file.kept + " · " + root.file.detail : root.file.detail;
+        color: Theme.text-muted;
+        font-size: Theme.font-small + 1px;
+        overflow: elide;
+    }
+}
+
+// One file in the list of every file of the run.
+component RunFileRow inherits Rectangle {
+    in property <RunFile> file;
+    property <color> tone: file.state == 2 ? Theme.ok : file.state == 3 ? Theme.warn : file.state == 4 ? Theme.danger : Theme.accent;
+    height: Theme.row-height + 20px;
+    border-radius: 8px;
+    background: ta.has-hover ? Theme.hover.with-alpha(0.55) : transparent;
+    animate background { duration: Theme.anim-fast; }
+    accessible-role: list-item;
+    accessible-label: root.file.name + ", " + root.file.tag + ", " + root.file.detail;
+    ta := TouchArea { }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle { width: 8px; height: 8px; border-radius: 2px; background: root.file.swatch; }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            min-width: 120px;
+            spacing: 1px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text { text: root.file.name; color: root.file.state == 5 ? Theme.text-muted : Theme.text; font-weight: 500; overflow: elide; horizontal-stretch: 0; min-width: 40px; }
+                Text { text: root.file.folder; color: Theme.text-faint; font-size: Theme.font-small; overflow: elide; horizontal-stretch: 1; min-width: 10px; vertical-alignment: center; }
+            }
+            Text {
+                text: root.file.detail;
+                font-size: Theme.font-small;
+                color: root.file.state == 4 ? Theme.danger : Theme.text-muted;
+                overflow: elide;
+            }
+        }
+        if root.file.can-skip && ShrinkState.running && ta.has-hover: VerticalLayout {
+            alignment: center;
+            LinkButton {
+                text: root.file.state == 0 ? "Leave out" : "Skip";
+                accessible-name: (root.file.state == 0 ? "Leave out " : "Skip ") + root.file.name;
+                clicked => { ShrinkState.skip-file(root.file.id); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 120px;
+            if root.file.state == 1 && !root.file.has-percent: BusyBar { thickness: 4px; active: ShrinkState.running && !ShrinkState.paused && ShrinkState.cpu-percent > 0; }
+            if !(root.file.state == 1 && !root.file.has-percent): Rectangle {
+                height: 4px;
+                border-radius: 2px;
+                background: Theme.track;
+                clip: true;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * (root.file.state == 1 ? clamp(root.file.percent, 0, 1) : root.file.state == 0 || root.file.state == 5 ? 0 : 1);
+                    border-radius: 2px;
+                    background: root.tone.with-alpha(root.file.state == 1 ? 1 : 0.75);
+                    animate width { duration: Theme.anim-slow; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            width: 96px;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 92px;
+                    height: 24px;
+                    border-radius: 7px;
+                    background: root.file.state == 0 || root.file.state == 5 ? Theme.track.with-alpha(0.7) : root.tone.with-alpha(Theme.dark ? 0.16 : 0.13);
+                    Text {
+                        text: root.file.state == 2 ? "Done" : root.file.tag;
+                        font-size: Theme.font-small;
+                        font-weight: 600;
+                        overflow: elide;
+                        color: root.file.state == 2 ? Theme.tag-ok-fg : root.file.state == 4 ? Theme.tag-danger-fg : root.file.state == 3 ? Theme.warn : root.file.state == 1 ? Theme.saving : Theme.text-muted;
+                    }
+                }
+            }
+        }
+        Text { text: root.file.size; color: Theme.text; font-size: Theme.font-body - 1px; width: 70px; horizontal-alignment: right; vertical-alignment: center; }
+    }
+}
+
+component Stepper inherits HorizontalLayout {
+    in property <int> value;
+    in property <int> minimum: 1;
+    in property <int> maximum: 9999;
+    in property <string> label;
+    callback edited(int);
+    spacing: 8px;
+    ThemedButton {
+        width: 32px;
+        height: 32px;
+        text: "−";
+        accessible-name: "Fewer " + root.label;
+        enabled: root.value > root.minimum;
+        clicked => { root.edited(max(root.minimum, root.value - 1)); }
+    }
+    Text {
+        min-width: 34px;
+        text: root.value;
+        font-size: Theme.font-title + 2px;
+        font-weight: 700;
+        color: Theme.text;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: text;
+        accessible-label: root.label + " " + root.value;
+    }
+    ThemedButton {
+        width: 32px;
+        height: 32px;
+        text: "+";
+        accessible-name: "More " + root.label;
+        enabled: root.value < root.maximum;
+        clicked => { root.edited(min(root.maximum, root.value + 1)); }
+    }
+}
+
+// "Stop on its own": after N more files, at a time of day, or after X hours. Uses the same
+// Stop as the button, so the run can be resumed later.
+component AutoStopCard inherits Card {
+    VerticalLayout {
+        padding: 18px;
+        spacing: 14px;
+        CardTitle { title: "Stop on its own"; }
+        Pills {
+            stretch: true;
+            options: ShrinkState.auto-choices;
+            selected: ShrinkState.auto-mode;
+            label: "Stop on its own";
+            seg-width: 70px;
+            chosen(i) => { ShrinkState.auto-mode-chosen(i); }
+        }
+        if ShrinkState.auto-mode == 1: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "Stop after"; color: Theme.text-soft; vertical-alignment: center; horizontal-stretch: 1; }
+            Stepper {
+                value: ShrinkState.auto-files;
+                maximum: 9999;
+                label: "files before stopping";
+                edited(v) => { ShrinkState.auto-files-edited(v); }
+            }
+            Text { text: "files"; color: Theme.text-soft; vertical-alignment: center; }
+        }
+        if ShrinkState.auto-mode == 2: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "Stop at"; color: Theme.text-soft; vertical-alignment: center; horizontal-stretch: 1; }
+            LineEdit {
+                width: 110px;
+                text: ShrinkState.auto-time;
+                placeholder-text: "23:00";
+                accessible-label: "Stop at this time of day";
+                edited(t) => { ShrinkState.auto-time-edited(t); }
+            }
+        }
+        if ShrinkState.auto-mode == 3: HorizontalLayout {
+            spacing: 10px;
+            Text { text: "Stop after"; color: Theme.text-soft; vertical-alignment: center; horizontal-stretch: 1; }
+            Stepper {
+                value: ShrinkState.auto-hours;
+                maximum: 240;
+                label: "hours before stopping";
+                edited(v) => { ShrinkState.auto-hours-edited(v); }
+            }
+            Text { text: "hours"; color: Theme.text-soft; vertical-alignment: center; }
+        }
+        Text {
+            text: ShrinkState.auto-mode == 0 ? "Runs until every file is done. Stop and save keeps the rest for later." : ShrinkState.auto-status;
+            color: Theme.text-muted;
+            font-size: Theme.font-small + 1px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component CpuCard inherits Card {
+    in property <bool> live;
+    VerticalLayout {
+        padding: 18px;
+        if root.live: CpuLimit {
+            value: ShrinkState.cpu-percent;
+            edited(v) => {
+                ShrinkState.cpu-percent = v;
+                ShrinkState.cpu-edited(v);
+            }
+        }
+        if !root.live: CpuLimit {
+            value: Prefs.cpu-percent;
+            minimum: 1;
+            help: "Where each run starts. You can change it while a run goes; 0% there pauses it.";
+            edited(v) => {
+                Prefs.cpu-percent = max(1, v);
+                Prefs.changed();
+            }
+        }
+    }
+}
+
+component RunGroupsCard inherits Card {
+    VerticalLayout {
+        padding: 18px;
+        spacing: 4px;
+        CardTitle { title: "In this run"; }
+        for g[i] in ShrinkState.run-groups: Rectangle {
+            height: 50px;
+            if i > 0: Rectangle { y: 0; height: 1px; background: Theme.line; }
+            HorizontalLayout {
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 9px; height: 9px; border-radius: 2.5px; background: g.swatch; }
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 1px;
+                    Text { text: g.title; color: Theme.text; font-weight: 600; overflow: elide; }
+                    Text { text: g.detail; color: Theme.text-muted; font-size: Theme.font-small; overflow: elide; }
+                }
+                Text { text: g.saved; color: Theme.ok; font-weight: 700; vertical-alignment: center; }
+            }
+        }
+    }
+}
+
+component RunOverview inherits Card {
+    VerticalLayout {
+        padding: 20px;
+        spacing: 16px;
+        HorizontalLayout {
+            spacing: 10px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 9px;
+                    height: 9px;
+                    border-radius: 4.5px;
+                    background: !ShrinkState.running ? Theme.text-faint : ShrinkState.paused || ShrinkState.cpu-percent == 0 ? Theme.warn : Theme.ok;
+                }
+            }
+            Text {
+                text: ShrinkState.run-title;
+                font-size: Theme.font-large;
+                font-weight: 700;
+                color: Theme.text;
+                overflow: elide;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+            }
+            if ShrinkState.run-issues != "": VerticalLayout {
+                alignment: center;
+                LinkButton {
+                    text: ShrinkState.run-issues;
+                    font-size: Theme.font-body;
+                    accessible-name: "Show the files with problems: " + ShrinkState.run-issues;
+                    clicked => { ShrinkState.run-filter-chosen(3); }
+                }
+            }
+            if ShrinkState.running: ThemedButton {
+                width: self.min-width;
+                text: ShrinkState.paused ? "Resume" : "Pause";
+                accessible-name: ShrinkState.paused ? "Resume shrinking" : "Pause after the current file";
+                clicked => { ShrinkState.pause(); }
+            }
+            if ShrinkState.running: ThemedButton {
+                width: self.min-width;
+                text: ShrinkState.stopping ? "Stopping…" : "Stop and save";
+                enabled: !ShrinkState.stopping;
+                accessible-name: "Stop now and keep what is left for later";
+                clicked => { ShrinkState.stop(); }
+            }
+            if ShrinkState.running: ThemedButton {
+                width: self.min-width;
+                text: "Cancel run";
+                danger: true;
+                accessible-name: "Cancel shrinking";
+                clicked => { ShrinkState.cancel(); }
+            }
+            if ShrinkState.can-resume && !ShrinkState.running: ThemedButton {
+                width: self.min-width;
+                text: "Resume";
+                primary: true;
+                accessible-name: "Resume the stopped run";
+                clicked => { ShrinkState.resume-stopped(); }
+            }
+            if !ShrinkState.running: ThemedButton {
+                width: self.min-width;
+                text: "Close";
+                primary: !ShrinkState.can-resume;
+                accessible-name: "Close the summary and go back to the plan";
+                clicked => { ShrinkState.dismiss(); }
+            }
+        }
+        RunBar { height: 10px; }
+        HorizontalLayout {
+            spacing: 18px;
+            RunStat { value: ShrinkState.run-done; caption: "Files done"; }
+            RunStat { value: ShrinkState.run-freed; caption: ShrinkState.running ? "Saved so far" : "Saved"; tone: Theme.saving; }
+            RunStat { value: ShrinkState.run-elapsed; caption: "Elapsed"; }
+            RunStat { value: ShrinkState.run-left; caption: "Time left"; }
+        }
+    }
+}
+
+component NowCard inherits Card {
+    VerticalLayout {
+        padding: 20px;
+        padding-top: 16px;
+        spacing: 14px;
+        HorizontalLayout {
+            CardTitle { title: !ShrinkState.running ? "Result" : ShrinkState.current.length > 1 ? "Working on now" : "Now shrinking"; }
+            if ShrinkState.current.length > 0 && ShrinkState.current[0].speed != "": Text {
+                text: ShrinkState.current[0].speed;
+                color: Theme.text-muted;
+                font-size: Theme.font-small + 1px;
+                vertical-alignment: center;
+            }
+        }
+        for f in ShrinkState.current: CurrentRow { file: f; }
+        if ShrinkState.current-note != "": Text {
+            text: ShrinkState.current-note;
+            color: Theme.text-muted;
+            font-size: Theme.font-small + 1px;
+            wrap: word-wrap;
+        }
+    }
+}
+
+component FilesCard inherits Card {
+    clip: true;
+    VerticalLayout {
+        HorizontalLayout {
+            padding-left: 18px;
+            padding-right: 14px;
+            padding-top: 14px;
+            padding-bottom: 10px;
+            spacing: 12px;
+            CardTitle { title: "All files"; }
+            VerticalLayout {
+                alignment: center;
+                Pills {
+                    options: ShrinkState.run-filter-choices;
+                    selected: ShrinkState.run-filter;
+                    label: "Show files";
+                    seg-width: 96px;
+                    chosen(i) => { ShrinkState.run-filter-chosen(i); }
+                }
+            }
+        }
+        if ShrinkState.run-files.length == 0: Text {
+            text: ShrinkState.run-list-empty;
+            color: Theme.text-muted;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            height: 80px;
+        }
+        ListView {
+            vertical-stretch: 1;
+            for f in ShrinkState.run-files: RunFileRow { file: f; }
+        }
+    }
+}
+
+// The whole run: overview, the files being worked on and every file on the left; when to
+// stop, the CPU limit and what the run holds on the right.
+component ProgressView inherits HorizontalLayout {
+    spacing: 16px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 16px;
+        Enter { height: ov.preferred-height; ov := RunOverview { } }
+        Enter { delay: 60ms; height: now.preferred-height; now := NowCard { } }
+        Enter { delay: 120ms; vertical-stretch: 1; FilesCard { } }
+    }
+    VerticalLayout {
+        width: clamp(root.width * 0.24, 350px, 440px);
+        spacing: 20px;
+        alignment: start;
+        if ShrinkState.running: Enter { delay: 80ms; height: auto-card.preferred-height; auto-card := AutoStopCard { } }
+        if ShrinkState.running: Enter { delay: 140ms; height: cpu-card.preferred-height; cpu-card := CpuCard { live: true; } }
+        if ShrinkState.run-groups.length > 0: Enter { delay: 200ms; height: groups-card.preferred-height; groups-card := RunGroupsCard { } }
+    }
+}
+
+component PlanSkeleton inherits HorizontalLayout {
+    spacing: 16px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 16px;
+        Card {
+            height: 76px;
+            VerticalLayout {
+                padding-left: 18px;
+                padding-top: 18px;
+                padding-bottom: 18px;
+                spacing: 10px;
+                HorizontalLayout { Shimmer { width: 260px; height: 16px; radius: 8px; } Rectangle { } }
+                HorizontalLayout { Shimmer { width: 380px; height: 10px; radius: 5px; } Rectangle { } }
+            }
+        }
+        Card {
+            vertical-stretch: 1;
+            clip: true;
+            VerticalLayout {
+                alignment: start;
+                EmptyHero {
+                    title: ShrinkState.phase == 1 ? "Scanning…" : "Working out the plan…";
+                    body: ShrinkState.phase-text;
+                    icon: ShrinkState.phase == 1 ? Icons24.scan : Icons24.shrink;
+                }
+                SkeletonRows { count: 5; item-height: Theme.row-height + 30px; }
+            }
+        }
+    }
+    Card {
+        width: clamp(root.width * 0.25, 390px, 480px);
+        VerticalLayout {
+            padding: 20px;
+            spacing: 16px;
+            alignment: start;
+            Shimmer { width: 80px; height: 14px; radius: 7px; }
+            Shimmer { height: 10px; radius: 5px; }
+            for i in 3: Shimmer { height: 12px; width: 200px + i * 40px; radius: 6px; }
+            Shimmer { height: 72px; radius: Theme.radius-large; }
+        }
+    }
+}
+
+component DropBar inherits Card {
+    VerticalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        HorizontalLayout {
+            spacing: 12px;
+            VerticalLayout {
+                alignment: center;
+                Path {
+                    width: 16px;
+                    height: 16px;
+                    viewbox-width: 24;
+                    viewbox-height: 24;
+                    commands: Icons24.shrink;
+                    stroke: Theme.text-muted;
+                    stroke-width: 1.7px;
+                    fill: transparent;
+                }
+            }
+            Text {
+                text: "Drop more files or folders anywhere on this page";
+                font-size: Theme.font-small + 1px;
+                color: Theme.text-muted;
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+            VerticalLayout {
+                alignment: center;
+                LinkButton {
+                    text: "Add files…";
+                    font-size: Theme.font-small + 1px;
+                    clicked => { ShrinkState.pick-files(); }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                LinkButton {
+                    text: "Add folder…";
+                    font-size: Theme.font-small + 1px;
+                    clicked => { ShrinkState.pick-folder(); }
+                }
+            }
+        }
+    }
+}
+
+export component ShrinkPage inherits Rectangle {
+    HorizontalLayout {
+        alignment: center;
+        padding-top: 20px;
+        padding-bottom: 20px;
+        VerticalLayout {
+            width: max(0px, root.width - 48px);
+            spacing: 16px;
+
+            if ShrinkState.resume-text != "" && !ShrinkState.show-strip: Enter { height: rc.preferred-height; rc := ResumeCard { } }
+            if ShrinkState.show-strip: ProgressView { vertical-stretch: 1; }
+            if ShrinkState.phase == 0 && !ShrinkState.show-strip: Enter {
+                vertical-stretch: 1;
+                Card {
+                    EmptyHero {
+                        title: "Drop files or folders to shrink";
+                        body: "Drag videos, photos, PDFs, or folders right onto this window — or scan a whole drive on Analyze.";
+                        icon: Icons24.shrink;
+                        HorizontalLayout {
+                            alignment: center;
+                            padding-top: 6px;
+                            spacing: 10px;
+                            ThemedButton {
+                                text: "Add files…";
+                                primary: true;
+                                clicked => { ShrinkState.pick-files(); }
+                            }
+                            ThemedButton {
+                                text: "Add folder…";
+                                clicked => { ShrinkState.pick-folder(); }
+                            }
+                            ThemedButton {
+                                text: "Go to Analyze";
+                                clicked => { ShrinkState.go-analyze(); }
+                            }
+                        }
+                        if ShrinkState.drop-note != "": Text {
+                            text: ShrinkState.drop-note;
+                            color: Theme.warn;
+                            font-size: Theme.font-small + 1px;
+                            horizontal-alignment: center;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+            }
+            if (ShrinkState.phase == 1 || ShrinkState.phase == 2) && !ShrinkState.show-strip: PlanSkeleton { vertical-stretch: 1; }
+            if ShrinkState.phase == 3 && !ShrinkState.show-strip: HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: 20px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 16px;
+                    HorizontalLayout {
+                        padding-left: 2px;
+                        padding-right: 4px;
+                        spacing: 12px;
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            spacing: 2px;
+                            Text {
+                                text: "What to shrink on " + ShrinkState.drive;
+                                font-size: Theme.font-large;
+                                font-weight: 700;
+                                color: Theme.text;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: "Files stay in place with original names, dates, and metadata.";
+                                font-size: Theme.font-small + 1px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+                        VerticalLayout {
+                            alignment: end;
+                            spacing: 2px;
+                            Text {
+                                text: ShrinkState.selected-summary;
+                                font-size: Theme.font-small + 1px;
+                                color: Theme.text-muted;
+                                horizontal-alignment: right;
+                            }
+                            if ShrinkState.has-dropped: HorizontalLayout {
+                                alignment: end;
+                                LinkButton {
+                                    text: ShrinkState.clear-dropped-text;
+                                    font-size: Theme.font-small;
+                                    clicked => { ShrinkState.clear-dropped(); }
+                                }
+                            }
+                        }
+                    }
+                    if ShrinkState.drop-note != "": Text {
+                        text: ShrinkState.drop-note;
+                        color: Theme.warn;
+                        font-size: Theme.font-small + 1px;
+                        wrap: word-wrap;
+                    }
+                    Enter {
+                        delay: 60ms;
+                        vertical-stretch: 1;
+                        ScrollView {
+                            VerticalLayout {
+                                spacing: 16px;
+                                alignment: start;
+                                padding-bottom: 4px;
+                                VideoHeroCard { }
+                                MediaGroupsCard { }
+                                DropBar { }
+                            }
+                        }
+                    }
+                }
+                VerticalLayout {
+                    width: clamp(root.width * 0.25, 390px, 480px);
+                    spacing: 16px;
+                    Enter { height: pac.preferred-height; pac := PlanActionCard { } }
+                    Enter {
+                        delay: 80ms;
+                        vertical-stretch: 1;
+                        ScrollView {
+                            VerticalLayout {
+                                alignment: start;
+                                padding-bottom: 4px;
+                                RightOptionsCard { }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if ShrinkState.drop-hover && !ShrinkState.show-strip: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: Theme.canvas.with-alpha(0.86);
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                alignment: center;
+                Card {
+                    width: 420px;
+                    border-width: 2px;
+                    border-color: Theme.accent;
+                    EmptyHero {
+                        title: "Drop files or folders to shrink";
+                        body: "Videos, JPEG/PNG photos, PDFs, and nested folders are supported.";
+                        icon: Icons24.shrink;
+                    }
+                }
+            }
+        }
+    }
+}

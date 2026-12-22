@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/lostbyte-core", "crates/lostbyte-cli", "crates/lostbyte-app", "crates/lostbyte-shrink"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+license = "GPL-3.0-or-later"
+
+[workspace.dependencies]
+lostbyte-core = { path = "crates/lostbyte-core" }
+rayon = "1.10"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+debug = false
+strip = "symbols"
+panic = "abort"
+
+[profile.release.package.lostbyte-core]
+opt-level = 3

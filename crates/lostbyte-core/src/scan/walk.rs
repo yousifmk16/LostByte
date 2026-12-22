@@ -1,0 +1,786 @@
+//! Folder-walk scanner: works on any drive and without admin rights, but is slower than
+//! reading the MFT on a full NTFS drive. Folders are listed in parallel with rayon; on Windows
+//! each folder is opened relative to its parent's handle and read with
+//! `GetFileInformationByHandleEx` into a large buffer, which returns names, sizes, times,
+//! attributes and file ids together.
+//!
+//! A file with several hard links is counted once, like the MFT scan: entries sharing a file
+//! id keep only the first one in walk order. That is done on local NTFS and ReFS volumes only
+//! (on Unix, by device and inode): a network share can span server volumes whose ids repeat.
+//! Symlinks, junctions and mount points are skipped.
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::UNIX_EPOCH;
+
+use rayon::prelude::*;
+
+use super::{Progress, ScanError, ScanResult};
+use crate::tree::{NO_PARENT, NodeId, RawEntry, Tree};
+
+#[cfg(not(windows))]
+use self::portable as sys;
+#[cfg(windows)]
+use self::win as sys;
+
+/// Walks `root` and builds a tree. `progress` is bumped as entries are found; setting
+/// `progress.cancel` stops the walk with [`ScanError::Cancelled`].
+pub fn scan(root: &Path, progress: &Progress) -> Result<ScanResult, ScanError> {
+    match scan_pool() {
+        Some(pool) => pool.install(|| scan_here(root, progress)),
+        None => scan_here(root, progress),
+    }
+}
+
+pub(crate) fn scan_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 24);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("lostbyte-scan-{i}")).build().ok()
+    })
+    .as_ref()
+}
+
+fn scan_here(root: &Path, progress: &Progress) -> Result<ScanResult, ScanError> {
+    let meta = fs::symlink_metadata(root).map_err(|e| ScanError::Io(root.display().to_string(), e))?;
+    if meta.is_file()
+        && let (Some(parent), Some(name)) = (root.parent().filter(|p| !p.as_os_str().is_empty()), root.file_name())
+    {
+        let pmeta = fs::metadata(parent).map_err(|e| ScanError::Io(parent.display().to_string(), e))?;
+        let entries = vec![
+            RawEntry { name: parent.display().to_string().into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: mtime(&pmeta) },
+            RawEntry { name: name.to_string_lossy().into(), parent: 0, size: meta.len(), is_dir: false, hidden: false, modified: mtime(&meta) },
+        ];
+        progress.found.store(2, Ordering::Relaxed);
+        return Ok(ScanResult { tree: Tree::build(entries, 0), method: super::Method::Walk, skipped: 0 });
+    }
+    if !meta.is_dir() {
+        return Err(ScanError::NotADirectory(root.display().to_string()));
+    }
+    let ctx = Ctx { progress, errors: AtomicU64::new(0) };
+    let listing = walk_dir(sys::root_path(root), &ctx);
+    if progress.cancel.load(Ordering::Relaxed) {
+        return Err(ScanError::Cancelled);
+    }
+    let top = RawEntry { name: root.display().to_string().into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: mtime(&meta) };
+    let (entries, ids) = flatten(top, listing);
+    let entries = if sys::ids_are_unique(root) { merge_hard_links(entries, &ids) } else { entries };
+    let tree = Tree::build(entries, 0);
+    Ok(ScanResult { tree, method: super::Method::Walk, skipped: ctx.errors.into_inner() })
+}
+
+struct Ctx<'a> {
+    progress: &'a Progress,
+    errors: AtomicU64,
+}
+
+/// One folder's contents. `subdirs[k]` is the listing of the k-th folder in `entries`.
+#[derive(Default)]
+struct Listing {
+    entries: Vec<RawEntry>,
+    /// File id per entry, 0 when unknown or not needed (folders).
+    ids: Vec<u128>,
+    subdirs: Vec<Listing>,
+}
+
+/// What a platform lister reports for one entry.
+struct Found<'a> {
+    name: &'a str,
+    size: u64,
+    is_dir: bool,
+    hidden: bool,
+    modified: i64,
+    id: u128,
+}
+
+fn walk_dir(path: sys::DirPath, ctx: &Ctx) -> Listing {
+    let mut listing = Listing::default();
+    if ctx.progress.cancel.load(Ordering::Relaxed) {
+        return listing;
+    }
+    let mut sub_paths = Vec::new();
+    let errors = sys::list(
+        path,
+        &mut |f: Found| {
+            listing.entries.push(RawEntry { name: f.name.into(), parent: NO_PARENT, size: f.size, is_dir: f.is_dir, hidden: f.hidden, modified: f.modified });
+            listing.ids.push(f.id);
+        },
+        &mut sub_paths,
+    );
+    if errors > 0 {
+        ctx.errors.fetch_add(errors, Ordering::Relaxed);
+    }
+    ctx.progress.found.fetch_add(listing.entries.len() as u64, Ordering::Relaxed);
+    listing.subdirs = match sub_paths.len() {
+        0 => Vec::new(),
+        1 => vec![walk_dir(sub_paths.pop().unwrap(), ctx)],
+        _ => sub_paths.into_par_iter().map(|p| walk_dir(p, ctx)).collect(),
+    };
+    listing
+}
+
+/// Lays the listings out as one entry list (parents by index), the root first.
+fn flatten(top: RawEntry, listing: Listing) -> (Vec<RawEntry>, Vec<u128>) {
+    let mut entries = vec![top];
+    let mut ids = vec![0u128];
+    let mut stack = vec![(listing, 0 as NodeId)];
+    while let Some((l, parent)) = stack.pop() {
+        let base = entries.len() as NodeId;
+        let mut subs = l.subdirs.into_iter();
+        for (i, mut e) in l.entries.into_iter().enumerate() {
+            e.parent = parent;
+            if e.is_dir {
+                stack.push((subs.next().unwrap_or_default(), base + i as NodeId));
+            }
+            entries.push(e);
+        }
+        ids.extend(l.ids);
+    }
+    (entries, ids)
+}
+
+/// Drops all but the first entry of each group of files sharing a non-zero id (hard links),
+/// keeping the largest size seen: NTFS only updates the size in the folder entry of the
+/// link that was last written through.
+fn merge_hard_links(mut entries: Vec<RawEntry>, ids: &[u128]) -> Vec<RawEntry> {
+    let mut keyed: Vec<(u128, NodeId)> =
+        ids.iter().enumerate().filter(|&(i, &id)| id != 0 && !entries[i].is_dir).map(|(i, &id)| (id, i as NodeId)).collect();
+    keyed.par_sort_unstable();
+    let mut gone = vec![false; entries.len()];
+    let mut any = false;
+    for group in keyed.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1) {
+        let size = group.iter().map(|&(_, i)| entries[i as usize].size).max().unwrap_or(0);
+        entries[group[0].1 as usize].size = size;
+        for &(_, i) in &group[1..] {
+            gone[i as usize] = true;
+        }
+        any = true;
+    }
+    if !any {
+        return entries;
+    }
+    let mut new_index = vec![NO_PARENT; entries.len()];
+    let mut next = 0 as NodeId;
+    for (i, &g) in gone.iter().enumerate() {
+        if !g {
+            new_index[i] = next;
+            next += 1;
+        }
+    }
+    entries
+        .into_iter()
+        .zip(gone)
+        .filter(|&(_, g)| !g)
+        .map(|(mut e, _)| {
+            if e.parent != NO_PARENT {
+                e.parent = new_index[e.parent as usize];
+            }
+            e
+        })
+        .collect()
+}
+
+fn mtime(meta: &fs::Metadata) -> i64 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
+}
+
+#[cfg(windows)]
+mod win {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError, HANDLE,
+        INVALID_HANDLE_VALUE, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO,
+        FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo,
+        FileIdExtdDirectoryInfo, GetDriveTypeW, GetFileInformationByHandleEx, GetVolumeInformationW, GetVolumePathNameW,
+        OPEN_EXISTING, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    use super::Found;
+
+    /// A folder to list: the scanned root by its full path, or a folder by its name inside
+    /// an open parent (which saves the kernel from parsing the whole path again).
+    pub enum DirPath {
+        Full(Vec<u16>),
+        Child(Arc<Handle>, Box<[u16]>),
+    }
+
+    pub struct Handle(HANDLE);
+
+    // SAFETY: a kernel handle can be used and closed from any thread.
+    unsafe impl Send for Handle {}
+    unsafe impl Sync for Handle {}
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    const BUF_BYTES: usize = 128 * 1024;
+    const UNIX_EPOCH_FILETIME: i64 = 116_444_736_000_000_000;
+    const NAME_SURROGATE: u32 = 0x2000_0000;
+    const DRIVE_REMOTE: u32 = 4;
+    const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+    thread_local! {
+        static BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; BUF_BYTES / 8]);
+        static NAME: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+
+    pub fn root_path(root: &Path) -> DirPath {
+        DirPath::Full(full_path(root))
+    }
+
+    /// `root` as an absolute UTF-16 path with the `\\?\` prefix and a trailing NUL.
+    pub fn full_path(root: &Path) -> Vec<u16> {
+        let abs = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let s = abs.to_string_lossy().replace('/', "\\");
+        let full = if s.starts_with(r"\\?\") || s.starts_with(r"\\.\") {
+            s
+        } else if let Some(unc) = s.strip_prefix(r"\\") {
+            format!(r"\\?\UNC\{unc}")
+        } else {
+            format!(r"\\?\{s}")
+        };
+        full.encode_utf16().chain([0]).collect()
+    }
+
+    /// Whether file ids under `root` identify files: a local NTFS or ReFS volume.
+    pub fn ids_are_unique(root: &Path) -> bool {
+        use std::os::windows::ffi::OsStrExt;
+        let abs = std::path::absolute(root).unwrap_or_else(|_| root.to_path_buf());
+        let wide: Vec<u16> = abs.as_os_str().encode_wide().chain([0]).collect();
+        let mut volume = [0u16; 1024];
+        if unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+            return false;
+        }
+        if unsafe { GetDriveTypeW(volume.as_ptr()) } == DRIVE_REMOTE {
+            return false;
+        }
+        let mut fs = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                volume.as_ptr(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs.as_mut_ptr(),
+                fs.len() as u32,
+            )
+        };
+        let len = fs.iter().position(|&c| c == 0).unwrap_or(fs.len());
+        ok != 0 && matches!(String::from_utf16_lossy(&fs[..len]).as_str(), "NTFS" | "ReFS")
+    }
+
+    fn open(path: DirPath) -> Option<Handle> {
+        match path {
+            DirPath::Full(p) => {
+                let h = unsafe {
+                    CreateFileW(
+                        p.as_ptr(),
+                        FILE_LIST_DIRECTORY,
+                        SHARE_ALL,
+                        std::ptr::null(),
+                        OPEN_EXISTING,
+                        FILE_FLAG_BACKUP_SEMANTICS,
+                        std::ptr::null_mut(),
+                    )
+                };
+                (h != INVALID_HANDLE_VALUE).then_some(Handle(h))
+            }
+            DirPath::Child(parent, name) => {
+                let bytes = u16::try_from(name.len() * 2).ok()?;
+                let name = UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: name.as_ptr().cast_mut() };
+                let attrs = OBJECT_ATTRIBUTES {
+                    Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: parent.0,
+                    ObjectName: &name,
+                    Attributes: 0,
+                    SecurityDescriptor: std::ptr::null(),
+                    SecurityQualityOfService: std::ptr::null(),
+                };
+                let mut h: HANDLE = std::ptr::null_mut();
+                let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+                let status = unsafe {
+                    NtOpenFile(
+                        &mut h,
+                        FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                        &attrs,
+                        &mut iosb,
+                        SHARE_ALL,
+                        FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT | FILE_OPEN_REPARSE_POINT,
+                    )
+                };
+                (status >= 0).then_some(Handle(h))
+            }
+        }
+    }
+
+    /// Lists one folder, calling `found` for each file and folder (not `.`/`..`, not reparse
+    /// points that point elsewhere) and adding its subfolders to `subdirs`. Returns how many
+    /// errors were met (0 or 1).
+    pub fn list(path: DirPath, found: &mut dyn FnMut(Found), subdirs: &mut Vec<DirPath>) -> u64 {
+        let Some(h) = open(path) else { return 1 };
+        let h = Arc::new(h);
+        BUF.with_borrow_mut(|buf| {
+            NAME.with_borrow_mut(|name| {
+                let mut extended = true;
+                let mut first = true;
+                loop {
+                    let class = if extended { FileIdExtdDirectoryInfo } else { FileFullDirectoryInfo };
+                    let ok = unsafe { GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr().cast(), BUF_BYTES as u32) };
+                    if ok == 0 {
+                        let err = unsafe { GetLastError() };
+                        if err == ERROR_NO_MORE_FILES {
+                            return 0;
+                        }
+                        if first && extended && matches!(err, ERROR_INVALID_PARAMETER | ERROR_INVALID_LEVEL | ERROR_NOT_SUPPORTED) {
+                            extended = false;
+                            continue;
+                        }
+                        return 1;
+                    }
+                    first = false;
+                    let mut on_entry = |f: Found, units: &[u16]| {
+                        if f.is_dir {
+                            subdirs.push(DirPath::Child(Arc::clone(&h), units.into()));
+                        }
+                        found(f);
+                    };
+                    // SAFETY: u16 is no more aligned than u64 and every bit pattern is a valid u16.
+                    let words = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u16>(), buf.len() * 4) };
+                    if !parse(words, extended, name, &mut on_entry) {
+                        return 1;
+                    }
+                }
+            })
+        })
+    }
+
+    /// Walks the chain of directory records the kernel wrote into `buf`, checking every offset
+    /// against the buffer. Returns false when the chain is malformed.
+    pub(super) fn parse(buf: &[u16], extended: bool, name: &mut String, found: &mut dyn FnMut(Found, &[u16])) -> bool {
+        use std::mem::offset_of;
+        type X = FILE_ID_EXTD_DIR_INFO;
+        type F = FILE_FULL_DIR_INFO;
+        let (tag_at, name_at) =
+            if extended { (offset_of!(X, ReparsePointTag), offset_of!(X, FileName)) } else { (offset_of!(F, EaSize), offset_of!(F, FileName)) };
+        let mut at = 0usize;
+        loop {
+            let fields = (
+                u32_at(buf, at + offset_of!(F, NextEntryOffset)),
+                u32_at(buf, at + offset_of!(F, FileAttributes)),
+                u32_at(buf, at + tag_at),
+                u64_at(buf, at + offset_of!(F, EndOfFile)),
+                u64_at(buf, at + offset_of!(F, LastWriteTime)),
+                u32_at(buf, at + offset_of!(F, FileNameLength)),
+            );
+            let (Some(next), Some(attrs), Some(tag), Some(size), Some(written), Some(name_len)) = fields else { return false };
+            let id = if extended {
+                let i = (at + offset_of!(X, FileId)) / 2;
+                let Some(w) = buf.get(i..i + 8) else { return false };
+                w.iter().rev().fold(0u128, |acc, &u| (acc << 16) | u128::from(u))
+            } else {
+                0
+            };
+            let start = (at + name_at) / 2;
+            let Some(units) = start.checked_add(name_len as usize / 2).and_then(|end| buf.get(start..end)) else { return false };
+            let dots = units == [b'.' as u16] || units == [b'.' as u16, b'.' as u16];
+            let surrogate = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 && tag & NAME_SURROGATE != 0;
+            if !dots && !surrogate {
+                decode(units, name);
+                let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let f = Found {
+                    name,
+                    size: if is_dir { 0 } else { size },
+                    is_dir,
+                    hidden: attrs & FILE_ATTRIBUTE_HIDDEN != 0,
+                    modified: unix_seconds(written as i64),
+                    id: if is_dir { 0 } else { id },
+                };
+                found(f, units);
+            }
+            if next == 0 {
+                return true;
+            }
+            if next % 8 != 0 {
+                return false;
+            }
+            at += next as usize;
+            if at >= buf.len() * 2 {
+                return false;
+            }
+        }
+    }
+
+    fn u32_at(buf: &[u16], byte: usize) -> Option<u32> {
+        let i = byte / 2;
+        Some(u32::from(*buf.get(i)?) | (u32::from(*buf.get(i + 1)?) << 16))
+    }
+
+    fn u64_at(buf: &[u16], byte: usize) -> Option<u64> {
+        Some(u64::from(u32_at(buf, byte)?) | (u64::from(u32_at(buf, byte + 4)?) << 32))
+    }
+
+    fn decode(units: &[u16], out: &mut String) {
+        out.clear();
+        if units.iter().all(|&u| u < 0x80) {
+            out.extend(units.iter().map(|&u| u as u8 as char));
+        } else {
+            out.extend(char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        }
+    }
+
+    pub fn unix_seconds(filetime: i64) -> i64 {
+        if filetime < UNIX_EPOCH_FILETIME { 0 } else { (filetime - UNIX_EPOCH_FILETIME) / 10_000_000 }
+    }
+}
+
+#[cfg(not(windows))]
+mod portable {
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+
+    use super::{Found, mtime};
+
+    pub type DirPath = PathBuf;
+
+    pub fn root_path(root: &Path) -> DirPath {
+        root.to_path_buf()
+    }
+
+    pub fn ids_are_unique(_root: &Path) -> bool {
+        true
+    }
+
+    pub fn list(path: DirPath, found: &mut dyn FnMut(Found), subdirs: &mut Vec<DirPath>) -> u64 {
+        let Ok(read) = fs::read_dir(&path) else { return 1 };
+        let mut errors = 0;
+        for entry in read {
+            let Ok(entry) = entry else {
+                errors += 1;
+                continue;
+            };
+            let Ok(meta) = entry.metadata() else {
+                errors += 1;
+                continue;
+            };
+            if !meta.is_dir() && !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if meta.is_dir() {
+                subdirs.push(path.join(&*name));
+            }
+            let id = if meta.is_file() && meta.nlink() > 1 { (u128::from(meta.dev()) << 64) | u128::from(meta.ino()) } else { 0 };
+            found(Found { name: &name, size: if meta.is_dir() { 0 } else { meta.len() }, is_dir: meta.is_dir(), hidden: false, modified: mtime(&meta), id });
+        }
+        errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lostbyte-walk-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn find(t: &Tree, parent: NodeId, name: &str) -> Option<NodeId> {
+        t.children(parent).find(|&c| t.name(c) == name)
+    }
+
+    #[test]
+    fn walks_a_temp_tree() {
+        let dir = temp("basic");
+        fs::create_dir_all(dir.join("a/b")).unwrap();
+        fs::create_dir_all(dir.join("c")).unwrap();
+        fs::write(dir.join("a/b/one.bin"), vec![0u8; 300]).unwrap();
+        fs::write(dir.join("a/two.bin"), vec![0u8; 100]).unwrap();
+        fs::write(dir.join("c/three.bin"), vec![0u8; 50]).unwrap();
+        fs::write(dir.join("top.txt"), vec![0u8; 7]).unwrap();
+
+        let progress = Progress::default();
+        let r = scan(&dir, &progress).unwrap();
+        let t = &r.tree;
+        assert_eq!(t.node(t.root()).size, 457);
+        assert_eq!(t.node(t.root()).files, 4);
+        assert_eq!(t.len(), 8);
+        assert_eq!(progress.found.load(Ordering::Relaxed), 7);
+        let names: Vec<_> = t.children(t.root()).map(|c| t.name(c)).collect();
+        assert_eq!(names, ["a", "c", "top.txt"]);
+        let a = t.children(t.root()).start;
+        assert_eq!(t.node(a).size, 400);
+        assert_eq!(t.orphans, 0);
+        assert_eq!(r.skipped, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn deep_wide_and_unicode_names() {
+        let dir = temp("deep");
+        let mut p = dir.clone();
+        for i in 0..40 {
+            p = p.join(format!("level {i} ü"));
+        }
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("leaf 日本.txt"), [1u8; 11]).unwrap();
+        let wide = dir.join("wide");
+        fs::create_dir_all(&wide).unwrap();
+        for i in 0..3000 {
+            fs::write(wide.join(format!("file-with-a-longish-name-{i:05}.dat")), [0u8; 3]).unwrap();
+        }
+        let r = scan(&dir, &Progress::default()).unwrap();
+        let t = &r.tree;
+        assert_eq!(t.node(t.root()).size, 11 + 9000);
+        assert_eq!(t.node(t.root()).files, 3001);
+        assert_eq!(t.len(), 1 + 40 + 1 + 1 + 3000);
+        let mut id = find(t, t.root(), "level 0 ü").unwrap();
+        for i in 1..40 {
+            id = find(t, id, &format!("level {i} ü")).unwrap();
+        }
+        let leaf = find(t, id, "leaf 日本.txt").unwrap();
+        assert_eq!(t.path_buf(leaf), p.join("leaf 日本.txt"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn hard_links_count_once() {
+        let dir = temp("links");
+        fs::create_dir_all(dir.join("x")).unwrap();
+        fs::create_dir_all(dir.join("y")).unwrap();
+        fs::write(dir.join("x/big.bin"), [0u8; 1000]).unwrap();
+        fs::hard_link(dir.join("x/big.bin"), dir.join("y/link.bin")).unwrap();
+        fs::hard_link(dir.join("x/big.bin"), dir.join("y/link2.bin")).unwrap();
+        fs::write(dir.join("y/own.bin"), [0u8; 5]).unwrap();
+        let r = scan(&dir, &Progress::default()).unwrap();
+        let t = &r.tree;
+        assert_eq!(t.node(t.root()).size, 1005);
+        assert_eq!(t.node(t.root()).files, 2);
+        assert_eq!(t.len(), 5);
+        assert_eq!(t.orphans, 0);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_not_followed() {
+        let dir = temp("junction");
+        fs::create_dir_all(dir.join("real")).unwrap();
+        fs::write(dir.join("real/f.bin"), [0u8; 64]).unwrap();
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("loop"))
+            .arg(&dir)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "mklink /J failed");
+        let r = scan(&dir, &Progress::default()).unwrap();
+        let t = &r.tree;
+        assert_eq!(t.node(t.root()).size, 64);
+        assert!(find(t, t.root(), "loop").is_none());
+        assert_eq!(t.len(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_not_followed() {
+        let dir = temp("symlink");
+        fs::create_dir_all(dir.join("real")).unwrap();
+        fs::write(dir.join("real/f.bin"), [0u8; 64]).unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("loop")).unwrap();
+        let r = scan(&dir, &Progress::default()).unwrap();
+        assert_eq!(r.tree.node(r.tree.root()).size, 64);
+        assert_eq!(r.tree.len(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cancel_stops_the_walk() {
+        let dir = temp("cancel");
+        fs::write(dir.join("f"), [0u8; 1]).unwrap();
+        let progress = Progress::default();
+        progress.cancel.store(true, Ordering::Relaxed);
+        assert!(matches!(scan(&dir, &progress), Err(ScanError::Cancelled)));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn missing_paths_are_refused() {
+        let dir = temp("refuse");
+        assert!(matches!(scan(&dir.join("missing"), &Progress::default()), Err(ScanError::Io(..))));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn merge_keeps_first_link_and_largest_size() {
+        let e = |name: &str, parent, size, is_dir| RawEntry { name: name.into(), parent, size, is_dir, hidden: false, modified: 0 };
+        let entries = vec![
+            e("root", NO_PARENT, 0, true),
+            e("a", 0, 10, false),
+            e("d", 0, 0, true),
+            e("b", 2, 30, false),
+            e("c", 2, 5, false),
+            e("sub", 2, 0, true),
+            e("x", 5, 1, false),
+        ];
+        let ids = [0, 7, 0, 7, 9, 0, 0];
+        let out = merge_hard_links(entries, &ids);
+        let got: Vec<_> = out.iter().map(|e| (&*e.name, e.parent, e.size)).collect();
+        assert_eq!(got, [("root", NO_PARENT, 0), ("a", 0, 30), ("d", 0, 0), ("c", 2, 5), ("sub", 2, 0), ("x", 4, 1)]);
+    }
+
+    #[test]
+    fn flatten_links_children_to_their_folders() {
+        let e = |name: &str, is_dir: bool| RawEntry { name: name.into(), parent: 99, size: u64::from(!is_dir), is_dir, hidden: false, modified: 0 };
+        let inner = Listing { entries: vec![e("f2", false)], ids: vec![0], subdirs: vec![] };
+        let listing = Listing { entries: vec![e("d", true), e("f1", false)], ids: vec![0, 5], subdirs: vec![inner] };
+        let (entries, ids) = flatten(e("root", true), listing);
+        let got: Vec<_> = entries.iter().map(|e| (&*e.name, e.parent)).collect();
+        assert_eq!(got, [("root", 99), ("d", 0), ("f1", 0), ("f2", 1)]);
+        assert_eq!(ids, [0, 0, 5, 0]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn local_ntfs_ids_are_trusted() {
+        assert!(win::ids_are_unique(&std::env::temp_dir()));
+        assert!(!win::ids_are_unique(Path::new("Q:\\no\\such\\drive")));
+    }
+
+    #[cfg(windows)]
+    fn dir_record(next: u32, attrs: u32, size: u64, name: &str, id: u128) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let mut r = vec![0u8; 88];
+        r[0..4].copy_from_slice(&next.to_le_bytes());
+        r[40..48].copy_from_slice(&size.to_le_bytes());
+        r[56..60].copy_from_slice(&attrs.to_le_bytes());
+        r[60..64].copy_from_slice(&(units.len() as u32 * 2).to_le_bytes());
+        r[72..88].copy_from_slice(&id.to_le_bytes());
+        r.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        r
+    }
+
+    #[cfg(windows)]
+    fn parse_bytes(bytes: &[u8]) -> (bool, Vec<(String, u64, bool, u128)>) {
+        let words: Vec<u16> = bytes.chunks(2).map(|c| u16::from_le_bytes([c[0], *c.get(1).unwrap_or(&0)])).collect();
+        let mut got = Vec::new();
+        let mut name = String::new();
+        let ok = win::parse(&words, true, &mut name, &mut |f: Found, _| got.push((f.name.to_string(), f.size, f.is_dir, f.id)));
+        (ok, got)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dir_info_chain_is_bounds_checked() {
+        let mut a = dir_record(0, 0x20, 42, "a.txt", 7);
+        a.resize(104, 0);
+        let len = a.len() as u32;
+        a[0..4].copy_from_slice(&len.to_le_bytes());
+        let mut good = a.clone();
+        good.extend(dir_record(0, 0x10, 99, "sub", 8));
+        let (ok, got) = parse_bytes(&good);
+        assert!(ok);
+        assert_eq!(got, [("a.txt".into(), 42, false, 7), ("sub".into(), 0, true, 0)]);
+
+        let mut past_end = a.clone();
+        past_end[0..4].copy_from_slice(&0x10_0000u32.to_le_bytes());
+        assert!(!parse_bytes(&past_end).0);
+
+        let mut odd = a.clone();
+        odd[0..4].copy_from_slice(&3u32.to_le_bytes());
+        assert!(!parse_bytes(&odd).0);
+
+        let mut long_name = dir_record(0, 0x20, 1, "x", 0);
+        long_name[60..64].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(!parse_bytes(&long_name).0);
+
+        let header_cut = dir_record(0, 0x20, 1, "x", 0);
+        for cut in [0, 2, 30, 70, 87] {
+            assert!(!parse_bytes(&header_cut[..cut]).0, "cut at {cut}");
+        }
+
+        let mut j = dir_record(0, 0x10 | 0x400, 0, "loop", 0);
+        j[68..72].copy_from_slice(&0xA000_0003u32.to_le_bytes());
+        assert_eq!(parse_bytes(&j), (true, vec![]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn filetime_conversion() {
+        assert_eq!(win::unix_seconds(0), 0);
+        assert_eq!(win::unix_seconds(116_444_736_000_000_000), 0);
+        assert_eq!(win::unix_seconds(116_444_736_000_000_000 + 15_000_000), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn root_paths_get_the_long_prefix() {
+        let s = |p: &str| String::from_utf16(&win::full_path(Path::new(p))).unwrap();
+        assert_eq!(s("C:\\"), "\\\\?\\C:\\\0");
+        assert_eq!(s("C:/Users"), "\\\\?\\C:\\Users\0");
+        assert_eq!(s("\\\\server\\share"), "\\\\?\\UNC\\server\\share\0");
+        assert_eq!(s("\\\\?\\D:\\x"), "\\\\?\\D:\\x\0");
+    }
+}
+
+#[cfg(test)]
+mod pool_tests {
+    #[test]
+    fn scans_run_on_their_own_pool() {
+        let pool = super::scan_pool().expect("scan pool");
+        assert!(pool.current_num_threads() >= 4);
+        let inside = pool.install(|| rayon::current_thread_index().is_some() && rayon::current_num_threads() == pool.current_num_threads());
+        assert!(inside);
+        let tmp = std::env::temp_dir().join(format!("lostbyte-pool-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join("a")).unwrap();
+        std::fs::write(tmp.join("a/f.bin"), [0u8; 10]).unwrap();
+        let r = super::scan(&tmp, &crate::scan::Progress::default()).unwrap();
+        assert_eq!(r.tree.node(r.tree.root()).size, 10);
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn running_flag_is_set_while_a_scan_holds_it() {
+        let _g = crate::scan::RunningGuard::new();
+        assert!(crate::scan::is_running());
+    }
+
+    #[test]
+    fn a_single_file_scans_as_its_folder_with_one_child() {
+        let dir = std::env::temp_dir().join(format!("lostbyte-onefile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("other.bin"), [0u8; 10]).unwrap();
+        let f = dir.join("clip.mp4");
+        std::fs::write(&f, [1u8; 1234]).unwrap();
+        let r = super::scan(&f, &crate::scan::Progress::default()).unwrap();
+        let t = &r.tree;
+        assert_eq!(t.len(), 2);
+        assert_eq!(t.path_buf(t.root()), dir);
+        let child = t.children(t.root()).start;
+        assert_eq!((t.name(child).as_ref(), t.node(child).size), ("clip.mp4", 1234));
+        assert_eq!(t.node(t.root()).size, 1234);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

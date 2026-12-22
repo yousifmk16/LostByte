@@ -1,0 +1,582 @@
+//! Multi-selection and the right-click menu for every file list. Each list (Analyze tree,
+//! Biggest files, Shrink files, History) registers a [`FileList`]; this module keeps its
+//! [`Selection`], turns `ListSel` clicks, drags and keys into selection changes, and runs the
+//! menu's actions on the whole selection: Preview, Open, Open in Explorer, Copy path,
+//! Encode / Compress / Encode + compress (through the shrink queue), and the list's own.
+
+use std::cell::RefCell;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use lostbyte_core::format;
+use slint::{ComponentHandle, ModelRc, VecModel, Weak};
+
+use crate::selection::Selection;
+use crate::shrink_view::modes::{self, Mode};
+use crate::{AppWindow, ListSel, MenuEntry};
+
+pub const TREE: i32 = 0;
+pub const BIGGEST: i32 = 1;
+pub const SHRINK: i32 = 2;
+pub const HISTORY: i32 = 3;
+const LISTS: usize = 4;
+
+/// Files opened at once by Open and Open in Explorer.
+const OPEN_AT_MOST: usize = 8;
+/// Files whose size estimate is worked out for the menu; the rest are counted alike.
+const ESTIMATE_AT_MOST: usize = 200;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub key: u64,
+    pub path: PathBuf,
+    pub size: u64,
+    pub is_dir: bool,
+}
+
+/// One menu line a list adds of its own.
+pub struct Extra {
+    pub id: &'static str,
+    pub label: String,
+    pub detail: String,
+    pub danger: bool,
+}
+
+pub trait FileList {
+    /// Keys of the rows, top to bottom.
+    fn keys(&self) -> Vec<u64>;
+    fn item(&self, row: usize) -> Option<Item>;
+    /// Batch lookup for many rows at once (lists with derived row sets override to avoid O(N^2)).
+    fn items(&self, rows: &[usize]) -> Vec<Item> {
+        rows.iter().filter_map(|&r| self.item(r)).collect()
+    }
+    /// Shows `sel` on the rows (their `selected` flags, the focused row).
+    fn show(&self, sel: &Selection<u64>);
+    /// A plain click (no Ctrl or Shift) or Enter on a row: the list's own action.
+    fn clicked(&self, _row: usize) {}
+    fn scroll_to(&self, _row: usize) {}
+    /// ← and → in the preview go through every row, not only the selected ones.
+    fn browse_all(&self) -> bool {
+        true
+    }
+    fn can_shrink(&self) -> bool {
+        false
+    }
+    /// Shrinkable files covered by `items` (lists with folders can expand folders into their files).
+    fn shrink_files(&self, items: &[Item]) -> Vec<(PathBuf, u64)> {
+        items.iter().filter(|i| !i.is_dir).map(|i| (i.path.clone(), i.size)).collect()
+    }
+    fn extras(&self, _items: &[Item]) -> Vec<Extra> {
+        Vec::new()
+    }
+    fn run_extra(&self, _id: &str, _items: &[Item]) {}
+    /// Delete key: the list's Recycle Bin entry, if it has one.
+    fn delete_id(&self) -> Option<&'static str> {
+        None
+    }
+}
+
+#[derive(Default)]
+struct Lists {
+    ui: Option<Weak<AppWindow>>,
+    lists: Vec<Option<Rc<dyn FileList>>>,
+    sel: Vec<Selection<u64>>,
+    /// The open menu: its list, the items it acts on, and a number that tells its late
+    /// estimates from a newer menu's.
+    menu: Option<(i32, Vec<Item>)>,
+    menu_serial: u64,
+    menu_cancel: Option<Arc<AtomicBool>>,
+}
+
+thread_local! {
+    static LISTS_STATE: RefCell<Lists> = RefCell::new(Lists {
+        lists: (0..LISTS).map(|_| None).collect(),
+        sel: (0..LISTS).map(|_| Selection::default()).collect(),
+        ..Lists::default()
+    });
+}
+
+fn with<R>(f: impl FnOnce(&mut Lists) -> R) -> R {
+    LISTS_STATE.with(|l| f(&mut l.borrow_mut()))
+}
+
+fn list(id: i32) -> Option<Rc<dyn FileList>> {
+    with(|l| l.lists.get(id as usize).cloned().flatten())
+}
+
+fn ui() -> Option<AppWindow> {
+    with(|l| l.ui.clone()).and_then(|w| w.upgrade())
+}
+
+/// A key for a path: the same path gives the same key across refreshes.
+pub fn path_key(p: &Path) -> u64 {
+    let mut h = DefaultHasher::new();
+    p.hash(&mut h);
+    h.finish()
+}
+
+pub fn register(id: i32, l: Rc<dyn FileList>) {
+    with(|s| {
+        if let Some(slot) = s.lists.get_mut(id as usize) {
+            *slot = Some(l);
+        }
+    });
+}
+
+fn sel_of(id: i32) -> Selection<u64> {
+    with(|l| l.sel.get(id as usize).cloned().unwrap_or_default())
+}
+
+fn set_sel(id: i32, s: Selection<u64>) {
+    with(|l| {
+        if let Some(slot) = l.sel.get_mut(id as usize) {
+            *slot = s;
+        }
+    });
+}
+
+/// Changes list `id`'s selection with `f(selection, keys)` and shows the result.
+fn change<R>(id: i32, f: impl FnOnce(&mut Selection<u64>, &[u64]) -> R) -> Option<R> {
+    let l = list(id)?;
+    let keys = l.keys();
+    let mut s = sel_of(id);
+    let r = f(&mut s, &keys);
+    set_sel(id, s.clone());
+    l.show(&s);
+    Some(r)
+}
+
+pub fn is_selected(id: i32, key: u64) -> bool {
+    with(|l| l.sel.get(id as usize).is_some_and(|s| s.contains(&key)))
+}
+
+pub fn selected_count(id: i32) -> usize {
+    with(|l| l.sel.get(id as usize).map_or(0, Selection::len))
+}
+
+/// After the rows changed: forgets keys that are gone, without redrawing (for lists that
+/// read [`is_selected`] while they build their rows).
+pub fn retain(id: i32, keys: &[u64]) {
+    with(|l| {
+        if let Some(s) = l.sel.get_mut(id as usize) {
+            s.retain(keys);
+        }
+    });
+}
+
+/// After the rows changed: forgets keys that are gone and shows the rest.
+pub fn refreshed(id: i32) {
+    change(id, |s, keys| s.retain(keys));
+}
+
+pub fn clear(id: i32) {
+    change(id, |s, _| s.clear());
+}
+
+/// Selects only `key` (another part of the page picked an item, like the treemap).
+pub fn select_only(id: i32, key: u64) {
+    change(id, |s, keys| {
+        if let Some(i) = keys.iter().position(|&k| k == key) {
+            s.click(keys, i);
+        } else {
+            s.clear();
+        }
+    });
+}
+
+/// The selected items, top to bottom.
+pub fn selection(id: i32) -> Vec<Item> {
+    let Some(l) = list(id) else { return Vec::new() };
+    let keys = l.keys();
+    let rows = sel_of(id).indices(&keys);
+    l.items(&rows)
+}
+
+fn cancel_menu_estimate() {
+    with(|l| {
+        if let Some(c) = l.menu_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+    });
+}
+
+pub fn connect(ui: &AppWindow) {
+    with(|l| l.ui = Some(ui.as_weak()));
+    let s = ui.global::<ListSel>();
+    s.on_clicked(|id, row, ctrl, shift| {
+        cancel_menu_estimate();
+        let row = row.max(0) as usize;
+        change(id, |s, keys| match (ctrl, shift) {
+            (false, false) => s.click(keys, row),
+            (true, false) => s.toggle(keys, row),
+            (add, true) => s.range(keys, row, add),
+        });
+        if !ctrl
+            && !shift
+            && let Some(l) = list(id)
+        {
+            l.clicked(row);
+        }
+    });
+    s.on_dragged(|id, from, to| {
+        cancel_menu_estimate();
+        change(id, |s, keys| s.drag(keys, i64::from(from), i64::from(to)));
+    });
+    s.on_activated(|id, row| {
+        let item = list(id).and_then(|l| l.item(row.max(0) as usize));
+        if item.is_some_and(|i| !i.is_dir) {
+            preview(id);
+        }
+    });
+    s.on_key(key);
+    s.on_menu(|id, row, x, y| open_menu(id, row.max(0) as usize, x, y));
+    s.on_menu_chosen(|what| {
+        let Some((id, items)) = with(|l| {
+            if let Some(c) = l.menu_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            l.menu.take()
+        }) else {
+            return;
+        };
+        run(id, what.as_str(), &items);
+    });
+}
+
+/// For screenshots: `LOSTBYTE_DEMO_SELECT=1:0,2,3@640,420` selects rows 0, 2 and 3 of list 1
+/// once it has rows, then opens the menu at (640, 420) when a position is given.
+pub fn demo_from_env() {
+    let Some(spec) = std::env::var("LOSTBYTE_DEMO_SELECT").ok().filter(|v| !v.is_empty()) else { return };
+    let (head, at) = spec.split_once('@').map_or((spec.as_str(), None), |(h, a)| (h, Some(a.to_string())));
+    let Some((id, rows)) = head.split_once(':') else { return };
+    let Ok(id) = id.trim().parse::<i32>() else { return };
+    let rows: Vec<usize> = rows.split(',').filter_map(|r| r.trim().parse().ok()).collect();
+    let at: Option<(f32, f32)> = at.and_then(|a| {
+        let (x, y) = a.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    });
+    let timer = Rc::new(slint::Timer::default());
+    let t = timer.clone();
+    timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(500), move || {
+        let ready = list(id).is_some_and(|l| rows.iter().all(|&r| r < l.keys().len()));
+        if !ready {
+            return;
+        }
+        t.stop();
+        change(id, |s, keys| {
+            s.clear();
+            for &r in &rows {
+                s.toggle(keys, r);
+            }
+        });
+        if let (Some((x, y)), Some(&r)) = (at, rows.first()) {
+            open_menu(id, r, x, y);
+        }
+    });
+    std::mem::forget(timer);
+}
+
+fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
+    cancel_menu_estimate();
+    let Some(l) = list(id) else { return false };
+    let step = |delta: i64| {
+        let at = change(id, |s, keys| s.step(keys, delta, shift)).flatten();
+        if let Some(row) = at {
+            l.scroll_to(row);
+        }
+        true
+    };
+    match name.as_str() {
+        "up" => step(-1),
+        "down" => step(1),
+        "pageup" => step(-10),
+        "pagedown" => step(10),
+        "home" => step(i64::MIN / 2),
+        "end" => step(i64::MAX / 2),
+        "a" if ctrl => {
+            change(id, |s, keys| s.select_all(keys));
+            true
+        }
+        "esc" => {
+            let had = selected_count(id) > 0;
+            clear(id);
+            had
+        }
+        "space" => {
+            preview(id);
+            true
+        }
+        "enter" => {
+            let keys = l.keys();
+            match sel_of(id).focus_index(&keys) {
+                Some(row) => {
+                    l.clicked(row);
+                    true
+                }
+                None => false,
+            }
+        }
+        "delete" => match l.delete_id() {
+            Some(what) => {
+                let items = selection(id);
+                if !items.is_empty() {
+                    run(id, what, &items);
+                }
+                true
+            }
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+/// Opens the preview on the focused row; ← → go through the selection, or the whole list
+/// when only one row is selected and the list allows it.
+pub fn preview(id: i32) {
+    let Some(l) = list(id) else { return };
+    let keys = l.keys();
+    let s = sel_of(id);
+    let focus = s.focus_index(&keys);
+    let picked = s.indices(&keys);
+    let rows: Vec<usize> = if picked.len() > 1 || !l.browse_all() { picked } else { (0..keys.len()).collect() };
+    let items: Vec<Item> = l.items(&rows).into_iter().filter(|i| !i.is_dir).collect();
+    let at_path = focus.and_then(|r| l.item(r)).map(|i| i.path);
+    let at = at_path.and_then(|p| items.iter().position(|i| i.path == p)).unwrap_or(0);
+    crate::preview::open(items.into_iter().map(|i| i.path).collect(), at);
+}
+
+fn entry(id: &str, label: &str, detail: String, keys: &str, enabled: bool, gap: bool) -> MenuEntry {
+    MenuEntry {
+        id: id.into(),
+        label: label.into(),
+        detail: detail.into(),
+        keys: keys.into(),
+        enabled,
+        danger: false,
+        gap,
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", format::count(n as u64), if n == 1 { one } else { many })
+}
+
+/// Text for a mode's line: how many files it takes and, once known, the saving.
+fn mode_detail(mode: Mode, files: usize, saving: Option<u64>) -> String {
+    let what = match mode {
+        Mode::Encode => "re-encode",
+        Mode::Compress => "lossless",
+        Mode::Both => "encode + lossless",
+    };
+    let n = plural(files, "file", "files");
+    match saving {
+        None => format!("{what} · {n} · estimating…"),
+        Some(0) => format!("{what} · {n} · little to gain"),
+        Some(b) => format!("{what} · {n} · ~{} saved", format::bytes(b)),
+    }
+}
+
+fn open_menu(id: i32, row: usize, x: f32, y: f32) {
+    let (Some(l), Some(ui)) = (list(id), ui()) else { return };
+    let keys = l.keys();
+    if keys.get(row).is_some_and(|k| !is_selected(id, *k)) {
+        change(id, |s, keys| s.click(keys, row));
+    }
+    let items = selection(id);
+    if items.is_empty() {
+        return;
+    }
+    let files: Vec<&Item> = items.iter().filter(|i| !i.is_dir).collect();
+    let mut lines = vec![
+        entry("preview", "Preview", String::new(), "Space", !files.is_empty(), false),
+        entry("open", "Open", String::new(), "", items.len() <= OPEN_AT_MOST, false),
+        entry("explorer", "Open in Explorer", String::new(), "", true, false),
+        entry("copy", if items.len() == 1 { "Copy path" } else { "Copy paths" }, String::new(), "", true, false),
+    ];
+    let shrinkable: Vec<(PathBuf, u64, crate::shrink_view::Kind)> = if l.can_shrink() {
+        l.shrink_files(&items)
+            .into_iter()
+            .filter_map(|(path, size)| Some((path.clone(), size, modes::kind_of(&path)?)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let kinds: Vec<_> = shrinkable.iter().map(|f| f.2).collect();
+    let menu_modes = modes::menu_modes(&kinds);
+    for (n, m) in menu_modes.iter().enumerate() {
+        let count = kinds.iter().filter(|&&k| m.applies(k)).count();
+        lines.push(entry(m.id(), m.label(), mode_detail(*m, count, None), "", true, n == 0));
+    }
+    for (n, e) in l.extras(&items).into_iter().enumerate() {
+        let mut line = entry(e.id, &e.label, e.detail, if Some(e.id) == l.delete_id() { "Del" } else { "" }, true, n == 0);
+        line.danger = e.danger;
+        lines.push(line);
+    }
+    let size: u64 = items.iter().map(|i| i.size).sum();
+    let title = if items.len() == 1 {
+        items[0].path.file_name().map_or_else(|| items[0].path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    } else {
+        format!("{} · {}", plural(items.len(), "item", "items"), format::bytes(size))
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let serial = with(|s| {
+        if let Some(prev) = s.menu_cancel.replace(Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Relaxed);
+        }
+        s.menu = Some((id, items));
+        s.menu_serial += 1;
+        s.menu_serial
+    });
+    let s = ui.global::<ListSel>();
+    s.set_menu_title(title.into());
+    s.set_menu_items(ModelRc::new(VecModel::from(lines)));
+    s.set_menu_x(x);
+    s.set_menu_y(y);
+    ui.invoke_show_file_menu();
+    if !menu_modes.is_empty() {
+        estimate(serial, cancel, shrinkable, menu_modes);
+    }
+}
+
+/// Works out each mode's saving on a thread and fills it into the open menu.
+fn estimate(serial: u64, cancel: Arc<AtomicBool>, files: Vec<(PathBuf, u64, crate::shrink_view::Kind)>, wanted: Vec<Mode>) {
+    let preset = crate::shrink_view::video_preset();
+    let opts = crate::shrink_view::options::current();
+    let probe = crate::preview::video::tools().is_some();
+    let _ = std::thread::Builder::new().name("menu-estimate".into()).spawn(move || {
+        let sample = &files[..files.len().min(ESTIMATE_AT_MOST)];
+        let mut out = Vec::new();
+        for m in wanted {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let (mut saved, mut seen, mut all) = (0u64, 0u64, 0u64);
+            for (_, size, kind) in &files {
+                if m.applies(*kind) {
+                    all += size;
+                }
+            }
+            for (path, size, kind) in sample.iter().filter(|f| m.applies(f.2)) {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                if std::fs::symlink_metadata(path).is_ok_and(|meta| lostbyte_shrink::is_unsafe_to_read(&meta)) {
+                    continue;
+                }
+                let r = modes::ratio(*kind, m, path, preset, &opts, probe);
+                saved += (*size as f64 * (1.0 - r)) as u64;
+                seen += size;
+            }
+            let total = if seen > 0 { (saved as f64 * all as f64 / seen as f64) as u64 } else { 0 };
+            let count = files.iter().filter(|f| m.applies(f.2)).count();
+            out.push((m, count, total));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        let _ = slint::invoke_from_event_loop(move || {
+            if with(|s| s.menu_serial) != serial {
+                return;
+            }
+            let Some(ui) = ui() else { return };
+            let s = ui.global::<ListSel>();
+            let model = s.get_menu_items();
+            for i in 0..slint::Model::row_count(&model) {
+                let Some(mut e) = slint::Model::row_data(&model, i) else { continue };
+                if let Some((m, count, total)) = out.iter().find(|(m, ..)| m.id() == e.id.as_str()) {
+                    e.detail = mode_detail(*m, *count, Some(*total)).into();
+                    slint::Model::set_row_data(&model, i, e);
+                }
+            }
+        });
+    });
+}
+
+/// Runs a menu action on list `id`'s selection (the action bar's buttons with several rows).
+pub fn act(id: i32, what: &str) {
+    let items = selection(id);
+    if !items.is_empty() {
+        run(id, what, &items);
+    }
+}
+
+fn status(text: String) {
+    if let Some(ui) = ui() {
+        ui.set_status(text.into());
+    }
+}
+
+fn run(id: i32, what: &str, items: &[Item]) {
+    match what {
+        "preview" => preview(id),
+        "open" => {
+            for i in items.iter().take(OPEN_AT_MOST) {
+                if let Err(e) = crate::deep_scan::shell_open(&i.path.display().to_string(), "") {
+                    status(e.to_string());
+                }
+            }
+        }
+        "explorer" => {
+            let mut folders: Vec<&Path> = Vec::new();
+            for i in items {
+                let folder = i.path.parent().unwrap_or(&i.path);
+                if !folders.contains(&folder) {
+                    folders.push(folder);
+                    crate::temp_files_view::open_folder(&i.path);
+                }
+                if folders.len() >= OPEN_AT_MOST {
+                    break;
+                }
+            }
+        }
+        "copy" => {
+            let text = items.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>().join("\r\n");
+            let msg = match crate::analyze_actions::copy_text(&text) {
+                Ok(()) if items.len() == 1 => format!("Copied {}", items[0].path.display()),
+                Ok(()) => format!("Copied {} paths", format::count(items.len() as u64)),
+                Err(e) => format!("Could not copy: {e}"),
+            };
+            status(msg);
+        }
+        other => {
+            if let Some(mode) = Mode::from_id(other) {
+                let files: Vec<(PathBuf, u64)> = list(id)
+                    .map(|l| l.shrink_files(items))
+                    .unwrap_or_else(|| items.iter().filter(|i| !i.is_dir).map(|i| (i.path.clone(), i.size)).collect());
+                let msg = match crate::shrink_view::start_files(files, mode) {
+                    Ok(n) => format!(
+                        "{}: {} sent to the shrink queue. Follow it on the Shrink tab; History can undo each one.",
+                        mode.label(),
+                        plural(n, "file", "files")
+                    ),
+                    Err(e) => e,
+                };
+                status(msg);
+            } else if let Some(l) = list(id) {
+                l.run_extra(other, items);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_keys_are_stable() {
+        assert_eq!(path_key(Path::new(r"C:\a\b.jpg")), path_key(&PathBuf::from(r"C:\a\b.jpg")));
+        assert_ne!(path_key(Path::new("a")), path_key(Path::new("b")));
+    }
+
+    #[test]
+    fn mode_lines_say_what_and_how_much() {
+        assert_eq!(mode_detail(Mode::Encode, 3, None), "re-encode · 3 files · estimating…");
+        assert_eq!(mode_detail(Mode::Compress, 1, Some(0)), "lossless · 1 file · little to gain");
+        assert!(mode_detail(Mode::Both, 2, Some(5 << 20)).ends_with("~5.0 MB saved"));
+    }
+}

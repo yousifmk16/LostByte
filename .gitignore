@@ -1,0 +1,8 @@
+/target
+*.csv
+
+.claude/
+.agents/
+screenshots/
+target-*/
+/dist

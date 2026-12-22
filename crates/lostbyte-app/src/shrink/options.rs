@@ -1,0 +1,328 @@
+//! The Shrink page's options, saved as `key=value` lines in `options.txt` next to
+//! the change log, so a demo journal (`LOSTBYTE_JOURNAL`) keeps its own options too.
+
+use std::path::{Component, Path, PathBuf};
+
+use lostbyte_shrink::image::{JpegShrinker, PngShrinker};
+
+pub const JPEG_CHOICES: [&str; 4] =
+    ["Optimized JPEG (q82)", "Gentle (q90)", "Smaller (q75)", "Lossless only"];
+pub const JPEG_PILLS: [&str; 4] = ["Balanced", "Gentle", "Smaller", "Lossless"];
+pub const PNG_CHOICES: [&str; 3] = ["Lossless · balanced", "Lossless · fast", "Lossless · smallest (slow)"];
+pub const PNG_PILLS: [&str; 3] = ["Balanced", "Fast", "Smallest"];
+pub const MIN_SAVING_PILLS: [&str; 4] = ["5%", "10%", "20%", "30%"];
+const MIN_SAVING: [f64; 4] = [0.05, 0.10, 0.20, 0.30];
+pub const VMAF_PILLS: [&str; 4] = ["Off", "93+", "90+", "85+"];
+const VMAF_MIN: [Option<f64>; 4] = [None, Some(93.0), Some(90.0), Some(85.0)];
+pub const AUDIO_BITRATE_PILLS: [&str; 3] = ["96k", "128k", "192k"];
+pub const AUDIO_BITRATES_KBPS: [u32; 3] = [96, 128, 192];
+pub const VIDEO_MODE_COUNT: usize = 6;
+pub const DEFAULT_VIDEO_MODE: usize = 1; // AV1 · Slow
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Options {
+    pub jpeg: usize,
+    pub png: usize,
+    pub min_saving: usize,
+    pub tight_disk: bool,
+    pub exclude: Vec<PathBuf>,
+    pub vmaf: usize,
+    /// 0=AV1 Fast, 1=AV1 Slow, 2=H.265 Fast, 3=H.265 Slow, 4=H.264 Fast, 5=H.264 Slow.
+    pub video_mode: usize,
+    /// Expert mode CRF/CQ override (18..=40, lower = sharper).
+    pub expert_crf: u32,
+    /// Expert mode encoding speed preset (1 slowest ..= 10 fastest).
+    pub expert_speed: u32,
+    /// Expert mode audio bitrate index into `AUDIO_BITRATES_KBPS`.
+    pub expert_audio: usize,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            jpeg: 0,
+            png: 0,
+            min_saving: 1,
+            tight_disk: false,
+            exclude: Vec::new(),
+            vmaf: 0,
+            video_mode: DEFAULT_VIDEO_MODE,
+            expert_crf: 28,
+            expert_speed: 4,
+            expert_audio: 1,
+        }
+    }
+}
+
+fn at<T: Copy>(table: &[T], i: usize) -> T {
+    table[i.min(table.len() - 1)]
+}
+
+impl Options {
+    pub fn jpeg_shrinker(&self) -> JpegShrinker {
+        let mut j = JpegShrinker::default();
+        match self.jpeg.min(3) {
+            1 => {
+                j.target_quality = 90;
+                j.max_skip_quality = 92;
+            }
+            2 => {
+                j.target_quality = 75;
+                j.max_skip_quality = 80;
+            }
+            3 => j.allow_lossy = false,
+            _ => {}
+        }
+        j
+    }
+
+    pub fn jpeg_lossy(&self) -> bool {
+        self.jpeg.min(3) != 3
+    }
+
+    pub fn png_shrinker(&self) -> PngShrinker {
+        PngShrinker { level: at(&[2, 1, 4], self.png), ..PngShrinker::default() }
+    }
+
+    pub fn min_saving(&self) -> f64 {
+        at(&MIN_SAVING, self.min_saving)
+    }
+
+    pub fn vmaf_min(&self) -> Option<f64> {
+        at(&VMAF_MIN, self.vmaf)
+    }
+
+    pub fn expert_video(&self, enabled: bool) -> Option<lostbyte_shrink::video::ExpertVideo> {
+        enabled.then(|| lostbyte_shrink::video::ExpertVideo {
+            crf: self.expert_crf.clamp(18, 40),
+            speed: self.expert_speed.clamp(1, 10),
+            audio_kbps: at(&AUDIO_BITRATES_KBPS, self.expert_audio),
+        })
+    }
+
+    /// `path` is one of the folders to leave out, or inside one (case-insensitive on Windows).
+    #[cfg(test)]
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        self.exclude_matcher().matches(path)
+    }
+
+    /// Pre-normalises `exclude` once so tree walks do not repeat it per folder.
+    pub fn exclude_matcher(&self) -> ExcludeMatcher {
+        ExcludeMatcher {
+            prefixes: self.exclude.iter().map(|f| norm_components(f)).filter(|v| !v.is_empty()).collect(),
+        }
+    }
+
+    pub fn to_text(&self) -> String {
+        let list = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("|");
+        format!(
+            "jpeg={}\npng={}\nmin_saving={}\ntight_disk={}\nexclude={}\nvmaf={}\nvideo_mode={}\nexpert_crf={}\nexpert_speed={}\nexpert_audio={}\n",
+            self.jpeg,
+            self.png,
+            self.min_saving,
+            u8::from(self.tight_disk),
+            list(&self.exclude),
+            self.vmaf,
+            self.video_mode,
+            self.expert_crf,
+            self.expert_speed,
+            self.expert_audio,
+        )
+    }
+
+    pub fn from_text(text: &str) -> Options {
+        let mut o = Options::default();
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let n = |max: usize| v.parse::<usize>().ok().filter(|n| *n < max);
+            match k {
+                "jpeg" => o.jpeg = n(JPEG_CHOICES.len()).unwrap_or(o.jpeg),
+                "png" => o.png = n(PNG_CHOICES.len()).unwrap_or(o.png),
+                "min_saving" => o.min_saving = n(MIN_SAVING.len()).unwrap_or(o.min_saving),
+                "tight_disk" => o.tight_disk = v == "1",
+                "exclude" => o.exclude = parse_folders(v),
+                // Lines of removed options (wof, wof_age, keep_rule, ...) are ignored.
+                "vmaf" => o.vmaf = n(VMAF_MIN.len()).unwrap_or(o.vmaf),
+                "video_mode" => o.video_mode = n(VIDEO_MODE_COUNT).unwrap_or(o.video_mode),
+                "expert_crf" => {
+                    o.expert_crf = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|c| (18..=40).contains(c))
+                        .unwrap_or(o.expert_crf);
+                }
+                "expert_speed" => {
+                    o.expert_speed = v
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|s| (1..=10).contains(s))
+                        .unwrap_or(o.expert_speed);
+                }
+                "expert_audio" => o.expert_audio = n(AUDIO_BITRATES_KBPS.len()).unwrap_or(o.expert_audio),
+                _ => {}
+            }
+        }
+        o
+    }
+
+    pub fn load(path: &Path) -> Options {
+        std::fs::read_to_string(path).map(|t| Options::from_text(&t)).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("txt.tmp");
+        std::fs::write(&tmp, self.to_text())?;
+        std::fs::rename(&tmp, path)
+    }
+}
+
+/// Pre-normalised exclude folders for repeated prefix checks during tree walks.
+pub struct ExcludeMatcher {
+    prefixes: Vec<Vec<String>>,
+}
+
+impl ExcludeMatcher {
+    pub fn is_empty(&self) -> bool {
+        self.prefixes.is_empty()
+    }
+
+    pub fn matches(&self, path: &Path) -> bool {
+        if self.prefixes.is_empty() {
+            return false;
+        }
+        let p = norm_components(path);
+        self.prefixes.iter().any(|f| p.len() >= f.len() && p[..f.len()] == f[..])
+    }
+}
+
+fn norm_components(p: &Path) -> Vec<String> {
+    p.components()
+        .filter(|c| !matches!(c, Component::CurDir))
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+            if cfg!(windows) { s.to_lowercase() } else { s }
+        })
+        .collect()
+}
+
+/// Folders typed by the user, separated by `;`, `|` or new lines. Only absolute paths are
+/// kept, without duplicates.
+pub fn parse_folders(text: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    for part in text.split([';', '|', '\n', '\r']) {
+        let p = PathBuf::from(part.trim().trim_matches('"'));
+        if p.is_absolute() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+pub fn folders_text(v: &[PathBuf]) -> String {
+    v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ")
+}
+
+pub fn options_path() -> PathBuf {
+    super::jobs::journal_path().parent().map_or_else(|| PathBuf::from("options.txt"), |d| d.join("options.txt"))
+}
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<Options>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The options in use on the UI thread, loaded on first use.
+pub fn current() -> Options {
+    CURRENT.with(|c| c.borrow_mut().get_or_insert_with(|| Options::load(&options_path())).clone())
+}
+
+/// Changes the options in use and saves them.
+pub fn change(f: impl FnOnce(&mut Options)) -> Options {
+    let o = CURRENT.with(|c| {
+        let mut c = c.borrow_mut();
+        let o = c.get_or_insert_with(|| Options::load(&options_path()));
+        f(o);
+        o.clone()
+    });
+    let _ = o.save(&options_path());
+    o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn abs(s: &str) -> PathBuf {
+        if cfg!(windows) { PathBuf::from(format!("C:\\{s}")) } else { PathBuf::from(format!("/{s}")) }
+    }
+
+    #[test]
+    fn round_trips_through_text() {
+        let o = Options {
+            jpeg: 3,
+            png: 2,
+            min_saving: 3,
+            tight_disk: true,
+            exclude: vec![abs("a b"), abs("c")],
+            vmaf: 2,
+            video_mode: 4,
+            expert_crf: 24,
+            expert_speed: 7,
+            expert_audio: 2,
+        };
+        assert_eq!(Options::from_text(&o.to_text()), o);
+        assert_eq!(o.expert_video(false), None);
+        assert_eq!(
+            o.expert_video(true),
+            Some(lostbyte_shrink::video::ExpertVideo { crf: 24, speed: 7, audio_kbps: 192 })
+        );
+    }
+
+    #[test]
+    fn bad_or_missing_values_fall_back_to_defaults() {
+        let o = Options::from_text("jpeg=99\npng=x\nnonsense\nmin_saving=-1\nwof_age=4\nkeep_rule=2\n=\n");
+        let d = Options::default();
+        assert_eq!(o, d, "bad values and lines of removed options are ignored");
+        assert_eq!(Options::from_text(""), d);
+        assert_eq!(Options::from_text("vmaf=7").vmaf, 0);
+        assert_eq!(Options::from_text("vmaf=1").vmaf_min(), Some(93.0));
+        assert_eq!(d.vmaf_min(), None);
+    }
+
+    #[test]
+    fn choices_map_to_engine_settings() {
+        let mut o = Options::default();
+        assert_eq!(o.jpeg_shrinker().target_quality, 82);
+        assert!((o.min_saving() - 0.10).abs() < 1e-9);
+        assert_eq!(o.png_shrinker().level, 2);
+        o.jpeg = 3;
+        assert!(!o.jpeg_shrinker().allow_lossy && !o.jpeg_lossy());
+        o.jpeg = 1;
+        let j = o.jpeg_shrinker();
+        assert!(j.target_quality < j.max_skip_quality && j.allow_lossy);
+    }
+
+    #[test]
+    fn folder_lists_keep_absolute_paths_only() {
+        let text = format!("{} ; relative\\x;\"{}\" ;;{}", abs("A").display(), abs("B").display(), abs("A").display());
+        assert_eq!(parse_folders(&text), vec![abs("A"), abs("B")]);
+        let o = Options { exclude: vec![abs("Skip")], ..Options::default() };
+        assert!(o.is_excluded(&abs("Skip").join("f.png")));
+        assert!(!o.is_excluded(&abs("Skipped").join("f.png")));
+    }
+
+    #[test]
+    fn saves_and_loads_atomically() {
+        let dir = std::env::temp_dir().join(format!("lostbyte-options-{}", std::process::id()));
+        let path = dir.join("options.txt");
+        let o = Options { jpeg: 2, tight_disk: true, ..Options::default() };
+        o.save(&path).unwrap();
+        assert_eq!(Options::load(&path), o);
+        assert!(!path.with_extension("txt.tmp").exists());
+        assert_eq!(Options::load(&dir.join("missing.txt")), Options::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,336 @@
+// In-app preview of a file from any list: pictures, PDF pages, videos (muted playback with a
+// seek bar), and for everything else the shell thumbnail with name, size and dates.
+// Space, double-click or the right-click menu opens it; Esc closes. Logic in src/preview/.
+
+import { Theme, ThemedButton, Shimmer } from "theme.slint";
+
+export global PreviewState {
+    in-out property <bool> open;
+    in property <string> name;
+    // "12.3 MB · changed today 10:20 · made Sat 19 Dec"
+    in property <string> detail;
+    // "Video · 1920 × 1080 · 2 min 10 s"
+    in property <string> kind-text;
+    // 0 other, 1 picture, 2 PDF, 3 video
+    in property <int> kind;
+    in property <image> picture;
+    in property <bool> has-picture;
+    in property <bool> loading;
+    // Why there is no real preview, or what is shown instead (shell thumbnail).
+    in property <string> note;
+    in property <int> page;
+    in property <int> pages;
+    in property <bool> can-play;
+    in property <bool> playing;
+    in property <float> position;
+    in property <string> time-text;
+    // "2 of 5" when several files are picked; empty for one.
+    in property <string> counter;
+
+    callback close();
+    callback open-file();
+    callback open-folder();
+    callback page-step(int);
+    callback play-toggle();
+    callback seek(float);
+    callback scrub(float);
+    callback step(int);
+}
+
+component IconButton inherits Rectangle {
+    in property <string> commands;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: 34px;
+    height: 34px;
+    border-radius: Theme.radius;
+    background: !root.enabled ? transparent : ta.pressed ? Theme.track : ta.has-hover ? Theme.hover : transparent;
+    opacity: root.enabled ? 1 : 0.4;
+    animate background { duration: Theme.anim-fast; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Path {
+        width: 16px;
+        height: 16px;
+        viewbox-width: 24;
+        viewbox-height: 24;
+        commands: root.commands;
+        stroke: Theme.text-soft;
+        stroke-width: 2px;
+        fill: transparent;
+    }
+}
+
+component SeekBar inherits Rectangle {
+    in property <float> value;
+    callback seek(float);
+    callback scrub(float);
+    property <bool> dragging;
+    property <float> drag-value;
+    property <float> shown: dragging ? drag-value : value;
+    height: 22px;
+    accessible-role: slider;
+    accessible-label: "Position";
+    accessible-value: round(root.shown * 100) + "%";
+    Rectangle {
+        y: (parent.height - 4px) / 2;
+        height: 4px;
+        border-radius: 2px;
+        background: Theme.track;
+    }
+    Rectangle {
+        x: 0;
+        y: (parent.height - 4px) / 2;
+        width: parent.width * root.shown;
+        height: 4px;
+        border-radius: 2px;
+        background: @linear-gradient(90deg, Theme.accent 0%, Theme.accent-2 100%);
+    }
+    Rectangle {
+        x: parent.width * root.shown - 7px;
+        y: (parent.height - 14px) / 2;
+        width: 14px;
+        height: 14px;
+        border-radius: 7px;
+        background: Theme.accent;
+        border-width: 2px;
+        border-color: Theme.c.panel;
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(e) => {
+            if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                root.dragging = true;
+                root.drag-value = clamp(self.mouse-x / max(1px, self.width), 0, 1);
+                root.scrub(root.drag-value);
+            }
+            if (e.kind == PointerEventKind.up && root.dragging) {
+                root.dragging = false;
+                root.seek(root.drag-value);
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                root.drag-value = clamp(self.mouse-x / max(1px, self.width), 0, 1);
+                root.scrub(root.drag-value);
+            }
+        }
+    }
+}
+
+export component PreviewOverlay inherits Rectangle {
+    property <bool> shown;
+    init => {
+        shown = true;
+        keys.focus();
+    }
+    background: Theme.c.canvas.with-alpha(shown ? 0.78 : 0);
+    animate background { duration: Theme.anim-fast; }
+    TouchArea {
+        clicked => { PreviewState.close(); }
+    }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { PreviewState.close(); return accept; }
+            if (e.text == Key.LeftArrow) { PreviewState.step(-1); return accept; }
+            if (e.text == Key.RightArrow) { PreviewState.step(1); return accept; }
+            if (e.text == Key.PageUp || e.text == Key.UpArrow) { PreviewState.page-step(-1); return accept; }
+            if (e.text == Key.PageDown || e.text == Key.DownArrow) { PreviewState.page-step(1); return accept; }
+            if (e.text == " ") {
+                if (PreviewState.can-play) { PreviewState.play-toggle(); } else { PreviewState.close(); }
+                return accept;
+            }
+            if (e.text == Key.Return) { PreviewState.open-file(); return accept; }
+            reject
+        }
+        card := Rectangle {
+            width: min(1180px, root.width - 64px);
+            height: root.height - 64px;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2 + (root.shown ? 0px : 10px);
+            animate y { duration: Theme.anim-fast; easing: ease-out; }
+            background: Theme.c.panel;
+            border-radius: Theme.radius-card + 2px;
+            border-width: 1px;
+            border-color: Theme.popover-border;
+            accessible-role: groupbox;
+            accessible-label: "Preview of " + PreviewState.name;
+            // Clicks on the card stay on the card.
+            TouchArea { }
+            VerticalLayout {
+                padding: 18px;
+                padding-top: 14px;
+                spacing: 12px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        spacing: 2px;
+                        Text {
+                            text: PreviewState.name;
+                            font-size: Theme.font-title;
+                            font-weight: 700;
+                            color: Theme.text;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: PreviewState.kind-text == "" ? PreviewState.detail : PreviewState.kind-text + " · " + PreviewState.detail;
+                            font-size: Theme.font-small + 1px;
+                            color: Theme.text-muted;
+                            overflow: elide;
+                        }
+                    }
+                    if PreviewState.counter != "": HorizontalLayout {
+                        spacing: 2px;
+                        alignment: center;
+                        IconButton {
+                            commands: "M15 6 L9 12 L15 18";
+                            label: "Previous file";
+                            clicked => { PreviewState.step(-1); }
+                        }
+                        Text {
+                            text: PreviewState.counter;
+                            vertical-alignment: center;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-small + 1px;
+                        }
+                        IconButton {
+                            commands: "M9 6 L15 12 L9 18";
+                            label: "Next file";
+                            clicked => { PreviewState.step(1); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            width: self.min-width;
+                            height: 32px;
+                            text: "Open";
+                            accessible-name: "Open in its usual app";
+                            clicked => { PreviewState.open-file(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            width: self.min-width;
+                            height: 32px;
+                            text: "Open in Explorer";
+                            clicked => { PreviewState.open-folder(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            commands: "M6 6 L18 18 M18 6 L6 18";
+                            label: "Close preview";
+                            clicked => { PreviewState.close(); }
+                        }
+                    }
+                }
+                stage := Rectangle {
+                    vertical-stretch: 1;
+                    background: Theme.c.surface;
+                    border-radius: Theme.radius-large;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    clip: true;
+                    if PreviewState.has-picture: Image {
+                        x: 12px;
+                        y: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height - 24px;
+                        source: PreviewState.picture;
+                        image-fit: contain;
+                        // Small icons and thumbnails stay sharp instead of being blown up.
+                        image-rendering: PreviewState.kind == 0 ? pixelated : smooth;
+                    }
+                    if PreviewState.loading && !PreviewState.has-picture: Shimmer {
+                        x: parent.width * 0.2;
+                        y: parent.height * 0.2;
+                        width: parent.width * 0.6;
+                        height: parent.height * 0.6;
+                        radius: Theme.radius-large;
+                    }
+                    if PreviewState.note != "": Rectangle {
+                        x: 16px;
+                        y: parent.height - self.height - 16px;
+                        width: parent.width - 32px;
+                        height: note-text.preferred-height + 16px;
+                        border-radius: Theme.radius;
+                        background: Theme.c.panel.with-alpha(0.92);
+                        border-width: 1px;
+                        border-color: Theme.line;
+                        note-text := Text {
+                            x: 12px;
+                            width: parent.width - 24px;
+                            text: PreviewState.note;
+                            wrap: word-wrap;
+                            horizontal-alignment: center;
+                            color: Theme.text-soft;
+                            font-size: Theme.font-small + 1px;
+                        }
+                    }
+                }
+                if PreviewState.kind == 2 && PreviewState.pages > 0: HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    IconButton {
+                        commands: "M15 6 L9 12 L15 18";
+                        label: "Previous page";
+                        enabled: PreviewState.page > 0;
+                        clicked => { PreviewState.page-step(-1); }
+                    }
+                    Text {
+                        text: "Page " + (PreviewState.page + 1) + " of " + PreviewState.pages;
+                        vertical-alignment: center;
+                        color: Theme.text-soft;
+                    }
+                    IconButton {
+                        commands: "M9 6 L15 12 L9 18";
+                        label: "Next page";
+                        enabled: PreviewState.page + 1 < PreviewState.pages;
+                        clicked => { PreviewState.page-step(1); }
+                    }
+                }
+                if PreviewState.can-play: HorizontalLayout {
+                    spacing: 12px;
+                    IconButton {
+                        commands: PreviewState.playing ? "M8 5 L8 19 M16 5 L16 19" : "M7 5 L19 12 L7 19 Z";
+                        label: PreviewState.playing ? "Pause" : "Play";
+                        clicked => { PreviewState.play-toggle(); }
+                    }
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        SeekBar {
+                            value: PreviewState.position;
+                            seek(v) => { PreviewState.seek(v); }
+                            scrub(v) => { PreviewState.scrub(v); }
+                        }
+                    }
+                    Text {
+                        text: PreviewState.time-text;
+                        vertical-alignment: center;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small + 1px;
+                    }
+                    Text {
+                        text: "No sound";
+                        vertical-alignment: center;
+                        color: Theme.text-faint;
+                        font-size: Theme.font-small;
+                    }
+                }
+            }
+        }
+    }
+}

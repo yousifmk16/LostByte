@@ -1,0 +1,93 @@
+# Deep scan location rules: one rule per line, "label  path".
+#
+# Labels: windows, program, cache, personal, unknown.
+# A path starting with a placeholder is absolute on this PC:
+#   {windir} {programfiles} {programfilesx86} {programdata} {users}
+# A path starting with \ is matched below the root of every drive.
+# A path with no \ at all is a folder name matched anywhere on any drive.
+# * matches one folder of any name. Case does not matter.
+# Everything inside a matched folder gets its label until a deeper rule says otherwise.
+
+windows   {windir}
+cache     {windir}\Temp
+cache     {windir}\SoftwareDistribution\Download
+cache     {windir}\Prefetch
+cache     {windir}\ServiceProfiles\NetworkService\AppData\Local\Microsoft\Windows\DeliveryOptimization\Cache
+cache     {windir}\SoftwareDistribution\DeliveryOptimization
+
+windows   \Windows
+windows   \pagefile.sys
+windows   \hiberfil.sys
+windows   \swapfile.sys
+windows   \DumpStack.log.tmp
+windows   \bootmgr
+windows   \BOOTNXT
+windows   \Boot
+windows   \EFI
+windows   \Recovery
+windows   \$WinREAgent
+windows   \$Windows.~BT
+windows   \$Windows.~WS
+windows   \$SysReset
+windows   \Config.Msi
+windows   \Windows.old
+
+program   {programfiles}
+program   \Program Files
+program   \Program Files (x86)
+program   \XboxGames
+program   {programfilesx86}
+windows   {programfiles}\WindowsApps
+windows   {programfiles}\Windows Defender
+windows   {programfiles}\Windows NT
+windows   {programfiles}\Common Files\microsoft shared
+program   {programdata}
+windows   {programdata}\Microsoft
+program   {programdata}\Package Cache
+cache     {programdata}\NVIDIA Corporation\NV_Cache
+cache     {programdata}\Microsoft\Windows\DeliveryOptimization
+
+personal  {users}\*
+program   {users}\*\AppData
+program   {users}\*\AppData\Local\Packages
+windows   {users}\*\AppData\Local\Microsoft\Windows
+cache     {users}\*\AppData\Local\Temp
+cache     {users}\*\AppData\Local\Microsoft\Windows\INetCache
+cache     {users}\*\AppData\Local\Microsoft\Windows\Explorer
+cache     {users}\*\AppData\Local\CrashDumps
+cache     {users}\*\AppData\Local\D3DSCache
+cache     {users}\*\AppData\Local\NVIDIA\DXCache
+cache     {users}\*\AppData\Local\NVIDIA\GLCache
+cache     {users}\*\AppData\Local\NVIDIA Corporation\NV_Cache
+cache     {users}\*\AppData\Local\AMD\DxCache
+cache     {users}\*\AppData\Local\AMD\DxcCache
+cache     {users}\*\AppData\Local\AMD\VkCache
+cache     {users}\*\AppData\Local\AMD\GLCache
+cache     {users}\*\AppData\LocalLow\Intel\ShaderCache
+cache     {users}\*\AppData\LocalLow\NVIDIA\DXCache
+cache     {users}\*\AppData\Local\Intel\ShaderCache
+cache     {users}\*\AppData\Local\pip\cache
+cache     {users}\*\AppData\Local\npm-cache
+cache     {users}\*\AppData\Roaming\npm-cache
+cache     {users}\*\AppData\Local\Yarn\Cache
+cache     {users}\*\AppData\Local\NuGet\v3-cache
+cache     {users}\*\.cache
+personal  {users}\Public
+
+windows   System Volume Information
+windows   $Recycle.Bin
+program   steamapps
+program   WindowsApps
+cache     DXCache
+cache     GLCache
+cache     NV_Cache
+cache     DxcCache
+cache     VkCache
+cache     D3DSCache
+cache     shadercache
+cache     GPUCache
+cache     GrShaderCache
+cache     ShaderCache
+cache     Code Cache
+cache     Cache_Data
+cache     __pycache__

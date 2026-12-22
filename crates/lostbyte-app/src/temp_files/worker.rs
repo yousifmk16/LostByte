@@ -1,0 +1,398 @@
+//! Long operations, each run on its own thread: emptying temporary-file folders, and moving
+//! an item to the Recycle Bin (asked for on Analyze). The UI polls `Control` for progress and
+//! gets one `Done` at the end.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use lostbyte_core::classify;
+use lostbyte_core::format;
+
+/// Places that never go to the bin, warning or not: the bin itself, System Volume Information
+/// and the NTFS metadata files at a drive's top (Windows would refuse or break).
+fn never_moved(path: &Path) -> bool {
+    let comps: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy().to_lowercase()),
+            _ => None,
+        })
+        .collect();
+    comps.iter().any(|c| c == "$recycle.bin" || c == "system volume information")
+        || (comps.len() == 1 && comps[0].starts_with('$'))
+}
+
+/// Why `path` must not be moved to the bin: a drive root, the bin or the volume's own system
+/// files, a path that runs through a symbolic link or junction (it would act on files
+/// elsewhere), or part of Windows when the strong warning was not accepted (`windows_ok`).
+pub fn trash_refusal(path: &Path, windows_ok: bool) -> Option<String> {
+    if !path.is_absolute() || path.parent().is_none() {
+        return Some(format!("{} is not a file or folder LostByte moves", path.display()));
+    }
+    if never_moved(path) {
+        return Some(format!("{} is part of the drive's own system files; left alone", path.display()));
+    }
+    if !windows_ok && classify::path_label_here(path) == classify::Label::Windows {
+        return Some(format!("{} is part of Windows; left alone", path.display()));
+    }
+    let link = path
+        .ancestors()
+        .skip(1)
+        .filter(|a| a.parent().is_some())
+        .find(|a| std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()));
+    link.map(|l| format!("{} is reached through the link {}; left alone", path.display(), l.display()))
+}
+
+/// What to do.
+#[derive(Debug, Clone)]
+pub enum Op {
+    /// Move a file or folder to the Recycle Bin. `windows_ok`: the user accepted the strong
+    /// warning for an item that is part of Windows.
+    Trash {
+        path: PathBuf,
+        size: u64,
+        windows_ok: bool,
+    },
+    /// Several files or folders picked together (path, size).
+    TrashMany {
+        items: Vec<(PathBuf, u64)>,
+        windows_ok: bool,
+    },
+    /// Empties temporary-file folders (deleted for good, logged for History).
+    CleanTemp {
+        places: Vec<(super::temp::Place, PathBuf)>,
+        /// Bytes that may go, for the progress bar.
+        size: u64,
+        log: PathBuf,
+    },
+}
+
+impl Op {
+    /// Strip label, e.g. "CLEANING".
+    pub fn label(&self) -> &'static str {
+        match self {
+            Op::Trash { .. } | Op::TrashMany { .. } => "RECYCLING",
+            Op::CleanTemp { .. } => "CLEANING",
+        }
+    }
+
+    /// The item shown in the strip.
+    pub fn item(&self) -> String {
+        let name = |p: &Path| {
+            p.file_name().map_or_else(
+                || p.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            )
+        };
+        match self {
+            Op::Trash { path, .. } => name(path),
+            Op::TrashMany { items, .. } => format!("{} items", items.len()),
+            Op::CleanTemp { places, .. } => match places.as_slice() {
+                [(p, _)] => p.label().to_string(),
+                _ => format!("{} temporary-file folders", places.len()),
+            },
+        }
+    }
+
+    /// Whether the run can be stopped part way, and what the button says.
+    pub fn cancel_text(&self) -> Option<&'static str> {
+        match self {
+            Op::Trash { .. } | Op::TrashMany { .. } => None,
+            Op::CleanTemp { .. } => Some("Stop"),
+        }
+    }
+}
+
+/// Shared between the worker and the UI.
+#[derive(Debug, Default)]
+pub struct Control {
+    pub cancel: Arc<AtomicBool>,
+    pub done: Arc<AtomicU64>,
+    pub total: AtomicU64,
+}
+
+/// How the run ended, and what changed on disk.
+#[derive(Debug, Clone, Default)]
+pub struct Done {
+    pub ok: bool,
+    /// One sentence for the strip and the notice.
+    pub message: String,
+    /// Items moved to the Recycle Bin (the scan on Analyze no longer matches the disk).
+    pub gone: Vec<PathBuf>,
+}
+
+/// Runs `op` on a new thread; `finish` gets the result on that thread.
+pub fn start(op: Op, control: Arc<Control>, finish: impl FnOnce(Done) + Send + 'static) {
+    std::thread::Builder::new()
+        .name("temp-files-op".into())
+        .spawn(move || finish(run(op, &control)))
+        .expect("spawn temporary files thread");
+}
+
+fn run(op: Op, c: &Control) -> Done {
+    match op {
+        Op::Trash { path, size, windows_ok } => trash(&path, size, windows_ok, c),
+        Op::TrashMany { items, windows_ok } => trash_many(&items, windows_ok, c),
+        Op::CleanTemp { places, size, log } => clean_temp(&places, size, &log, c),
+    }
+}
+
+fn clean_temp(places: &[(super::temp::Place, PathBuf)], size: u64, log: &Path, c: &Control) -> Done {
+    use super::temp;
+    c.total.store(size.max(1), Ordering::Relaxed);
+    let now = std::time::SystemTime::now();
+    let mut total = temp::Report::default();
+    let mut problems = Vec::new();
+    for (place, dir) in places {
+        if c.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        match temp::clean(dir, place.keep_newer_than(), now, &c.cancel, &c.done) {
+            Ok(r) => {
+                total.add(&r);
+                let entry = temp::LogEntry {
+                    time: now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                    place: place.label().into(),
+                    path: dir.display().to_string(),
+                    freed: r.freed,
+                    deleted: r.deleted,
+                    skipped: r.skipped(),
+                };
+                if r.deleted > 0
+                    && let Err(e) = temp::append_log(log, &entry)
+                {
+                    problems.push(format!("History not updated: {e}"));
+                }
+            }
+            Err(e) => problems.push(format!("{}: {e}", place.label())),
+        }
+    }
+    let mut message = format!(
+        "Freed {} by deleting {} {}.",
+        format::bytes(total.freed),
+        format::count(total.deleted),
+        if total.deleted == 1 { "temporary file" } else { "temporary files" }
+    );
+    if total.in_use + total.links > 0 {
+        message.push_str(&format!(
+            " {} skipped because they are in use or locked.",
+            format::count(total.in_use + total.links)
+        ));
+    }
+    if total.recent > 0 {
+        message.push_str(&format!(
+            " {} changed in the last 24 hours kept.",
+            format::count(total.recent)
+        ));
+    }
+    if c.cancel.load(Ordering::Relaxed) {
+        message.push_str(" Stopped before the end.");
+    }
+    if let Some(p) = problems.first() {
+        message.push_str(&format!(" {p}"));
+    }
+    Done {
+        ok: problems.is_empty(),
+        message,
+        ..Done::default()
+    }
+}
+
+fn fail(message: String) -> Done {
+    Done {
+        ok: false,
+        message,
+        ..Done::default()
+    }
+}
+
+fn trash(path: &Path, size: u64, windows_ok: bool, c: &Control) -> Done {
+    c.total.store(size.max(1), Ordering::Relaxed);
+    if let Some(why) = trash_refusal(path, windows_ok) {
+        return fail(why);
+    }
+    match crate::shrink_view::recycler().recycle(path) {
+        Ok(()) => {
+            c.done.store(size.max(1), Ordering::Relaxed);
+            Done {
+                ok: true,
+                message: format!(
+                    "Moved {} ({}) to the Recycle Bin. The space comes back when the bin is emptied.",
+                    path.display(),
+                    format::bytes(size)
+                ),
+                gone: vec![path.to_path_buf()],
+            }
+        }
+        Err(e) => fail(format!(
+            "Could not move {} to the Recycle Bin: {e}",
+            path.display()
+        )),
+    }
+}
+
+fn norm_path(p: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(p.to_string_lossy().replace('/', "\\").to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        p.to_path_buf()
+    }
+}
+
+/// Drops any path whose parent folder is also in `items`, so recycling both does not fail on
+/// the already-moved child or double-count its size.
+pub fn prune_nested<T>(items: Vec<(PathBuf, T)>) -> Vec<(PathBuf, T)> {
+    let norms: Vec<PathBuf> = items.iter().map(|(p, _)| norm_path(p)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let p = &norms[idx];
+        let nested = norms.iter().enumerate().any(|(j, other)| j != idx && other != p && p.starts_with(other));
+        if !nested && seen.insert(p.clone()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Moves each item to the Recycle Bin; one that is refused or fails does not stop the rest.
+fn trash_many(items: &[(PathBuf, u64)], windows_ok: bool, c: &Control) -> Done {
+    let items = prune_nested(items.to_vec());
+    let total: u64 = items.iter().map(|i| i.1.max(1)).sum();
+    c.total.store(total.max(1), Ordering::Relaxed);
+    let mut gone = Vec::new();
+    let mut problems = Vec::new();
+    let mut moved = 0u64;
+    let mut done = 0u64;
+    for (path, size) in &items {
+        let one = trash(path, *size, windows_ok, &Control::default());
+        if one.ok {
+            moved += size;
+            gone.extend(one.gone);
+        } else {
+            problems.push(one.message);
+        }
+        done += (*size).max(1);
+        c.done.store(done, Ordering::Relaxed);
+    }
+    let mut message = format!(
+        "Moved {} of {} items ({}) to the Recycle Bin. The space comes back when the bin is emptied.",
+        gone.len(),
+        items.len(),
+        format::bytes(moved)
+    );
+    if let Some(first) = problems.first() {
+        message.push_str(&format!(" Not moved: {first}"));
+        if problems.len() > 1 {
+            message.push_str(&format!(" (and {} more)", problems.len() - 1));
+        }
+    }
+    Done { ok: problems.is_empty(), message, gone }
+}
+
+/// Opens the folder holding `path` in the file manager, selecting the item on Windows.
+pub fn open_folder(path: &Path) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("explorer")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("lostbyte-temp-files-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn labels_and_cancel_texts() {
+        let p = PathBuf::from("x");
+        let op = Op::CleanTemp { places: Vec::new(), size: 1, log: p.clone() };
+        assert_eq!(op.label(), "CLEANING");
+        assert_eq!(op.cancel_text(), Some("Stop"));
+        let op = Op::Trash { path: p.clone(), size: 1, windows_ok: false };
+        assert_eq!((op.label(), op.cancel_text()), ("RECYCLING", None));
+        let op = Op::TrashMany { items: vec![(p.clone(), 1), (p, 2)], windows_ok: false };
+        assert_eq!((op.label(), op.item().as_str(), op.cancel_text()), ("RECYCLING", "2 items", None));
+    }
+
+    #[test]
+    fn several_items_go_one_by_one_and_each_refusal_is_reported() {
+        let c = Control::default();
+        let done = run(
+            Op::TrashMany { items: vec![(PathBuf::from("relative.txt"), 1), (PathBuf::from("other.txt"), 4)], windows_ok: false },
+            &c,
+        );
+        assert!(!done.ok && done.gone.is_empty(), "{}", done.message);
+        assert!(done.message.starts_with("Moved 0 of 2 items"), "{}", done.message);
+        assert!(done.message.contains("relative.txt") && done.message.ends_with("(and 1 more)"), "{}", done.message);
+        assert_eq!(c.total.load(Ordering::Relaxed), 5);
+        assert_eq!(c.done.load(Ordering::Relaxed), 5);
+        let pruned = prune_nested(vec![
+            (PathBuf::from(r"C:\Dir"), 100u64),
+            (PathBuf::from(r"c:\dir\child.txt"), 50),
+            (PathBuf::from(r"C:\DIR"), 100),
+            (PathBuf::from(r"C:\Dir2\other.txt"), 20),
+        ]);
+        assert_eq!(pruned.len(), 2);
+        assert_eq!(pruned[0].0, PathBuf::from(r"C:\Dir"));
+        assert_eq!(pruned[1].0, PathBuf::from(r"C:\Dir2\other.txt"));
+    }
+
+    #[test]
+    fn trash_refuses_system_folders_roots_and_links() {
+        assert!(trash_refusal(Path::new("relative.txt"), true).is_some());
+        #[cfg(windows)]
+        {
+            let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+            let sys = Path::new(&windir).join("System32").join("x.dll");
+            assert!(trash_refusal(&sys, false).is_some(), "part of Windows needs the warning");
+            assert!(trash_refusal(&sys, true).is_none(), "allowed once the warning was accepted");
+            assert!(trash_refusal(&Path::new(&windir).join("Temp").join("x.log"), false).is_none(), "a cache");
+            assert!(trash_refusal(Path::new(r"C:\"), true).is_some());
+            assert!(trash_refusal(Path::new(r"D:\$Recycle.Bin\x"), true).is_some());
+            assert!(trash_refusal(Path::new(r"D:\System Volume Information"), true).is_some());
+            assert!(trash_refusal(Path::new(r"C:\$MFT"), true).is_some());
+            let d = tmp("trash-link");
+            let real = d.join("real");
+            std::fs::create_dir_all(&real).unwrap();
+            std::fs::write(real.join("f.bin"), b"keep").unwrap();
+            let link = d.join("link");
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&real)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if made {
+                assert!(trash_refusal(&link.join("f.bin"), true).is_some());
+                let done = run(Op::Trash { path: link.join("f.bin"), size: 4, windows_ok: true }, &Control::default());
+                assert!(!done.ok && real.join("f.bin").exists(), "{}", done.message);
+                assert!(trash_refusal(&real.join("f.bin"), false).is_none());
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}

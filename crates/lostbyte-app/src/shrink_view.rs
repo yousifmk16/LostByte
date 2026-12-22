@@ -1,0 +1,2665 @@
+//! Shrink page: builds the shrink plan from the scan tree and runs it on the engine's queue
+//! (`lostbyte_shrink::queue`). Talks to ui/shrink.slint through the `ShrinkState` global. The
+//! logic lives in `shrink/plan.rs` (what to shrink, estimates), `shrink/jobs.rs` (plan to queue
+//! jobs, journal path, recycler) and `shrink/space.rs` (free space for the bar).
+
+#[path = "shrink/jobs.rs"]
+mod jobs;
+#[path = "shrink/options.rs"]
+pub(crate) mod options;
+#[path = "shrink/modes.rs"]
+pub(crate) mod modes;
+#[path = "shrink/list.rs"]
+mod list;
+#[cfg(test)]
+#[path = "shrink/e2e.rs"]
+mod e2e;
+#[path = "shrink/plan.rs"]
+pub(crate) mod plan;
+pub(crate) use plan::Kind;
+#[path = "shrink/space.rs"]
+pub(crate) mod space;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use lostbyte_core::format;
+use lostbyte_core::classify::Labels;
+use lostbyte_core::tree::Tree;
+use lostbyte_shrink::queue::{
+    CpuLimit, JobId, JobState, Queue, QueueEvent, QueueHandle, SavedRun, Stage, StartError, discard_saved_run, load_saved_run,
+};
+use lostbyte_shrink::video::Preset;
+use slint::{Color, ComponentHandle, FilterModel, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+
+use self::jobs::FREE_MARGIN;
+use self::plan::{Capabilities, Group};
+use crate::{AppWindow, RunFile, RunGroup, ShrinkFile, ShrinkGroup, ShrinkState, VideoCodecCard};
+
+pub use self::jobs::{journal_path, recycler};
+
+/// Files listed under an opened group before "Show all".
+const FEW_FILES: usize = 10;
+/// Initial files shown for explicitly dropped/picked folders so all videos are visible at once.
+const DROPPED_FEW_FILES: usize = 24;
+/// Upper bound for "Show all" (the list is a plain layout, not virtualized).
+const MAX_FILES: usize = 300;
+
+/// Files shown in the "Current file" card; more running at once are counted under it.
+const CURRENT_SHOWN: usize = 4;
+
+/// Filters of the progress view's file list.
+const RUN_FILTERS: [&str; 4] = ["All", "Running", "Done", "Issues"];
+
+/// The "Stop on its own" choices of the progress view.
+const AUTO_STOP: [&str; 4] = ["Never", "Files", "Time", "Hours"];
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum End {
+    Finished,
+    Cancelled,
+    /// Stopped with files left: they are saved and can be resumed.
+    Stopped,
+}
+
+/// "Stop on its own" settings; kept across runs so the last choice comes back.
+#[derive(Debug, Clone, PartialEq)]
+struct AutoStop {
+    /// Index into `AUTO_STOP`.
+    mode: usize,
+    files: u32,
+    hours: u32,
+    /// What was typed for "At a time", and the parsed clock time.
+    at_text: String,
+    at: Option<(u32, u32)>,
+}
+
+impl Default for AutoStop {
+    fn default() -> Self {
+        AutoStop { mode: 0, files: 3, hours: 2, at_text: "23:00".into(), at: Some((23, 0)) }
+    }
+}
+
+/// The saved run waiting to be resumed, as the page shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SavedSummary {
+    files_total: usize,
+    files_left: usize,
+    files_done: usize,
+    bytes_saved: u64,
+    /// When its last session ended (unix seconds).
+    stopped: Option<u64>,
+    sessions: usize,
+}
+
+impl SavedSummary {
+    fn of(run: &SavedRun) -> SavedSummary {
+        SavedSummary {
+            files_total: run.files_total(),
+            files_left: run.files_left(),
+            files_done: run.files_done(),
+            bytes_saved: run.bytes_saved(),
+            stopped: run.sessions.last().and_then(|s| s.stopped),
+            sessions: run.sessions.len(),
+        }
+    }
+}
+
+/// Where one queue job stands, as far as the page has heard.
+#[derive(Debug, Clone, PartialEq)]
+enum JobView {
+    Pending,
+    Running(Live),
+    Done { saved: u64, note: Option<String> },
+    Skipped(String),
+    Failed(String),
+    Cancelled,
+    /// Stopped part-way; still to do when the run is resumed.
+    Stopped,
+}
+
+impl JobView {
+    fn is_final(&self) -> bool {
+        !matches!(self, JobView::Pending | JobView::Running(_) | JobView::Stopped)
+    }
+}
+
+/// A running job: its stage, and for a video encode the fraction, speed and time left.
+#[derive(Debug, Clone, PartialEq)]
+struct Live {
+    since: Instant,
+    stage: Stage,
+    fraction: Option<f32>,
+    speed: Option<f32>,
+    eta: Option<Duration>,
+}
+
+impl Live {
+    fn new(stage: Stage) -> Live {
+        Live { since: Instant::now(), stage, fraction: None, speed: None, eta: None }
+    }
+}
+
+type RunFiles = FilterModel<Rc<VecModel<RunFile>>, Box<dyn Fn(&RunFile) -> bool>>;
+
+/// The run in progress, or the last one until its summary is closed.
+struct Run {
+    /// Tells this run's events from a later run's.
+    serial: u64,
+    handle: QueueHandle,
+    /// The plan's jobs; queue job id = index.
+    jobs: Vec<plan::Job>,
+    ids: HashMap<PathBuf, JobId>,
+    views: Vec<JobView>,
+    /// Running jobs, oldest start first.
+    running: Vec<JobId>,
+    video_preset: Preset,
+    total_bytes: u64,
+    finished: usize,
+    finished_bytes: u64,
+    shrunk: usize,
+    freed: u64,
+    skipped: usize,
+    failed: usize,
+    cancelled: usize,
+    /// One row per job (index = job id) for the progress view's list, updated in place.
+    rows: Rc<VecModel<RunFile>>,
+    /// `rows` through the list's filter.
+    shown: Rc<RunFiles>,
+    filter: Rc<std::cell::Cell<i32>>,
+    /// Time spent running, pauses excluded; refreshed by the tick and frozen at the end.
+    elapsed: Duration,
+    /// Redraws the clocks and busy files once a second while the run goes.
+    tick: Option<Timer>,
+    paused: bool,
+    cancelling: bool,
+    /// Time left from the queue's throughput, refreshed about once a second.
+    eta: Option<Duration>,
+    eta_at: Instant,
+    /// Set once the queue has finished.
+    ended: Option<End>,
+    stopping: bool,
+    /// Video segments kept, per job, for encodes that run in segments.
+    segments: Vec<Option<(usize, usize)>>,
+    /// Stop at this moment (unix seconds): "At a time" or "After hours".
+    deadline: Option<u64>,
+}
+
+/// UI-thread state of the page.
+#[derive(Default)]
+struct Ctl {
+    ui: Option<Weak<AppWindow>>,
+    /// Bumped for every new tree, so a late estimate for an old tree is dropped.
+    generation: u64,
+    root: Option<PathBuf>,
+    groups: Vec<Group>,
+    caps: Capabilities,
+    expanded: Option<usize>,
+    show_all: bool,
+    /// Current 6-mode video index: 0=AV1 Fast, 1=AV1 Slow, 2=H.265 Fast, 3=H.265 Slow, 4=H.264 Fast, 5=H.264 Slow.
+    video_mode: usize,
+    tree: Option<Arc<Tree>>,
+    /// Deep scan labels of `tree`: Windows is left out, programs keep their media untouched.
+    labels: Option<Arc<Labels>>,
+    free: Option<(u64, u64)>,
+    run: Option<Run>,
+    runs: u64,
+    /// Set when an option changed what the plan holds; the plan is rebuilt after the update.
+    replan: bool,
+    /// Why the last Start was refused (not enough space...); cleared by any plan change.
+    start_error: String,
+    scan_watch: Option<Timer>,
+    /// A stopped run waiting to be resumed.
+    saved: Option<SavedSummary>,
+    /// Discard was clicked once; the next click drops the saved run.
+    discard_armed: bool,
+    auto: AutoStop,
+    /// Dropped or picked files/folders currently shown instead of the scanned drive tree.
+    dropped: Vec<PathBuf>,
+    /// Burst buffer for multi-file OS drops before flushing into `add_dropped_paths`.
+    drop_batch: Vec<PathBuf>,
+    drop_timer: Option<Timer>,
+    /// Whether OS files are currently being dragged over the Shrink page.
+    drop_hover: bool,
+    /// Feedback shown when dropped items have no shrinkable files or a run is active.
+    drop_note: String,
+}
+
+thread_local! {
+    static CTL: RefCell<Ctl> = RefCell::new(Ctl::default());
+}
+
+fn with_ctl<R>(f: impl FnOnce(&mut Ctl) -> R) -> R {
+    CTL.with(|c| f(&mut c.borrow_mut()))
+}
+
+/// Connects the Shrink page's callbacks. Called once at startup.
+pub fn connect(ui: &AppWindow) {
+    with_ctl(|c| c.ui = Some(ui.as_weak()));
+    list::register();
+    let s = ui.global::<ShrinkState>();
+    s.set_phase(0);
+
+    s.on_group_toggled(|i| {
+        update(|c| {
+            c.start_error.clear();
+            if let Some(g) = c.groups.get_mut(i as usize) {
+                g.selected = !g.selected;
+            }
+        })
+    });
+    s.on_preset_chosen(|i, p| {
+        update(|c| {
+            c.start_error.clear();
+            c.choose_preset(i as usize, p.max(0) as usize)
+        })
+    });
+    s.on_video_mode_chosen(|m| {
+        let mode = (m.max(0) as usize).min(options::VIDEO_MODE_COUNT - 1);
+        update(|c| {
+            c.start_error.clear();
+            if plan::video_mode_available(mode, &c.caps) {
+                c.choose_video_mode(mode);
+            }
+        });
+    });
+    s.on_expert_crf_edited(|v| {
+        let crf = v.clamp(18, 40) as u32;
+        update(|c| {
+            c.start_error.clear();
+            let after = options::change(|o| o.expert_crf = crf);
+            let expert = after.expert_video(crate::settings::current().shrink_expert);
+            if let Some(g) = c.groups.get_mut(Kind::Video.index()) {
+                plan::reestimate_videos(g, plan::video_preset(c.video_mode), expert);
+            }
+        });
+    });
+    s.on_expert_speed_edited(|v| {
+        let speed = v.clamp(1, 10) as u32;
+        update(|c| {
+            c.start_error.clear();
+            options::change(|o| o.expert_speed = speed);
+        });
+    });
+    s.on_expert_audio_chosen(|v| {
+        let idx = (v.max(0) as usize).min(options::AUDIO_BITRATES_KBPS.len() - 1);
+        update(|c| {
+            c.start_error.clear();
+            let after = options::change(|o| o.expert_audio = idx);
+            let expert = after.expert_video(crate::settings::current().shrink_expert);
+            if let Some(g) = c.groups.get_mut(Kind::Video.index()) {
+                plan::reestimate_videos(g, plan::video_preset(c.video_mode), expert);
+            }
+        });
+    });
+    s.on_gpu_toggled(|| {
+        update(|c| {
+            c.start_error.clear();
+            let mode = if c.video_mode == 4 { 1 } else { 4 };
+            if plan::video_mode_available(mode, &c.caps) {
+                c.choose_video_mode(mode);
+            }
+        })
+    });
+    s.on_expand_toggled(|i| {
+        update(|c| {
+            let i = i as usize;
+            c.expanded = if c.expanded == Some(i) { None } else { Some(i) };
+            c.show_all = false;
+        })
+    });
+    s.on_file_toggled(|j| {
+        update(|c| {
+            c.start_error.clear();
+            let Some(item) = c
+                .expanded
+                .and_then(|g| c.groups.get_mut(g))
+                .and_then(|g| g.items.get_mut(j as usize))
+            else {
+                return;
+            };
+            // While running, unticking a file that is still queued drops it from the queue.
+            if let Some(run) = c.run.as_ref().filter(|r| r.ended.is_none())
+                && let Some(&id) = run.ids.get(&item.path)
+            {
+                if item.selected && run.handle.cancel_job(id) {
+                    item.selected = false;
+                }
+                return;
+            }
+            item.selected = !item.selected;
+            item.user_override = Some(item.selected);
+        })
+    });
+    s.on_more_files_clicked(|| update(|c| c.show_all = !c.show_all));
+    s.on_option_chosen(|which, value| {
+        let v = value.max(0) as usize;
+        match which {
+            0 => change_option(|o| o.min_saving = v),
+            1 => change_option(|o| o.vmaf = v),
+            _ => {}
+        }
+    });
+    s.set_min_saving_choices(strings(&options::MIN_SAVING_PILLS));
+    s.set_vmaf_choices(strings(&options::VMAF_PILLS));
+    s.set_audio_choices(strings(&options::AUDIO_BITRATE_PILLS));
+    s.set_exclude_text(options::folders_text(&options::current().exclude).into());
+    with_ctl(|c| c.video_mode = options::current().video_mode);
+    s.on_tight_toggled(|| change_option(|o| o.tight_disk = !o.tight_disk));
+    s.on_exclude_edited(|text| change_option(|o| o.exclude = options::parse_folders(&text)));
+    s.on_start(start_run);
+    s.on_pause(|| {
+        update(|c| {
+            if let Some(run) = c.run.as_mut().filter(|r| r.ended.is_none()) {
+                if run.paused {
+                    run.handle.resume();
+                } else {
+                    run.handle.pause();
+                }
+                run.paused = !run.paused;
+            }
+        })
+    });
+    // The CPU slider in the run strip: applies to the running queue at once (0 = paused).
+    s.on_cpu_edited(|v| {
+        let changed = with_ctl(|c| match c.run.as_ref().filter(|r| r.ended.is_none()) {
+            Some(run) => {
+                run.handle.cpu().set(v.clamp(0, 100) as u8);
+                true
+            }
+            None => false,
+        });
+        if changed {
+            with_ui(|ui| with_ctl(|c| render_run(&ui, c)));
+        }
+    });
+    s.on_cancel(|| {
+        update(|c| {
+            if let Some(run) = c.run.as_mut().filter(|r| r.ended.is_none()) {
+                run.handle.cancel();
+                run.cancelling = true;
+            }
+        })
+    });
+    s.on_stop(|| {
+        update(|c| {
+            if let Some(run) = c.run.as_mut().filter(|r| r.ended.is_none()) {
+                run.handle.stop();
+                run.stopping = true;
+            }
+        })
+    });
+    s.on_resume_saved(resume_saved);
+    s.on_discard_saved(|| {
+        update(|c| {
+            if c.running() {
+                return;
+            }
+            if !c.discard_armed {
+                c.discard_armed = true;
+                return;
+            }
+            c.discard_armed = false;
+            match discard_saved_run(&journal_path()) {
+                Ok(()) => c.saved = None,
+                Err(e) => c.start_error = format!("Could not discard the stopped run: {e}"),
+            }
+        })
+    });
+    s.set_auto_choices(strings(&AUTO_STOP));
+    s.on_auto_mode_chosen(|m| {
+        update(|c| {
+            c.auto.mode = (m.max(0) as usize).min(AUTO_STOP.len() - 1);
+            apply_auto_stop(c, true);
+        })
+    });
+    s.on_auto_files_edited(|n| {
+        update(|c| {
+            c.auto.files = n.clamp(1, 9999) as u32;
+            apply_auto_stop(c, true);
+        })
+    });
+    s.on_auto_hours_edited(|n| {
+        update(|c| {
+            c.auto.hours = n.clamp(1, 240) as u32;
+            apply_auto_stop(c, true);
+        })
+    });
+    s.on_auto_time_edited(|text| {
+        update(|c| {
+            c.auto.at_text = text.to_string();
+            c.auto.at = crate::clock::parse_clock(&text);
+            apply_auto_stop(c, true);
+        })
+    });
+    s.on_skip_file(|id| {
+        update(|c| {
+            if let Some(run) = c.run.as_ref().filter(|r| r.ended.is_none()) {
+                run.handle.cancel_job(id.max(0) as JobId);
+            }
+        })
+    });
+    s.on_run_filter_chosen(|f| {
+        update(|c| {
+            if let Some(run) = &c.run {
+                run.set_filter(f.clamp(0, RUN_FILTERS.len() as i32 - 1));
+            }
+        })
+    });
+    s.on_dismiss(|| {
+        update(|c| {
+            if c.run.as_ref().is_some_and(|r| r.ended.is_some()) {
+                c.run = None;
+            }
+        })
+    });
+    s.on_resume_stopped(|| {
+        let ended = with_ctl(|c| c.run.as_ref().and_then(|r| r.ended));
+        if ended == Some(End::Stopped) {
+            with_ctl(|c| c.run = None);
+            resume_saved();
+        }
+    });
+    let weak = ui.as_weak();
+    s.on_go_analyze(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_page(0);
+        }
+    });
+    let weak = ui.as_weak();
+    s.on_go_settings(move || {
+        if let Some(ui) = weak.upgrade() {
+            ui.set_page(4);
+        }
+    });
+    let weak = ui.as_weak();
+    s.on_pick_files(move || {
+        if let Some(ui) = weak.upgrade() {
+            let start = picker_start(&ui);
+            crate::folder_picker::pick_files(&ui, &start, |ui, paths| {
+                if !paths.is_empty() {
+                    add_dropped_paths(ui, paths);
+                }
+            });
+        }
+    });
+    let weak = ui.as_weak();
+    s.on_pick_folder(move || {
+        if let Some(ui) = weak.upgrade() {
+            let start = picker_start(&ui);
+            crate::folder_picker::pick(&ui, &start, |ui, folder| {
+                if let Some(f) = folder {
+                    add_dropped_paths(ui, vec![PathBuf::from(f)]);
+                }
+            });
+        }
+    });
+    let weak = ui.as_weak();
+    s.on_clear_dropped(move || {
+        if let Some(ui) = weak.upgrade() {
+            let (tree, labels) = with_ctl(|c| {
+                c.dropped.clear();
+                c.drop_batch.clear();
+                c.drop_note.clear();
+                c.start_error.clear();
+                (c.tree.clone(), c.labels.clone())
+            });
+            if tree.is_some() {
+                on_tree(&ui, tree, labels);
+            } else {
+                with_ctl(|c| {
+                    c.generation += 1;
+                    c.groups.clear();
+                    c.expanded = None;
+                    c.show_all = false;
+                    c.root = None;
+                });
+                ui.global::<ShrinkState>().set_phase(0);
+                refresh(&ui);
+            }
+        }
+    });
+
+    // Test hook for screenshots: open the Shrink (1) or History (3) page right away.
+    match std::env::var("LOSTBYTE_PAGE").as_deref() {
+        Ok("1") => ui.set_page(1),
+        Ok("3") => ui.set_page(3),
+        _ => {}
+    }
+    prewarm_capabilities();
+    refresh(ui);
+}
+
+/// A scan finished (or was cleared with `None`): rebuild the plan from the new tree.
+pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Labels>>) {
+    let generation = with_ctl(|c| {
+        c.generation += 1;
+        c.dropped.clear();
+        c.drop_batch.clear();
+        c.drop_note.clear();
+        c.groups.clear();
+        c.expanded = None;
+        c.show_all = false;
+        c.root = None;
+        c.tree = tree.clone();
+        c.labels = labels.clone();
+        c.generation
+    });
+    let s = ui.global::<ShrinkState>();
+    let Some(tree) = tree.filter(|t| !t.is_empty()) else {
+        // A scan is starting (or gave nothing). Fall back to the empty state if no tree comes.
+        s.set_phase(if ui.get_scanning() { 1 } else { 0 });
+        s.set_phase_text("The plan appears here when the scan finishes.".into());
+        watch_scan(ui, generation);
+        refresh(ui);
+        return;
+    };
+
+    let root = PathBuf::from(tree.name(tree.root()).as_ref());
+    let opts = options::current();
+    with_ctl(|c| c.root = Some(root.clone()));
+    s.set_drive(root.display().to_string().into());
+    s.set_phase(2);
+    s.set_phase_text("Preparing shrink plan…".into());
+    refresh(ui);
+
+    std::thread::Builder::new()
+        .name("shrink-plan".into())
+        .spawn(move || {
+            let labels = labels.filter(|l| l.fits(&tree)).unwrap_or_else(|| {
+                Arc::new(lostbyte_core::classify::label_tree(
+                    &tree,
+                    &lostbyte_core::classify::Context {
+                        places: lostbyte_core::classify::Places::this_pc(),
+                        installed: Vec::new(),
+                    },
+                ))
+            });
+            let mut collected = plan::collect(&tree, &labels, &opts);
+            if let Ok(entries) = lostbyte_shrink::queue::open_journal(&journal_path()).and_then(|j| j.entries()) {
+                collected.drop_already_shrunk(&plan::shrunk_sizes(&entries));
+            }
+            let saved_mode = opts.video_mode;
+            let expert = opts.expert_video(crate::settings::current().shrink_expert);
+            let free = space::free_and_total(&root);
+
+            // Phase 1: show an instant zero-I/O plan immediately (< 30 ms) using cached caps if warm.
+            let initial_caps = capabilities_cached().cloned().unwrap_or_default();
+            let initial_mode = if capabilities_cached().is_some() && !plan::video_mode_available(saved_mode, &initial_caps) {
+                options::DEFAULT_VIDEO_MODE
+            } else {
+                saved_mode
+            };
+            let fast_groups = plan::estimate_fast(
+                &collected,
+                &initial_caps,
+                &opts,
+                plan::video_preset(initial_mode),
+                expert,
+                false,
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                let fresh = with_ctl(|c| {
+                    if c.generation != generation {
+                        return false;
+                    }
+                    c.groups = fast_groups;
+                    c.caps = initial_caps;
+                    c.free = free;
+                    c.expanded = c.groups.first().filter(|g| !g.items.is_empty()).map(|_| 0);
+                    c.video_mode = initial_mode;
+                    true
+                });
+                if fresh {
+                    with_ui(|ui| {
+                        ui.global::<ShrinkState>().set_phase(3);
+                        refresh(&ui);
+                    });
+                    crate::trim_memory();
+                }
+            });
+
+            // Phase 2: resolve capabilities (disk-cached / parallel GPU probe) and refine estimates in parallel.
+            let caps = capabilities().clone();
+            let groups = plan::estimate(collected, &caps, &opts, &|_, _| {});
+            let _ = slint::invoke_from_event_loop(move || {
+                let fresh = with_ctl(|c| {
+                    if c.generation != generation {
+                        return false;
+                    }
+                    let mut refined = groups;
+                    merge_selection_state(&c.groups, &mut refined);
+                    c.groups = refined;
+                    c.caps = caps;
+                    c.free = free;
+                    if c.expanded.is_none() {
+                        c.expanded = c.groups.first().filter(|g| !g.items.is_empty()).map(|_| 0);
+                    }
+                    let active_mode = if plan::video_mode_available(saved_mode, &c.caps) {
+                        saved_mode
+                    } else {
+                        options::DEFAULT_VIDEO_MODE
+                    };
+                    c.video_mode = active_mode;
+                    let expert = options::current().expert_video(crate::settings::current().shrink_expert);
+                    if (active_mode != options::DEFAULT_VIDEO_MODE || expert.is_some())
+                        && let Some(g) = c.groups.get_mut(Kind::Video.index())
+                    {
+                        plan::reestimate_videos(g, plan::video_preset(active_mode), expert);
+                    }
+                    true
+                });
+                if fresh {
+                    with_ui(|ui| {
+                        ui.global::<ShrinkState>().set_phase(3);
+                        refresh(&ui);
+                    });
+                    crate::trim_memory();
+                    autostart_for_demo();
+                }
+            });
+        })
+        .expect("spawn shrink-plan thread");
+}
+
+/// Preserves group toggles and manual item checkbox overrides made on the instant fast plan
+/// when refined background estimates arrive; untouched items take their refined probed default.
+fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
+    if old.is_empty() {
+        return;
+    }
+    for (old_g, new_g) in old.iter().zip(refined.iter_mut()) {
+        new_g.selected = old_g.selected;
+        if old_g.items.is_empty() || new_g.items.is_empty() {
+            continue;
+        }
+        let overrides: HashMap<&Path, bool> = old_g
+            .items
+            .iter()
+            .filter_map(|i| i.user_override.map(|ov| (i.path.as_path(), ov)))
+            .collect();
+        if overrides.is_empty() {
+            continue;
+        }
+        for item in &mut new_g.items {
+            if let Some(&ov) = overrides.get(item.path.as_path()) {
+                item.selected = ov;
+                item.user_override = Some(ov);
+            }
+        }
+    }
+}
+
+static CAPS: OnceLock<Capabilities> = OnceLock::new();
+
+/// FFmpeg and encoder detection runs once per app session (disk-cached + parallel GPU probes).
+fn capabilities() -> &'static Capabilities {
+    CAPS.get_or_init(Capabilities::detect)
+}
+
+/// Non-blocking check for already-detected capabilities.
+fn capabilities_cached() -> Option<&'static Capabilities> {
+    CAPS.get()
+}
+
+/// Warms encoder capabilities quietly in the background at app startup.
+fn prewarm_capabilities() {
+    if CAPS.get().is_some() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("shrink-caps".into())
+        .spawn(|| {
+            let _ = capabilities();
+        });
+}
+
+/// While a scan runs, checks now and then whether it ended without a tree (failed or
+/// cancelled), and shows the empty state then.
+fn watch_scan(ui: &AppWindow, generation: u64) {
+    let timer = Timer::default();
+    let weak = ui.as_weak();
+    timer.start(TimerMode::Repeated, Duration::from_millis(500), move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let current = with_ctl(|c| c.generation == generation);
+        let s = ui.global::<ShrinkState>();
+        if !current {
+            with_ctl(|c| c.scan_watch = None);
+            return;
+        }
+        if ui.get_scanning() {
+            s.set_phase(1);
+        } else if s.get_phase() == 1 {
+            s.set_phase(0);
+        }
+    });
+    with_ctl(|c| c.scan_watch = Some(timer));
+}
+
+fn with_ui(f: impl FnOnce(AppWindow)) {
+    if let Some(ui) = with_ctl(|c| c.ui.clone()).and_then(|w| w.upgrade()) {
+        f(ui);
+    }
+}
+
+fn picker_start(ui: &AppWindow) -> String {
+    let from_ctl = with_ctl(|c| c.root.clone());
+    if let Some(r) = from_ctl.filter(|p| p.is_dir()) {
+        return r.display().to_string();
+    }
+    let p = ui.get_path().to_string();
+    if std::path::Path::new(&p).is_dir() {
+        p
+    } else {
+        String::new()
+    }
+}
+
+/// Called from the window event hook when OS files are dragged over (or leave) the Shrink tab.
+pub fn on_drop_hover(ui: &AppWindow, hovering: bool) {
+    let changed = with_ctl(|c| {
+        if c.running() && hovering {
+            return None;
+        }
+        if c.drop_hover != hovering {
+            c.drop_hover = hovering;
+            Some(hovering)
+        } else {
+            None
+        }
+    });
+    if let Some(val) = changed {
+        ui.global::<ShrinkState>().set_drop_hover(val);
+    }
+}
+
+/// Called from the window event hook for each dropped file/folder on the Shrink tab.
+/// Debounces bursts of dropped files (60 ms) into a single plan build.
+pub fn on_file_dropped(ui: &AppWindow, path: PathBuf) {
+    let ui_weak = ui.as_weak();
+    let busy = with_ctl(|c| {
+        c.drop_hover = false;
+        if c.running() {
+            c.drop_note = "Wait for the current shrink run to finish before adding files.".into();
+            return true;
+        }
+        c.drop_batch.push(path);
+        let timer = Timer::default();
+        timer.start(TimerMode::SingleShot, Duration::from_millis(60), move || {
+            let paths = with_ctl(|c| std::mem::take(&mut c.drop_batch));
+            if !paths.is_empty()
+                && let Some(ui) = ui_weak.upgrade()
+            {
+                add_dropped_paths(&ui, paths);
+            }
+        });
+        c.drop_timer = Some(timer);
+        false
+    });
+    let s = ui.global::<ShrinkState>();
+    s.set_drop_hover(false);
+    if busy {
+        s.set_drop_note("Wait for the current shrink run to finish before adding files.".into());
+    }
+}
+
+fn drop_label(paths: &[PathBuf]) -> String {
+    if paths.len() == 1 {
+        let p = &paths[0];
+        if p.is_dir() {
+            p.display().to_string()
+        } else {
+            file_name(p)
+        }
+    } else {
+        format!("{} dropped items", format::count(paths.len() as u64))
+    }
+}
+
+fn dedup_push(target: &mut Vec<PathBuf>, incoming: Vec<PathBuf>) {
+    for p in incoming {
+        let key = p.to_string_lossy();
+        let exists = target.iter().any(|e| {
+            if cfg!(windows) {
+                e.to_string_lossy().eq_ignore_ascii_case(&key)
+            } else {
+                e == &p
+            }
+        });
+        if !exists {
+            target.push(p);
+        }
+    }
+}
+
+fn add_dropped_paths(ui: &AppWindow, incoming: Vec<PathBuf>) {
+    if incoming.is_empty() {
+        return;
+    }
+    let blocked = with_ctl(|c| {
+        if c.running() {
+            c.drop_note = "Wait for the current shrink run to finish before adding files.".into();
+            return true;
+        }
+        c.start_error.clear();
+        c.drop_note.clear();
+        false
+    });
+    if blocked {
+        refresh(ui);
+        return;
+    }
+    let previous = with_ctl(|c| {
+        let prev = c.dropped.clone();
+        dedup_push(&mut c.dropped, incoming);
+        prev
+    });
+    build_dropped_plan(ui, Some(previous));
+}
+
+fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
+    let (generation, paths, label) = with_ctl(|c| {
+        c.generation += 1;
+        let paths = c.dropped.clone();
+        let label = drop_label(&paths);
+        c.root = plan::common_base(&paths);
+        (c.generation, paths, label)
+    });
+    let opts = options::current();
+    let s = ui.global::<ShrinkState>();
+    s.set_drive(label.into());
+    s.set_phase(2);
+    s.set_phase_text("Scanning dropped files and folders…".into());
+    refresh(ui);
+
+    std::thread::Builder::new()
+        .name("shrink-plan".into())
+        .spawn(move || {
+            let collected = plan::collect_paths(&paths, &opts);
+            let total = collected.total_files();
+            if total == 0 {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let restored_empty = with_ctl(|c| {
+                        if c.generation != generation {
+                            return None;
+                        }
+                        if let Some(prev) = revert_on_empty {
+                            c.dropped = prev;
+                        }
+                        c.drop_note = "No shrinkable videos, JPEG/PNG photos, or PDFs found in the dropped items.".into();
+                        Some(c.groups.is_empty())
+                    });
+                    if let Some(is_empty) = restored_empty {
+                        with_ui(|ui| {
+                            ui.global::<ShrinkState>().set_phase(if is_empty { 0 } else { 3 });
+                            refresh(&ui);
+                        });
+                    }
+                });
+                return;
+            }
+            let saved_mode = opts.video_mode;
+            let expert = opts.expert_video(crate::settings::current().shrink_expert);
+            let free_probe = paths
+                .first()
+                .and_then(|p| if p.is_dir() { Some(p.as_path()) } else { p.parent() })
+                .and_then(space::free_and_total);
+
+            // Phase 1: show dropped items immediately with zero-I/O estimates.
+            let initial_caps = capabilities_cached().cloned().unwrap_or_default();
+            let initial_mode = if capabilities_cached().is_some() && !plan::video_mode_available(saved_mode, &initial_caps) {
+                options::DEFAULT_VIDEO_MODE
+            } else {
+                saved_mode
+            };
+            let fast_groups = plan::estimate_fast(
+                &collected,
+                &initial_caps,
+                &opts,
+                plan::video_preset(initial_mode),
+                expert,
+                true,
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                let fresh = with_ctl(|c| {
+                    if c.generation != generation {
+                        return false;
+                    }
+                    c.groups = fast_groups;
+                    c.caps = initial_caps;
+                    c.free = free_probe;
+                    c.expanded = c.groups.iter().position(|g| !g.items.is_empty());
+                    c.video_mode = initial_mode;
+                    true
+                });
+                if fresh {
+                    with_ui(|ui| {
+                        ui.global::<ShrinkState>().set_phase(3);
+                        refresh(&ui);
+                    });
+                    crate::trim_memory();
+                }
+            });
+
+            // Phase 2: resolve capabilities and refine estimates in parallel.
+            let caps = capabilities().clone();
+            let active_mode = if plan::video_mode_available(saved_mode, &caps) {
+                saved_mode
+            } else {
+                options::DEFAULT_VIDEO_MODE
+            };
+            let groups = plan::estimate_dropped(
+                collected,
+                &caps,
+                &opts,
+                plan::video_preset(active_mode),
+                expert,
+                &|_, _| {},
+            );
+            let _ = slint::invoke_from_event_loop(move || {
+                let fresh = with_ctl(|c| {
+                    if c.generation != generation {
+                        return false;
+                    }
+                    let mut refined = groups;
+                    merge_selection_state(&c.groups, &mut refined);
+                    c.groups = refined;
+                    c.caps = caps;
+                    c.free = free_probe;
+                    if c.expanded.is_none() {
+                        c.expanded = c.groups.iter().position(|g| !g.items.is_empty());
+                    }
+                    c.video_mode = active_mode;
+                    true
+                });
+                if fresh {
+                    with_ui(|ui| {
+                        ui.global::<ShrinkState>().set_phase(3);
+                        refresh(&ui);
+                    });
+                    crate::trim_memory();
+                }
+            });
+        })
+        .expect("spawn shrink-plan thread");
+}
+
+/// Changes the state, then redraws the page (or rebuilds the plan when an option asks).
+fn update(f: impl FnOnce(&mut Ctl)) {
+    let replan = with_ctl(|c| {
+        f(c);
+        std::mem::take(&mut c.replan) && !c.running()
+    });
+    with_ui(|ui| {
+        if replan {
+            let has_dropped = with_ctl(|c| !c.dropped.is_empty());
+            if has_dropped {
+                build_dropped_plan(&ui, None);
+            } else {
+                let (tree, labels) = with_ctl(|c| (c.tree.clone(), c.labels.clone()));
+                on_tree(&ui, tree, labels);
+            }
+        } else {
+            refresh(&ui);
+        }
+    });
+}
+
+fn change_option(f: impl FnOnce(&mut options::Options)) {
+    update(|c| {
+        c.start_error.clear();
+        let before = options::current();
+        let after = options::change(f);
+        if before.min_saving != after.min_saving {
+            let expert = after.expert_video(crate::settings::current().shrink_expert);
+            plan::reapply_min_saving(
+                &mut c.groups,
+                after.min_saving(),
+                plan::video_preset(c.video_mode),
+                expert,
+            );
+        }
+        c.replan = before.exclude != after.exclude;
+    })
+}
+
+/// Called when Settings changes `shrink_expert`, so Shrink estimates and controls update live.
+pub fn on_settings_changed(ui: &AppWindow) {
+    let expert_on = crate::settings::current().shrink_expert;
+    with_ctl(|c| {
+        let expert = options::current().expert_video(expert_on);
+        if let Some(g) = c.groups.get_mut(Kind::Video.index()) {
+            plan::reestimate_videos(g, plan::video_preset(c.video_mode), expert);
+        }
+    });
+    refresh(ui);
+}
+
+impl Ctl {
+    fn choose_video_mode(&mut self, mode: usize) {
+        let mode = mode.min(options::VIDEO_MODE_COUNT - 1);
+        self.video_mode = mode;
+        let opts = options::change(|o| o.video_mode = mode);
+        let expert = opts.expert_video(crate::settings::current().shrink_expert);
+        if let Some(g) = self.groups.get_mut(Kind::Video.index()) {
+            plan::reestimate_videos(g, plan::video_preset(mode), expert);
+        }
+    }
+
+    fn choose_preset(&mut self, group: usize, preset: usize) {
+        if group == Kind::Video.index() {
+            if plan::video_mode_available(preset, &self.caps) {
+                self.choose_video_mode(preset);
+            }
+        } else if group == Kind::Jpeg.index() {
+            let before = options::current();
+            let after = options::change(|o| {
+                o.jpeg = preset.min(options::JPEG_CHOICES.len() - 1);
+            });
+            if after.jpeg != before.jpeg
+                && let Some(g) = self.groups.get_mut(Kind::Jpeg.index())
+            {
+                plan::reestimate_jpegs(g, after.jpeg);
+            }
+        } else if group == Kind::Png.index() {
+            let before = options::current();
+            let after = options::change(|o| {
+                o.png = preset.min(options::PNG_CHOICES.len() - 1);
+            });
+            if after.png != before.png
+                && let Some(g) = self.groups.get_mut(Kind::Png.index())
+            {
+                plan::reestimate_pngs(g, after.png);
+            }
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| r.ended.is_none())
+    }
+}
+
+/// Demo hook: `LOSTBYTE_SHRINK_AUTOSTART=1` starts the first plan right away, so the progress
+/// view can be captured without clicking. Only with a test journal (`LOSTBYTE_JOURNAL`).
+fn autostart_for_demo() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let wanted = std::env::var_os("LOSTBYTE_SHRINK_AUTOSTART").is_some_and(|v| v == "1")
+        && std::env::var_os("LOSTBYTE_JOURNAL").is_some_and(|v| !v.is_empty());
+    if wanted && !DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        start_run();
+    }
+}
+
+fn start_run() {
+    let started = with_ctl(|c| {
+        if c.running() {
+            return None;
+        }
+        if c.saved.is_some() {
+            c.start_error = "A stopped shrink run is waiting above. Resume or discard it before starting a new run.".into();
+            return None;
+        }
+        let jobs = plan::queue(&c.groups);
+        if jobs.is_empty() {
+            return None;
+        }
+        let video_preset = plan::video_preset(c.video_mode);
+        let opts = options::current();
+        let expert_on = crate::settings::current().shrink_expert;
+        let expert = opts.expert_video(expert_on);
+        // Each run starts at the Settings default; the strip's slider changes it live.
+        let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
+        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, c.root.as_deref());
+        let handle = Queue::start(
+            jobs::planned(&jobs, video_preset, expert, &opts),
+            jobs::options(&opts, cpu, Some(settings)),
+        );
+        launch(c, jobs, video_preset, handle)
+    });
+    after_launch(started);
+}
+
+/// Files picked in a right-click menu, with what to do to them, sent to the same queue as a
+/// run of the page (free-space check, change log, undo). Files of a kind the mode does not
+/// cover are left out. Returns how many files were queued, or why nothing started.
+pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usize, String> {
+    let result = with_ctl(|c| {
+        if c.running() {
+            return Err("A shrink run is going. Add these files when it ends.".to_string());
+        }
+        if c.saved.is_some() {
+            return Err("A stopped shrink run is waiting on the Shrink tab. Resume or discard it first.".to_string());
+        }
+        let opts = options::current();
+        let root = c.root.clone();
+        let video_preset = plan::video_preset(c.video_mode);
+        let expert_on = crate::settings::current().shrink_expert;
+        let expert = opts.expert_video(expert_on);
+        let jobs: Vec<plan::Job> = files
+            .into_iter()
+            .filter(|(p, _)| !lostbyte_shrink::is_protected_path(p))
+            .filter_map(|(path, size)| {
+                let kind = modes::kind_of(&path).filter(|&k| mode.applies(k))?;
+                let ratio = modes::fallback_ratio(kind, mode, video_preset);
+                let after = ((size as f64) * ratio).round() as u64;
+                let rel = root
+                    .as_deref()
+                    .and_then(|r| path.strip_prefix(r).ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                Some(plan::Job { kind, rel, path, size, after, mode: Some(mode) })
+            })
+            .collect();
+        if jobs.is_empty() {
+            return Err(format!("None of these files can be shrunk with {}.", mode.label()));
+        }
+        let n = jobs.len();
+        let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
+        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, root.as_deref());
+        let handle = Queue::start(
+            jobs::planned(&jobs, video_preset, expert, &opts),
+            jobs::options(&opts, cpu, Some(settings)),
+        );
+        match launch(c, jobs, video_preset, handle) {
+            Some(ended) => Ok((n, Some(ended))),
+            None => Err(std::mem::take(&mut c.start_error)),
+        }
+    });
+    let (n, ended) = result?;
+    after_launch(ended);
+    Ok(n)
+}
+
+/// The video preset chosen on the page, for the menu's estimates.
+pub fn video_preset() -> lostbyte_shrink::video::Preset {
+    with_ctl(|c| plan::video_preset(c.video_mode))
+}
+
+/// Resumes the stopped run kept next to the change log as a new session.
+fn resume_saved() {
+    let started = with_ctl(|c| {
+        if c.running() {
+            return None;
+        }
+        c.discard_armed = false;
+        let mut run = match load_saved_run(&journal_path()) {
+            Ok(Some(run)) => run,
+            Ok(None) => {
+                c.saved = None;
+                return None;
+            }
+            Err(e) => {
+                c.start_error = format!("Could not read the stopped run: {e}");
+                return None;
+            }
+        };
+        jobs::drop_unknown_jobs(&mut run);
+        let (opts, video_mode, expert_on, root) = jobs::settings_of(&run.settings, &options::current());
+        let video_preset = plan::video_preset(video_mode);
+        let expert = opts.expert_video(expert_on);
+        let page_jobs = jobs::saved_jobs(&run, root.as_deref());
+        let planned = jobs::planned(&page_jobs, video_preset, expert, &opts);
+        let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
+        let handle = Queue::resume(run, planned, jobs::options(&opts, cpu, None));
+        let out = launch(c, page_jobs, video_preset, handle);
+        if out.is_some() {
+            c.saved = None;
+        }
+        out
+    });
+    after_launch(started);
+}
+
+fn after_launch(started: Option<bool>) {
+    with_ui(|ui| {
+        refresh(&ui);
+        if started == Some(true) {
+            crate::history_view::refresh(&ui);
+        }
+    });
+}
+
+/// Shows a run the queue has just started (or refused): `Some(true)` if it already ended.
+fn launch(
+    c: &mut Ctl,
+    jobs: Vec<plan::Job>,
+    video_preset: Preset,
+    handle: Result<QueueHandle, StartError>,
+) -> Option<bool> {
+    let handle = match handle {
+        Ok(h) => h,
+        Err(e) => {
+            c.start_error = start_error_text(&e);
+            return None;
+        }
+    };
+    c.start_error.clear();
+    c.runs += 1;
+    let serial = c.runs;
+    // Subscribe first, then copy the state, so nothing between the two is lost. Events
+    // that repeat what the snapshot already shows are ignored by `Run::apply`.
+    let events = handle.subscribe();
+    let snapshot = handle.snapshot();
+    let mut run = Run {
+        serial,
+        ids: jobs.iter().enumerate().map(|(i, j)| (j.path.clone(), i)).collect(),
+        views: vec![JobView::Pending; jobs.len()],
+        rows: Rc::new(VecModel::default()),
+        shown: Rc::new(FilterModel::new(Rc::new(VecModel::default()), Box::new(|_: &RunFile| true))),
+        filter: Rc::new(std::cell::Cell::new(0)),
+        elapsed: Duration::ZERO,
+        tick: None,
+        running: Vec::new(),
+        video_preset,
+        total_bytes: jobs.iter().map(|j| j.size).sum(),
+        segments: snapshot.jobs.iter().map(|j| j.segments).collect(),
+        jobs,
+        handle,
+        finished: 0,
+        finished_bytes: 0,
+        shrunk: 0,
+        freed: 0,
+        skipped: 0,
+        failed: 0,
+        cancelled: 0,
+        paused: snapshot.paused,
+        cancelling: snapshot.cancelling,
+        stopping: snapshot.stopping,
+        eta: None,
+        eta_at: Instant::now(),
+        ended: None,
+        deadline: None,
+    };
+    run.build_rows();
+    for job in snapshot.jobs {
+        match job.state {
+            JobState::Pending => {}
+            JobState::Running { stage, fraction, speed, eta } => {
+                run.started(job.id);
+                if let Some(JobView::Running(live)) = run.views.get_mut(job.id) {
+                    *live = Live { stage, fraction, speed, eta, ..Live::new(stage) };
+                }
+                run.refresh_row(job.id);
+            }
+            state => run.finish(job.id, &state, &mut c.groups),
+        }
+    }
+    run.elapsed = snapshot.totals.elapsed;
+    if snapshot.finished {
+        // Everything ended before we listened (tiny queue): show the summary now.
+        run.ended = Some(if run.cancelling {
+            End::Cancelled
+        } else if run.stopping && run.views.iter().any(|v| matches!(v, JobView::Pending | JobView::Stopped)) {
+            End::Stopped
+        } else {
+            End::Finished
+        });
+        run.running.clear();
+        c.run = Some(run);
+        return Some(true);
+    }
+    run.tick = Some(start_tick(serial));
+    c.run = Some(run);
+    // "Stop on its own" is set per session: a resumed run does not stop again by itself.
+    c.auto.mode = 0;
+    apply_auto_stop(c, false);
+    // The queue's events arrive on a channel; forward them to the UI thread.
+    let forward = std::thread::Builder::new().name("shrink-events".into()).spawn(move || {
+        for e in events.iter() {
+            let _ = slint::invoke_from_event_loop(move || on_event(serial, e));
+        }
+    });
+    if let Err(e) = forward {
+        if let Some(run) = &c.run {
+            run.handle.cancel();
+        }
+        c.run = None;
+        c.start_error = format!("Could not follow the queue: {e}");
+        return None;
+    }
+    Some(false)
+}
+
+/// Hands the "Stop on its own" choice to the running queue: a file count goes to the
+/// queue itself, a clock time or a number of hours becomes a deadline the tick checks.
+/// `changed`: the user just changed it (hours count from now then).
+fn apply_auto_stop(c: &mut Ctl, changed: bool) {
+    let auto = c.auto.clone();
+    let Some(run) = c.run.as_mut().filter(|r| r.ended.is_none()) else { return };
+    let now = crate::clock::now();
+    run.handle.stop_after((auto.mode == 1).then_some(auto.files as usize));
+    run.deadline = match auto.mode {
+        2 => auto.at.map(|(h, m)| crate::clock::next_at(now, h, m)),
+        3 if changed || run.deadline.is_none() => Some(now + u64::from(auto.hours) * 3600),
+        3 => run.deadline,
+        _ => None,
+    };
+}
+
+/// The message under the Start button when the queue refuses to start.
+fn start_error_text(e: &StartError) -> String {
+    match e {
+        StartError::NotEnoughSpace {
+            path,
+            needed,
+            available,
+        } => format!(
+            "Not enough free space to start: {} needs {} free while it is shrunk, and there is {}. Free some space or leave the biggest files out.",
+            file_name(path),
+            format::bytes(*needed),
+            format::bytes(*available)
+        ),
+        StartError::Journal(err) => {
+            format!("Could not open the change log, so nothing was changed: {err}")
+        }
+        StartError::Thread(err) => format!("Could not start shrinking: {err}"),
+        StartError::SavedRun(err) => format!("Could not keep the run on disk, so nothing was changed: {err}"),
+    }
+}
+
+/// Redraws the progress view once a second while run `serial` goes (clocks, busy files).
+fn start_tick(serial: u64) -> Timer {
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_secs(1), move || {
+        let live = with_ctl(|c| match c.run.as_mut().filter(|r| r.serial == serial && r.ended.is_none()) {
+            Some(run) => {
+                if run.deadline.is_some_and(|d| crate::clock::now() >= d) && !run.stopping {
+                    run.deadline = None;
+                    run.handle.stop();
+                    run.stopping = true;
+                }
+                run.elapsed = run.handle.totals().elapsed;
+                for id in run.running.clone() {
+                    run.refresh_row(id);
+                }
+                true
+            }
+            None => false,
+        });
+        if live {
+            with_ui(|ui| with_ctl(|c| render_run(&ui, c)));
+        }
+    });
+    timer
+}
+
+impl Run {
+    /// Fills `rows` with every job as waiting and sets up the filtered view of it.
+    fn build_rows(&mut self) {
+        let rows: Vec<RunFile> = (0..self.jobs.len()).map(|id| self.row(id)).collect();
+        self.rows = Rc::new(VecModel::from(rows));
+        let filter = Rc::clone(&self.filter);
+        self.shown = Rc::new(FilterModel::new(
+            Rc::clone(&self.rows),
+            Box::new(move |r: &RunFile| filter_keeps(filter.get(), r.state)),
+        ));
+    }
+
+    fn set_filter(&self, f: i32) {
+        if self.filter.get() != f {
+            self.filter.set(f);
+            self.shown.reset();
+        }
+    }
+
+    /// The list row for job `id` as it stands.
+    fn row(&self, id: JobId) -> RunFile {
+        let job = &self.jobs[id];
+        let (folder, name) = split_rel(&job.rel);
+        let view = &self.views[id];
+        let mut r = RunFile {
+            id: id as i32,
+            name: name.into(),
+            folder: folder.into(),
+            size: format::bytes(job.size).into(),
+            swatch: swatch(Some(job.kind)),
+            ..RunFile::default()
+        };
+        match view {
+            JobView::Pending => {
+                r.state = 0;
+                r.tag = "Waiting".into();
+                r.detail = format!("{} · about {} saved", capitalize(jobs::step_label(job.kind, self.video_preset)), format::bytes(job.size.saturating_sub(job.after))).into();
+                r.can_skip = self.ended.is_none();
+                if self.ended == Some(End::Stopped) {
+                    r.tag = "For later".into();
+                    r.detail = "Not started · goes on when you resume".into();
+                }
+            }
+            JobView::Running(live) => {
+                r.state = 1;
+                let (tag, detail) = live_text(job.kind, self.video_preset, live);
+                r.tag = tag.into();
+                r.detail = detail.into();
+                if let Some(f) = live.fraction.filter(|_| live.stage == Stage::Shrinking) {
+                    r.has_percent = true;
+                    r.percent = f.clamp(0.0, 1.0);
+                }
+                if let Some(speed) = live.speed.filter(|_| live.stage == Stage::Shrinking) {
+                    r.speed = format!("{speed:.1}× real time").into();
+                }
+                // Only a video encode can be stopped part-way; other files finish quickly.
+                r.can_skip = job.kind == Kind::Video && live.stage == Stage::Shrinking;
+            }
+            JobView::Done { saved, note } => {
+                r.state = 2;
+                r.tag = format!("Saved {}", format::bytes(*saved)).into();
+                r.detail = match note {
+                    Some(n) => n.clone(),
+                    None => format!("{} → {}", format::bytes(job.size), format::bytes(job.size.saturating_sub(*saved))),
+                }
+                .into();
+            }
+            JobView::Skipped(reason) => {
+                r.state = 3;
+                r.tag = "Skipped".into();
+                r.detail = capitalize(reason).into();
+            }
+            JobView::Failed(error) => {
+                r.state = 4;
+                r.tag = "Failed".into();
+                r.detail = capitalize(error).into();
+            }
+            JobView::Cancelled => {
+                r.state = 5;
+                r.tag = "Left out".into();
+                r.detail = "Not changed".into();
+            }
+            JobView::Stopped => {
+                r.state = 0;
+                r.tag = "Stopped".into();
+                r.detail = match self.segments.get(id).copied().flatten() {
+                    Some((k, t)) if k > 0 => format!("{} · goes on from there when you resume", kept_text(k, t)),
+                    _ => "Not changed yet · goes on when you resume".to_string(),
+                }
+                .into();
+            }
+        }
+        if let Some(text) = self.segments.get(id).copied().flatten().map(|(k, t)| kept_text(k, t))
+            && !matches!(view, JobView::Done { .. })
+        {
+            r.kept = text.into();
+        }
+        if let Some((k, t)) = self.segments.get(id).copied().flatten()
+            && matches!(view, JobView::Running(_))
+        {
+            r.seg_kept = k as i32;
+            r.seg_total = t as i32;
+        }
+        r
+    }
+
+    /// "In this run": one line per kind of file, with how far it got and what it saved.
+    fn groups(&self) -> Vec<RunGroup> {
+        Kind::ALL
+            .iter()
+            .filter_map(|&kind| {
+                let ids: Vec<usize> = (0..self.jobs.len()).filter(|&i| self.jobs[i].kind == kind).collect();
+                if ids.is_empty() {
+                    return None;
+                }
+                let done = ids.iter().filter(|&&i| self.views[i].is_final()).count();
+                let saved: u64 = ids
+                    .iter()
+                    .map(|&i| match &self.views[i] {
+                        JobView::Done { saved, .. } => *saved,
+                        _ => 0,
+                    })
+                    .sum();
+                let title = match kind {
+                    Kind::Video => "Videos",
+                    Kind::Jpeg => "JPEG photos",
+                    Kind::Png => "PNG images",
+                    Kind::Pdf => "PDFs",
+                };
+                Some(RunGroup {
+                    title: title.into(),
+                    detail: format!("{} of {} done", format::count(done as u64), format::count(ids.len() as u64)).into(),
+                    saved: format::bytes(saved).into(),
+                    swatch: swatch(Some(kind)),
+                })
+            })
+            .collect()
+    }
+
+    /// Time left when only videos remain and the queue has no finished video to go by yet:
+    /// the bytes left at the running encode's pace so far.
+    fn video_eta(&self) -> Option<Duration> {
+        let mut rate = None;
+        let mut left = 0f64;
+        for (id, view) in self.views.iter().enumerate() {
+            let job = &self.jobs[id];
+            match view {
+                JobView::Pending if job.kind == Kind::Video => left += job.size as f64,
+                JobView::Pending => return None,
+                JobView::Running(l) if job.kind == Kind::Video => {
+                    let f = f64::from(l.fraction.unwrap_or(0.0));
+                    left += job.size as f64 * (1.0 - f);
+                    let secs = l.since.elapsed().as_secs_f64();
+                    if f >= 0.05 && secs > 0.0 {
+                        rate = Some(job.size as f64 * f / secs);
+                    }
+                }
+                _ => {}
+            }
+        }
+        rate.map(|r| Duration::from_secs_f64(left / r))
+    }
+
+    fn refresh_row(&self, id: JobId) {
+        if id < self.rows.row_count() {
+            self.rows.set_row_data(id, self.row(id));
+        }
+    }
+
+    fn started(&mut self, id: JobId) {
+        if let Some(v @ JobView::Pending) = self.views.get_mut(id) {
+            *v = JobView::Running(Live::new(Stage::Shrinking));
+            self.running.push(id);
+            self.refresh_row(id);
+        }
+    }
+
+    fn stage(&mut self, id: JobId, stage: Stage) {
+        if let Some(JobView::Running(live)) = self.views.get_mut(id) {
+            *live = Live { since: live.since, ..Live::new(stage) };
+            self.refresh_row(id);
+        }
+    }
+
+    fn progress(&mut self, id: JobId, fraction: f32, speed: Option<f32>, eta: Option<Duration>) {
+        if let Some(JobView::Running(live)) = self.views.get_mut(id)
+            && live.stage == Stage::Shrinking
+        {
+            live.fraction = Some(fraction.clamp(0.0, 1.0));
+            live.speed = speed;
+            live.eta = eta;
+            self.refresh_row(id);
+        }
+    }
+
+    /// Records a final state once (the snapshot and the events may both report it).
+    fn finish(&mut self, id: JobId, state: &JobState, groups: &mut [Group]) {
+        let Some(view) = self.views.get_mut(id) else {
+            return;
+        };
+        if view.is_final() {
+            return;
+        }
+        let job = &self.jobs[id];
+        *view = match state {
+            JobState::Done { saved, note, .. } => {
+                self.shrunk += 1;
+                self.freed += saved;
+                plan::remove_path(groups, &job.path);
+                JobView::Done { saved: *saved, note: note.clone() }
+            }
+            JobState::Skipped { reason } => {
+                self.skipped += 1;
+                JobView::Skipped(reason.trim_start_matches("skipped: ").to_string())
+            }
+            JobState::Failed { error } => {
+                self.failed += 1;
+                JobView::Failed(error.trim_start_matches("failed: ").to_string())
+            }
+            JobState::Cancelled => {
+                self.cancelled += 1;
+                JobView::Cancelled
+            }
+            JobState::Stopped => JobView::Stopped,
+            JobState::Pending | JobState::Running { .. } => return,
+        };
+        self.running.retain(|&r| r != id);
+        if !matches!(self.views[id], JobView::Stopped) {
+            self.finished += 1;
+            self.finished_bytes += job.size;
+        }
+        self.refresh_row(id);
+    }
+
+    fn segments(&mut self, id: JobId, kept: usize, total: usize) {
+        if let Some(s) = self.segments.get_mut(id) {
+            *s = (total > 0).then_some((kept, total));
+            self.refresh_row(id);
+        }
+    }
+}
+
+/// Whether list filter `f` (0 all, 1 running, 2 done, 3 issues) shows a row in `state`.
+fn filter_keeps(f: i32, state: i32) -> bool {
+    match f {
+        1 => state == 1,
+        2 => state == 2,
+        3 => state >= 3,
+        _ => true,
+    }
+}
+
+/// The tag and detail of a running file: a percent with speed and time left for a video
+/// encode, otherwise the stage and how long it has been at it (no made-up percent).
+fn live_text(kind: Kind, preset: Preset, live: &Live) -> (String, String) {
+    let secs = live.since.elapsed().as_secs_f64();
+    match live.stage {
+        Stage::Shrinking => match live.fraction {
+            Some(f) => {
+                let mut detail = vec![capitalize(jobs::step_label(kind, preset))];
+                if let Some(speed) = live.speed {
+                    detail.push(format!("{speed:.1}× speed"));
+                }
+                match live.eta {
+                    // The encoder flushes its last frames after the position reaches the end.
+                    _ if f >= 0.99 => detail.push("finishing".into()),
+                    Some(eta) if eta >= Duration::from_secs(1) => detail.push(format!("{} left", clock_text(eta.as_secs_f64()))),
+                    _ => {}
+                }
+                (format!("{}%", (f * 100.0).floor()), detail.join(" · "))
+            }
+            None => {
+                let tag = match kind {
+                    Kind::Video => "Starting",
+                    Kind::Pdf => "Repacking",
+                    Kind::Jpeg | Kind::Png => "Optimizing",
+                };
+                let what = if kind == Kind::Video { "starting the encode".to_string() } else { jobs::step_label(kind, preset).to_string() };
+                (tag.into(), format!("{} · {}", capitalize(&what), clock_text(secs)))
+            }
+        },
+        Stage::Verifying => (
+            "Verifying".into(),
+            format!("{} · {}", if kind == Kind::Video { "Checking the new video plays and matches" } else { "Checking the smaller copy" }, clock_text(secs)),
+        ),
+        Stage::SwappingIn => ("Swapping in".into(), format!("Putting the smaller copy in place · {}", clock_text(secs))),
+    }
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
+/// A stopwatch reading: "12 s", "4 min 10 s", "1 h 5 min".
+fn clock_text(seconds: f64) -> String {
+    let s = seconds.max(0.0).round() as u64;
+    match s {
+        0..60 => format!("{s} s"),
+        60..3600 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, s % 3600 / 60),
+    }
+}
+
+fn on_event(serial: u64, e: QueueEvent) {
+    let mut finished = false;
+    update(|c| {
+        let Ctl {
+            run,
+            groups,
+            root,
+            free,
+            saved,
+            ..
+        } = c;
+        let Some(run) = run.as_mut().filter(|r| r.serial == serial) else {
+            return;
+        };
+        match e {
+            QueueEvent::JobStarted { id } => run.started(id),
+            QueueEvent::JobStage { id, stage } => run.stage(id, stage),
+            QueueEvent::JobProgress { id, fraction, speed, eta } => run.progress(id, fraction, speed, eta),
+            QueueEvent::JobFinished { id, state } => run.finish(id, &state, groups),
+            QueueEvent::Paused => run.paused = true,
+            QueueEvent::Resumed => run.paused = false,
+            QueueEvent::Cancelling => run.cancelling = true,
+            QueueEvent::Stopping => run.stopping = true,
+            QueueEvent::JobSegments { id, kept, total } => run.segments(id, kept, total),
+            QueueEvent::QueueFinished { totals, stopped } => {
+                run.ended = Some(if stopped {
+                    End::Stopped
+                } else if run.cancelling {
+                    End::Cancelled
+                } else {
+                    End::Finished
+                });
+                run.deadline = None;
+                run.elapsed = totals.elapsed;
+                run.tick = None;
+                run.running.clear();
+                run.paused = false;
+                if let Some(root) = root.as_ref() {
+                    *free = space::free_and_total(root).or(*free);
+                }
+                if stopped {
+                    *saved = load_saved_run(&journal_path()).ok().flatten().map(|r| SavedSummary::of(&r));
+                }
+                finished = true;
+            }
+        }
+        if run.ended.is_none() && run.eta_at.elapsed() >= Duration::from_secs(1) {
+            run.eta = run.handle.totals().eta;
+            run.eta_at = Instant::now();
+        }
+    });
+    if finished {
+        with_ui(|ui| crate::history_view::refresh(&ui));
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Rendering the state into ShrinkState
+
+fn refresh(ui: &AppWindow) {
+    CTL.with(|c| render(ui, &c.borrow()));
+}
+
+/// Swatch colors of the file types (the mockup's `--type-*` tokens).
+fn swatch(kind: Option<Kind>) -> Color {
+    match kind {
+        Some(Kind::Video) => Color::from_rgb_u8(0xe2, 0x65, 0x5f),
+        Some(Kind::Jpeg | Kind::Png) => Color::from_rgb_u8(0x4f, 0xb4, 0x77),
+        Some(Kind::Pdf) => Color::from_rgb_u8(0xc9, 0x6b, 0xd8),
+        None => Color::from_rgb_u8(0xe0, 0xa3, 0x3a),
+    }
+}
+
+fn strings(items: &[&str]) -> ModelRc<SharedString> {
+    ModelRc::new(VecModel::from(
+        items
+            .iter()
+            .map(|s| SharedString::from(*s))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// Totals of what the Start button would run.
+#[derive(Default)]
+struct Totals {
+    files: u64,
+    saving: u64,
+    largest: u64,
+    seconds: f64,
+}
+
+fn totals(c: &Ctl) -> Totals {
+    let mut t = Totals::default();
+    let preset = plan::video_preset(c.video_mode);
+    for job in plan::queue(&c.groups) {
+        t.files += 1;
+        t.saving += job.size.saturating_sub(job.after);
+        t.largest = t.largest.max(job.size);
+        t.seconds += job.size as f64 / job.kind.throughput(preset);
+    }
+    t
+}
+
+fn short_duration(seconds: f64) -> String {
+    let mins = (seconds / 60.0).round() as u64;
+    if mins < 1 {
+        "<1m".into()
+    } else if mins < 60 {
+        format!("{mins}m")
+    } else {
+        let (h, m) = (mins / 60, mins % 60);
+        if m == 0 {
+            format!("{h}h")
+        } else {
+            format!("{h}h {m}m")
+        }
+    }
+}
+
+fn video_codec_cards(
+    c: &Ctl,
+    g: Option<&Group>,
+    expert: Option<lostbyte_shrink::video::ExpertVideo>,
+) -> Vec<VideoCodecCard> {
+    let specs: [(&str, &str, usize, usize, bool, &str); 3] = [
+        (
+            "AV1",
+            "Smallest files · modern players",
+            0,
+            1,
+            c.caps.video_unavailable.is_none(),
+            "Needs FFmpeg",
+        ),
+        (
+            "H.265",
+            "Balanced · wide 4K/HDR",
+            2,
+            3,
+            c.caps.video_unavailable.is_none() && c.caps.hw_hevc,
+            "Needs GPU HEVC",
+        ),
+        (
+            "H.264",
+            "Plays everywhere · older TVs",
+            4,
+            5,
+            c.caps.video_unavailable.is_none() && c.caps.hw_video,
+            "Needs GPU H.264",
+        ),
+    ];
+    specs
+        .into_iter()
+        .map(|(codec, tagline, fast_mode, slow_mode, available, note)| {
+            let (save_bytes, fast_secs, slow_secs) = match g {
+                Some(group) if !group.items.is_empty() && available => {
+                    let chosen_mode = if c.video_mode == fast_mode { fast_mode } else { slow_mode };
+                    let p_chosen = plan::video_preset(chosen_mode);
+                    let mut saving = 0u64;
+                    let mut total_size = 0u64;
+                    for item in group.selected_items() {
+                        total_size += item.size;
+                        let after = plan::video_after_with_expert(
+                            item.size,
+                            item.probe(),
+                            p_chosen,
+                            expert,
+                        );
+                        saving += item.size.saturating_sub(after);
+                    }
+                    let f_sec = total_size as f64 / Kind::Video.throughput(plan::video_preset(fast_mode));
+                    let s_sec = total_size as f64 / Kind::Video.throughput(plan::video_preset(slow_mode));
+                    (saving, f_sec, s_sec)
+                }
+                _ => (0, 0.0, 0.0),
+            };
+            VideoCodecCard {
+                codec: codec.into(),
+                tagline: tagline.into(),
+                save: if available && save_bytes > 0 {
+                    format!("−{}", format::bytes(save_bytes)).into()
+                } else {
+                    "—".into()
+                },
+                fast_label: if fast_secs > 0.0 {
+                    if fast_mode == 0 && c.caps.hw_av1 {
+                        format!("Fast · GPU · {}", short_duration(fast_secs)).into()
+                    } else {
+                        format!("Fast · {}", short_duration(fast_secs)).into()
+                    }
+                } else {
+                    "Fast".into()
+                },
+                slow_label: if slow_secs > 0.0 {
+                    format!("Slow · {}", short_duration(slow_secs)).into()
+                } else {
+                    "Slow".into()
+                },
+                fast_mode: fast_mode as i32,
+                slow_mode: slow_mode as i32,
+                available,
+                note: if available { String::new() } else { note.to_string() }.into(),
+            }
+        })
+        .collect()
+}
+
+fn render(ui: &AppWindow, c: &Ctl) {
+    let s = ui.global::<ShrinkState>();
+    let t = totals(c);
+    s.set_badge(if let Some(run) = c.run.as_ref().filter(|r| r.ended.is_none()) {
+        format!("{}/{}", run.finished, run.jobs.len()).into()
+    } else if c.saved.is_some() {
+        "Resume".into()
+    } else if t.saving > 0 {
+        format::bytes(t.saving).into()
+    } else {
+        SharedString::default()
+    });
+    let (resume, resume_detail) = match c.saved.as_ref().filter(|_| c.run.is_none()) {
+        Some(sv) => resume_texts(sv, crate::clock::now()),
+        None => (String::new(), String::new()),
+    };
+    s.set_resume_text(resume.into());
+    s.set_resume_detail(resume_detail.into());
+    s.set_discard_text(if c.discard_armed { "Click again to discard" } else { "Discard" }.into());
+
+    // ---- Groups ----
+    let o = options::current();
+    let expert_on = crate::settings::current().shrink_expert;
+    let expert = o.expert_video(expert_on);
+    let rows: Vec<ShrinkGroup> = c
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| group_row(c, i, g))
+        .collect();
+    let media_rows: Vec<ShrinkGroup> = rows.iter().skip(1).cloned().collect();
+    s.set_groups(ModelRc::new(VecModel::from(rows)));
+    s.set_media_groups(ModelRc::new(VecModel::from(media_rows)));
+
+    // ---- Video Hero Deck ----
+    let vg = c.groups.first();
+    s.set_video_mode(c.video_mode as i32);
+    s.set_video_cards(ModelRc::new(VecModel::from(video_codec_cards(c, vg, expert))));
+    if let Some(vg) = vg {
+        let n = vg.items.len() as u64;
+        let size = vg.size();
+        let sel_size: u64 = vg.selected_items().map(|i| i.size).sum();
+        let sel_after: u64 = vg.selected_items().map(|i| i.after).sum();
+        let saving = sel_size.saturating_sub(sel_after);
+        let secs = sel_size as f64 / Kind::Video.throughput(plan::video_preset(c.video_mode));
+        let codec = common_codec(vg).map(|k| format!(", mostly {k}")).unwrap_or_default();
+        let selected_n = vg.selected_items().count() as u64;
+        let unchecked_n = n.saturating_sub(selected_n);
+        let warned = if unchecked_n > 0 {
+            format!(" · {} selected · {} unchecked", format::count(selected_n), format::count(unchecked_n))
+        } else {
+            String::new()
+        };
+        s.set_video_count_text(if n == 0 {
+            "No videos to shrink".into()
+        } else {
+            format!("{} {}{codec} · {}{warned}", format::count(n), plural(n, "video", "videos"), format::bytes(size)).into()
+        });
+        s.set_video_save(if n == 0 || saving == 0 {
+            "—".into()
+        } else {
+            format!("−{}", format::bytes(saving)).into()
+        });
+        s.set_video_time(if n == 0 || sel_size == 0 {
+            "".into()
+        } else {
+            format!("~{}", short_duration(secs)).into()
+        });
+        s.set_video_checked(vg.selected && n > 0);
+        s.set_video_available(vg.unavailable.is_none() && n > 0);
+        s.set_video_expandable(n > 0);
+        s.set_video_expanded(c.expanded == Some(0) && n > 0);
+        s.set_video_note(vg.unavailable.clone().unwrap_or_default().into());
+    } else {
+        s.set_video_count_text("No videos to shrink".into());
+        s.set_video_save("—".into());
+        s.set_video_time("".into());
+        s.set_video_checked(false);
+        s.set_video_available(false);
+        s.set_video_expandable(false);
+        s.set_video_expanded(false);
+        s.set_video_note("".into());
+    }
+    let media_saving: u64 = c
+        .groups
+        .iter()
+        .skip(1)
+        .filter(|g| g.runnable())
+        .map(|g| g.selected_items().map(|i| i.size.saturating_sub(i.after)).sum::<u64>())
+        .sum();
+    s.set_media_combined_save(if media_saving > 0 {
+        format!("−{} combined", format::bytes(media_saving)).into()
+    } else {
+        "".into()
+    });
+    s.set_total_saving(if t.saving > 0 {
+        format!("−{}", format::bytes(t.saving)).into()
+    } else {
+        "—".into()
+    });
+    s.set_selected_summary(if t.files == 0 {
+        "No files selected".into()
+    } else {
+        format!("{} {} selected", format::count(t.files), plural(t.files, "file", "files")).into()
+    });
+
+    // ---- Files of the opened group ----
+    let (files, more) = match c.expanded.and_then(|i| c.groups.get(i)) {
+        Some(g) => file_rows(c, g),
+        None => (Vec::new(), String::new()),
+    };
+    s.set_files(ModelRc::new(VecModel::from(files)));
+    s.set_more_files(more.into());
+
+    // ---- Plan panel ----
+    let (free_now, total) = c.free.unwrap_or((0, 0));
+    if c.free.is_some() {
+        s.set_free_now(format::bytes(free_now).into());
+        s.set_free_after(format!("about {}", format::bytes(free_now + t.saving)).into());
+        let total = total.max(1) as f32;
+        s.set_free_share(free_now as f32 / total);
+        s.set_freed_share(t.saving as f32 / total);
+    } else {
+        s.set_free_now("?".into());
+        s.set_free_after(format!("+{}", format::bytes(t.saving)).into());
+        s.set_free_share(0.0);
+        s.set_freed_share(0.0);
+    }
+    let needs = if t.largest > 0 {
+        t.largest + FREE_MARGIN
+    } else {
+        0
+    };
+    let space_line = match c.free {
+        _ if needs == 0 => {
+            "Shrinking needs room for one file at a time next to the original.".to_string()
+        }
+        Some((free, _)) if needs > free => format!(
+            "Needs {} free while running; you have {}. Free some space or leave the biggest files out.",
+            format::bytes(needs),
+            format::bytes(free)
+        ),
+        Some((free, _)) => format!(
+            "Needs {} free while running; you have {}.",
+            format::bytes(needs),
+            format::bytes(free)
+        ),
+        None => format!("Needs {} free while running.", format::bytes(needs)),
+    };
+    let o = options::current();
+    let min_line = format!("Files that would shrink by less than {:.0}% are skipped.", o.min_saving() * 100.0);
+    let bin_line = if o.tight_disk {
+        "Tight-disk mode: lossless originals are deleted at once; lossy ones still wait in the Recycle Bin."
+    } else {
+        "Originals go to the Recycle Bin. For lossy changes they stay until you confirm."
+    };
+    let checks = [
+        space_line.as_str(),
+        "Each new file is checked before it replaces the original.",
+        bin_line,
+        min_line.as_str(),
+        "Every replaced file is logged in History and can be undone.",
+    ];
+    s.set_checks(strings(&checks));
+    let o = options::current();
+    s.set_min_saving_index(o.min_saving as i32);
+    s.set_vmaf_index(o.vmaf as i32);
+    s.set_tight_disk(o.tight_disk);
+    s.set_expert_crf(o.expert_crf as i32);
+    s.set_expert_speed(o.expert_speed as i32);
+    s.set_expert_audio(o.expert_audio as i32);
+    s.set_options_locked(c.running());
+    s.set_est_time(if t.files == 0 {
+        "—".into()
+    } else {
+        duration_text(t.seconds).into()
+    });
+    s.set_gpu_available(c.caps.hw_video);
+    s.set_use_gpu(c.video_mode == 4 || c.video_mode == 5);
+    s.set_gpu_note(
+        if c.caps.video_unavailable.is_some() {
+            "Video shrinking is not available."
+        } else if !c.caps.hw_video {
+            "No supported graphics card encoder was found."
+        } else {
+            ""
+        }
+        .into(),
+    );
+    let running = c.running();
+    s.set_start_text(
+        if running {
+            "Shrinking…".to_string()
+        } else if t.files == 0 {
+            "Nothing selected".to_string()
+        } else if t.saving > 0 {
+            format!(
+                "Shrink {} {} · save {}",
+                format::count(t.files),
+                plural(t.files, "file", "files"),
+                format::bytes(t.saving)
+            )
+        } else {
+            format!(
+                "Shrink {} {}",
+                format::count(t.files),
+                plural(t.files, "file", "files")
+            )
+        }
+        .into(),
+    );
+    s.set_can_start(!running && t.files > 0);
+    s.set_auto_mode(c.auto.mode as i32);
+    s.set_auto_files(c.auto.files as i32);
+    s.set_auto_hours(c.auto.hours as i32);
+    s.set_auto_time(c.auto.at_text.as_str().into());
+    s.set_hint(
+        if o.tight_disk {
+            "Tight-disk mode · Lossless originals deleted immediately"
+        } else {
+            "Originals verified & safely recycled · Undo anytime"
+        }
+        .into(),
+    );
+    s.set_start_error(c.start_error.as_str().into());
+    s.set_drop_hover(c.drop_hover);
+    s.set_drop_note(c.drop_note.as_str().into());
+    s.set_has_dropped(!c.dropped.is_empty());
+    s.set_clear_dropped_text(if c.tree.is_some() { "Back to scan" } else { "Clear" }.into());
+
+    render_run(ui, c);
+}
+
+fn group_row(c: &Ctl, i: usize, g: &Group) -> ShrinkGroup {
+    let opts = options::current();
+    let n = g.items.len() as u64;
+    let size = g.size();
+    let after = g.after();
+    let sel_size: u64 = g.selected_items().map(|i| i.size).sum();
+    let sel_after: u64 = g.selected_items().map(|i| i.after).sum();
+    let (title, tag, tag_kind, presets, preset_index, detail) = match g.kind {
+        Kind::Video => {
+            let codec = common_codec(g)
+                .map(|c| format!(", mostly {c}"))
+                .unwrap_or_default();
+            (
+                "Videos",
+                "Direct codec modes",
+                0,
+                strings(&[]),
+                c.video_mode as i32,
+                format!(
+                    "{} {}{codec} · {}",
+                    format::count(n),
+                    plural(n, "video", "videos"),
+                    format::bytes(size)
+                ),
+            )
+        }
+        Kind::Jpeg => (
+            "JPEG Photos",
+            if opts.jpeg_lossy() { "Visually lossless" } else { "Lossless" },
+            if opts.jpeg_lossy() { 0 } else { 1 },
+            strings(&options::JPEG_PILLS),
+            opts.jpeg as i32,
+            format!(
+                "{} {} · {}",
+                format::count(n),
+                plural(n, "photo", "photos"),
+                format::bytes(size)
+            ),
+        ),
+        Kind::Png => (
+            "PNG Images",
+            "Lossless",
+            1,
+            strings(&options::PNG_PILLS),
+            opts.png as i32,
+            format!(
+                "{} {} · Lossless · {}",
+                format::count(n),
+                plural(n, "file", "files"),
+                format::bytes(size)
+            ),
+        ),
+        Kind::Pdf => (
+            "PDF Documents",
+            "Lossless",
+            1,
+            strings(&[]),
+            0,
+            format!(
+                "{} {} · Lossless repack · {}",
+                format::count(n),
+                plural(n, "PDF", "PDFs"),
+                format::bytes(size)
+            ),
+        ),
+    };
+    let detail = match (n, g.already_small) {
+        (0, 0) => "Nothing to shrink here".to_string(),
+        (0, k) => format!("{} already compact", format::count(k as u64)),
+        (_, 0) => detail,
+        (_, k) => format!("{detail} · {} already compact", format::count(k as u64)),
+    };
+    let live = g.runnable() && n > 0;
+    let saving = sel_size.saturating_sub(sel_after);
+    ShrinkGroup {
+        title: title.into(),
+        tag_kind,
+        tag: tag.into(),
+        detail: detail.into(),
+        note: g.unavailable.clone().unwrap_or_default().into(),
+        presets,
+        preset_index,
+        save: if n == 0 {
+            "—".into()
+        } else {
+            format!(
+                "−{}",
+                format::bytes(if live { saving } else { size - after })
+            )
+            .into()
+        },
+        from_to: if n == 0 {
+            SharedString::default()
+        } else if live {
+            format!(
+                "{} → ~{}",
+                format::bytes(sel_size),
+                format::bytes(sel_after)
+            )
+            .into()
+        } else {
+            format!("{} → ~{}", format::bytes(size), format::bytes(after)).into()
+        },
+        swatch: swatch(Some(g.kind)),
+        checked: g.selected && n > 0,
+        available: g.unavailable.is_none() && n > 0,
+        expandable: n > 0,
+        expanded: c.expanded == Some(i) && n > 0,
+    }
+}
+
+fn plural(n: u64, one: &'static str, many: &'static str) -> &'static str {
+    if n == 1 { one } else { many }
+}
+
+/// Most common video codec among the probed files, for "mostly H.264".
+fn common_codec(g: &Group) -> Option<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for info in g.items.iter().filter_map(|i| i.probe()) {
+        if let Some(v) = info.video() {
+            *counts.entry(v.codec.as_str()).or_default() += 1;
+        }
+    }
+    let (codec, _) = counts
+        .into_iter()
+        .max_by_key(|(c, n)| (*n, std::cmp::Reverse(*c)))?;
+    Some(codec_label(codec))
+}
+
+fn codec_label(codec: &str) -> String {
+    match codec {
+        "h264" => "H.264".into(),
+        "hevc" => "H.265".into(),
+        "av1" => "AV1".into(),
+        "vp9" => "VP9".into(),
+        "mpeg4" => "MPEG-4".into(),
+        "mpeg2video" => "MPEG-2".into(),
+        other => other.to_ascii_uppercase(),
+    }
+}
+
+fn file_rows(c: &Ctl, g: &Group) -> (Vec<ShrinkFile>, String) {
+    let few = if c.dropped.is_empty() { FEW_FILES } else { DROPPED_FEW_FILES };
+    let limit = if c.show_all { MAX_FILES } else { few };
+    let keys: Vec<u64> = g.items.iter().take(limit).map(|i| crate::lists::path_key(&i.path)).collect();
+    crate::lists::retain(crate::lists::SHRINK, &keys);
+    let rows = g
+        .items
+        .iter()
+        .take(limit)
+        .map(|i| {
+            let (folder, name) = split_rel(&i.rel);
+            ShrinkFile {
+                name: name.into(),
+                folder: folder.into(),
+                meta: video_meta(i).into(),
+                size: format::bytes(i.size).into(),
+                after: format!("~{}", format::bytes(i.after)).into(),
+                saving: if i.saving() > 0 {
+                    format!("−{}", format::bytes(i.saving())).into()
+                } else {
+                    "~0 B".into()
+                },
+                warning: i.warnings().join(" · ").into(),
+                warn_kind: i32::from(i.warn_kind),
+                checked: i.selected,
+                selected: crate::lists::is_selected(crate::lists::SHRINK, crate::lists::path_key(&i.path)),
+            }
+        })
+        .collect();
+    let n = g.items.len();
+    let noun = match g.kind {
+        Kind::Video => "videos",
+        Kind::Jpeg => "photos",
+        _ => "files",
+    };
+    let more = if n <= few {
+        String::new()
+    } else if c.show_all {
+        "Show fewer".into()
+    } else if n > MAX_FILES {
+        format!(
+            "Show the biggest {} of {} {noun}",
+            format::count(MAX_FILES as u64),
+            format::count(n as u64)
+        )
+    } else {
+        format!("Show all {} {noun}", format::count(n as u64))
+    };
+    (rows, more)
+}
+
+fn split_rel(rel: &str) -> (&str, &str) {
+    match rel.rfind(['\\', '/']) {
+        Some(i) => (&rel[..i], &rel[i + 1..]),
+        None => ("", rel),
+    }
+}
+
+fn video_meta(i: &plan::Item) -> String {
+    if let Some(info) = i.probe()
+        && let Some(v) = info.video()
+    {
+        let h = v.width.min(v.height);
+        let res = match h {
+            h if h >= 2000 => "4K".to_string(),
+            h if h >= 1400 => "1440p".to_string(),
+            0 => String::new(),
+            h => format!("{h}p"),
+        };
+        let mut s = format!("{res} {}", codec_label(&v.codec))
+            .trim()
+            .to_string();
+        if info.duration >= 60.0 {
+            s.push_str(&format!(" · {} min", (info.duration / 60.0).round()));
+        } else if info.duration > 0.0 {
+            s.push_str(&format!(" · {} s", info.duration.round()));
+        }
+        s
+    } else {
+        String::new()
+    }
+}
+
+/// "about 3 h 40 min", "about 12 min", "under a minute".
+fn duration_text(seconds: f64) -> String {
+    let mins = (seconds / 60.0).round() as u64;
+    if mins < 1 {
+        "under a minute".into()
+    } else if mins < 60 {
+        format!("about {mins} min")
+    } else {
+        let (h, m) = (mins / 60, mins % 60);
+        if m == 0 {
+            format!("about {h} h")
+        } else {
+            format!("about {h} h {m} min")
+        }
+    }
+}
+
+fn render_run(ui: &AppWindow, c: &Ctl) {
+    let s = ui.global::<ShrinkState>();
+    let Some(run) = &c.run else {
+        s.set_show_strip(false);
+        s.set_running(false);
+        s.set_current(ModelRc::default());
+        s.set_run_files(ModelRc::default());
+        s.set_run_issues(SharedString::default());
+        s.set_chip_text(SharedString::default());
+        s.set_run_groups(ModelRc::default());
+        return;
+    };
+    let total = run.jobs.len();
+    let running = run.ended.is_none();
+    let cpu = run.handle.cpu().percent();
+    s.set_show_strip(true);
+    s.set_running(running);
+    s.set_paused(run.paused);
+    s.set_cpu_percent(i32::from(cpu));
+    s.set_stopping(run.stopping && running);
+    s.set_can_resume(run.ended == Some(End::Stopped));
+    s.set_auto_status(auto_status(run, &c.auto).into());
+    s.set_run_label(
+        match run.ended {
+            Some(End::Cancelled) => "CANCELLED",
+            Some(End::Finished) => "FINISHED",
+            Some(End::Stopped) => "STOPPED",
+            None if run.cancelling => "CANCELLING",
+            None if run.stopping => "STOPPING",
+            None if run.paused && run.running.is_empty() => "PAUSED",
+            None if run.paused => "PAUSING",
+            None if cpu == 0 => "PAUSED",
+            None => "SHRINKING",
+        }
+        .into(),
+    );
+
+    // ---- Whole run ----
+    // Finished files count whole; a video encode counts by its reported fraction, and a
+    // file past its shrink step (verifying, swapping in) as all but done.
+    let in_flight: f64 = run
+        .running
+        .iter()
+        .map(|&id| match &run.views[id] {
+            JobView::Running(l) if l.stage != Stage::Shrinking => run.jobs[id].size as f64,
+            JobView::Running(l) => run.jobs[id].size as f64 * f64::from(l.fraction.unwrap_or(0.0)),
+            _ => 0.0,
+        })
+        .sum();
+    let overall = if run.total_bytes > 0 {
+        (run.finished_bytes as f64 + in_flight) / run.total_bytes as f64
+    } else {
+        1.0
+    };
+    s.set_run_progress(if run.ended.is_some() { 1.0 } else { overall.clamp(0.0, 1.0) as f32 });
+    s.set_run_done(format!("{} of {}", format::count(run.finished as u64), format::count(total as u64)).into());
+    s.set_chip_text(
+        if running {
+            format!("Shrinking {} / {}", format::count(run.finished as u64), format::count(total as u64))
+        } else {
+            String::new()
+        }
+        .into(),
+    );
+    s.set_run_title(
+        match run.ended {
+            Some(End::Cancelled) => "Run cancelled".to_string(),
+            Some(End::Finished) => format!("Done: {} saved", format::bytes(run.freed)),
+            Some(End::Stopped) => "Stopped for now".to_string(),
+            None if run.paused || cpu == 0 => "Paused".to_string(),
+            None => format!("Shrinking {} {}", format::count(total as u64), plural(total as u64, "file", "files")),
+        }
+        .into(),
+    );
+    s.set_run_groups(ModelRc::new(VecModel::from(run.groups())));
+    s.set_run_freed(format::bytes(run.freed).into());
+    s.set_run_elapsed(clock_text(run.elapsed.as_secs_f64()).into());
+    let left = run.views.iter().filter(|v| !v.is_final()).count();
+    s.set_run_left(
+        match run.ended {
+            Some(End::Stopped) => format!("{} {}", format::count(left as u64), plural(left as u64, "file", "files")),
+            Some(_) => "none".to_string(),
+            None if run.paused || cpu == 0 => "paused".to_string(),
+            None => run.eta.or_else(|| run.video_eta()).map(|e| duration_text(e.as_secs_f64())).unwrap_or_default(),
+        }
+        .into(),
+    );
+    let mut issues = Vec::new();
+    if run.skipped > 0 {
+        issues.push(format!("{} skipped", format::count(run.skipped as u64)));
+    }
+    if run.failed > 0 {
+        issues.push(format!("{} failed", format::count(run.failed as u64)));
+    }
+    if run.cancelled > 0 {
+        issues.push(format!("{} left out", format::count(run.cancelled as u64)));
+    }
+    s.set_run_issues(issues.join(" · ").into());
+
+    // ---- Current file(s) ----
+    let current: Vec<RunFile> = run.running.iter().take(CURRENT_SHOWN).map(|&id| run.row(id)).collect();
+    let more = run.running.len().saturating_sub(CURRENT_SHOWN);
+    let note = match run.ended {
+        Some(End::Stopped) => format!(
+            "Stopped: {} of {} files done, {} saved. {} kept for later: resume now, or any time, even after a restart.",
+            format::count(run.finished as u64),
+            format::count(total as u64),
+            format::bytes(run.freed),
+            if left == 1 { "The last file is".to_string() } else { format!("The other {} files are", format::count(left as u64)) },
+        ),
+        Some(end) => format!(
+            "{}: {} {} shrunk, {} saved{}.",
+            if end == End::Cancelled { "Cancelled" } else { "Finished" },
+            format::count(run.shrunk as u64),
+            plural(run.shrunk as u64, "file", "files"),
+            format::bytes(run.freed),
+            if run.shrunk > 0 { ". Undo any of them on History" } else { "" }
+        ),
+        None if run.stopping && run.running.is_empty() => "Stopping…".into(),
+        None if run.stopping => "Stopping: a video encode stops at once and keeps its finished segments; photos and other quick files finish first.".into(),
+        None if more > 0 => format!("+ {} more {} at once", format::count(more as u64), plural(more as u64, "file", "files")),
+        None if run.running.is_empty() && run.cancelling => "Stopping…".into(),
+        None if run.running.is_empty() && (run.paused || cpu == 0) => "Paused. Nothing is being changed right now.".into(),
+        None if run.running.is_empty() => "Starting the next file…".into(),
+        None if run.paused => "Pausing after the current file.".into(),
+        None => String::new(),
+    };
+    s.set_current(ModelRc::new(VecModel::from(current)));
+    s.set_current_note(note.into());
+
+    // ---- Every file ----
+    let counts = [
+        total,
+        run.running.len(),
+        run.shrunk,
+        run.skipped + run.failed + run.cancelled,
+    ];
+    s.set_run_filter_choices(ModelRc::new(VecModel::from(
+        RUN_FILTERS
+            .iter()
+            .zip(counts)
+            .map(|(l, n)| SharedString::from(format!("{l} {}", format::count(n as u64))))
+            .collect::<Vec<_>>(),
+    )));
+    s.set_run_filter(run.filter.get());
+    s.set_run_list_empty(
+        match run.filter.get() {
+            1 => "Nothing is running right now.",
+            2 => "No file is smaller yet.",
+            3 => "No problems: nothing was skipped or failed.",
+            _ => "",
+        }
+        .into(),
+    );
+    s.set_run_files(ModelRc::from(Rc::clone(&run.shown)));
+}
+
+/// "12 of 40 segments kept"
+fn kept_text(kept: usize, total: usize) -> String {
+    format!("{} of {} {} kept", format::count(kept as u64), format::count(total as u64), plural(total as u64, "segment", "segments"))
+}
+
+/// The resume offer: "Resume shrink run (28 of 40 files left)" and a line about it.
+fn resume_texts(sv: &SavedSummary, now: u64) -> (String, String) {
+    let title = format!(
+        "Resume shrink run ({} of {} {} left)",
+        format::count(sv.files_left as u64),
+        format::count(sv.files_total as u64),
+        plural(sv.files_total as u64, "file", "files")
+    );
+    let mut parts = Vec::new();
+    if let Some(t) = sv.stopped {
+        parts.push(format!("Stopped {}", crate::clock::when_text(t, now)));
+    }
+    parts.push(format!("{} done, {} saved so far", format::count(sv.files_done as u64), format::bytes(sv.bytes_saved)));
+    if sv.sessions > 1 {
+        parts.push(format!("{} sessions", sv.sessions));
+    }
+    (title, parts.join(" · ") + ". Finished files stay finished; a long video picks up from its last kept segment.")
+}
+
+/// What "Stop on its own" will do, for the line next to it.
+fn auto_status(run: &Run, auto: &AutoStop) -> String {
+    if run.ended.is_some() {
+        return String::new();
+    }
+    let now = crate::clock::now();
+    let at = |d: u64| format!("Stops at {} (in {})", crate::clock::time_text(d), clock_text(d.saturating_sub(now) as f64));
+    match auto.mode {
+        1 => match run.handle.stop_after_left() {
+            Some(0) | None => "Stopping…".into(),
+            Some(1) => "Stops after this file".into(),
+            Some(n) => format!("Stops after {} more files", format::count(n as u64)),
+        },
+        2 if auto.at.is_none() => "Type a time like 23:00 or 11 pm".into(),
+        2 | 3 => run.deadline.map(at).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Reads the stopped run kept next to the change log (off the UI thread: it may settle a
+/// session the app never ended against the journal). Call after startup recovery.
+pub fn check_saved_run() -> Option<SavedSummary> {
+    load_saved_run(&journal_path()).ok().flatten().map(|r| SavedSummary::of(&r))
+}
+
+/// Shows the result of [`check_saved_run`]: the resume offer on the Shrink page. At startup
+/// the app opens on Shrink then, unless it was asked for another page.
+pub fn show_saved(ui: &AppWindow, saved: Option<SavedSummary>, at_startup: bool) {
+    let offer = saved.is_some();
+    with_ctl(|c| {
+        if !c.running() {
+            c.saved = saved;
+        }
+    });
+    if offer && at_startup && ui.get_page() == 0 && std::env::var_os("LOSTBYTE_PAGE").is_none() {
+        ui.set_page(1);
+    }
+    refresh(ui);
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_rows_put_the_name_before_the_folder() {
+        assert_eq!(
+            split_rel(r"Users\Me\Videos\clip.mp4"),
+            (r"Users\Me\Videos", "clip.mp4")
+        );
+        assert_eq!(split_rel("clip.mp4"), ("", "clip.mp4"));
+    }
+
+    #[test]
+    fn durations_read_naturally() {
+        assert_eq!(duration_text(20.0), "under a minute");
+        assert_eq!(duration_text(12.0 * 60.0), "about 12 min");
+        assert_eq!(
+            duration_text(3.0 * 3600.0 + 40.0 * 60.0),
+            "about 3 h 40 min"
+        );
+        assert_eq!(duration_text(7200.0), "about 2 h");
+    }
+
+    #[test]
+    fn run_clock_and_filters() {
+        assert_eq!(clock_text(12.4), "12 s");
+        assert_eq!(clock_text(250.0), "4 min 10 s");
+        assert_eq!(clock_text(3900.0), "1 h 5 min");
+        let keep = |f| (0..6).filter(|&s| filter_keeps(f, s)).collect::<Vec<_>>();
+        assert_eq!(keep(0), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(keep(1), vec![1]);
+        assert_eq!(keep(2), vec![2]);
+        assert_eq!(keep(3), vec![3, 4, 5]);
+    }
+
+    #[test]
+    fn files_without_a_percent_show_their_stage() {
+        let live = |stage, fraction| Live { fraction, ..Live::new(stage) };
+        let (tag, detail) = live_text(Kind::Jpeg, Preset::default(), &live(Stage::Shrinking, None));
+        assert_eq!(tag, "Optimizing");
+        assert!(detail.starts_with("Optimizing JPEG · "), "{detail}");
+        assert_eq!(live_text(Kind::Pdf, Preset::default(), &live(Stage::Verifying, None)).0, "Verifying");
+        assert_eq!(live_text(Kind::Png, Preset::default(), &live(Stage::SwappingIn, None)).0, "Swapping in");
+        let mut v = live(Stage::Shrinking, Some(0.425));
+        v.speed = Some(2.34);
+        v.eta = Some(Duration::from_secs(95));
+        let (tag, detail) = live_text(Kind::Video, Preset::default(), &v);
+        assert_eq!(tag, "42%");
+        assert!(detail.ends_with("2.3× speed · 1 min 35 s left"), "{detail}");
+        v.fraction = Some(0.995);
+        assert!(live_text(Kind::Video, Preset::default(), &v).1.ends_with("· finishing"));
+    }
+
+    #[test]
+    fn codec_labels() {
+        assert_eq!(codec_label("h264"), "H.264");
+        assert_eq!(codec_label("prores"), "PRORES");
+    }
+}

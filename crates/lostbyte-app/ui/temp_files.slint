@@ -1,0 +1,443 @@
+// Temporary files page: the temp folders, Recent, Prefetch and the graphics shader caches
+// found on this PC, a progress strip while they are emptied and a confirmation dialog. Works
+// without a scan. The dialog and the strip also serve Analyze's "Recycle Bin…" and
+// "Uninstall…" buttons.
+// Rust side: src/temp_files_view.rs. Talks to Rust only through the TempFilesState global.
+
+import { ScrollView } from "std-widgets.slint";
+import { Theme, ThemedButton, ShareBar, Card, Enter, Shimmer } from "theme.slint";
+import { Prefs } from "settings.slint";
+import { Check, RowButton, InfoLine, Divider, PageHeader, CardTitle, Banner } from "widgets.slint";
+
+// One location in "Temporary files".
+export struct TempPlace {
+    name: string,
+    path: string,
+    // One line about what clearing it does.
+    note: string,
+    size: string,
+    // "1,234 files · 12 newer than 24 h kept", "Needs administrator", "Measuring…".
+    detail: string,
+    checked: bool,
+    // Needs administrator rights LostByte does not have.
+    blocked: bool,
+    // Found and readable (the check box works).
+    available: bool,
+    // Unticked by default because clearing it has a side effect.
+    warn: bool,
+}
+
+export global TempFilesState {
+    // One-line message after an action; empty hides it.
+    in property <string> notice;
+    in property <bool> notice-error;
+
+    // ---- Locations ----
+    in property <[TempPlace]> temp-places;
+    in property <bool> temp-measuring;
+    in property <bool> elevated;
+    in property <bool> can-clean-temp;
+    in property <string> temp-summary;
+    in property <string> temp-clean-text: "Delete temporary files";
+    callback temp-toggled(int);
+    callback temp-refresh();
+    callback temp-clean();
+    callback temp-restart-admin();
+
+    // ---- Operation strip ----
+    in property <bool> op-visible;
+    in property <bool> op-running;
+    in property <bool> op-can-cancel;
+    in property <string> op-cancel-text: "Cancel";
+    in property <string> op-label;
+    in property <string> op-item;
+    in property <string> op-step;
+    in property <float> op-progress;
+    // An operation is running: actions are disabled meanwhile.
+    in property <bool> busy;
+
+    // ---- Confirmation dialog ----
+    in property <bool> confirm-open;
+    in property <string> confirm-title;
+    in property <string> confirm-body;
+    in property <string> confirm-detail;
+    in property <string> confirm-action;
+    // Deep scan warning for the item (red), and for part of Windows a box to tick first.
+    in property <string> confirm-warning;
+    in property <bool> confirm-danger;
+    in property <string> confirm-ack-text;
+    in-out property <bool> confirm-ack;
+
+    callback dismiss-notice();
+    callback op-cancel();
+    callback op-close();
+    callback confirm-accept();
+    callback confirm-cancel();
+}
+
+// Bold total on the right of a toolbar ("4.2 GB in 31 items").
+component Summary inherits Text {
+    horizontal-stretch: 1;
+    color: Theme.saving;
+    font-weight: 700;
+    font-size: Theme.font-title - 1px;
+    horizontal-alignment: right;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component Toolbar inherits VerticalLayout {
+    padding-left: 18px;
+    padding-right: 18px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+    spacing: 10px;
+}
+
+// ---------------------------------------------------------------- Locations
+
+component TempRowView inherits Rectangle {
+    in property <TempPlace> item;
+    in property <int> index;
+    height: max(76px, row-body.preferred-height);
+    background: hover.has-hover && root.item.available ? Theme.hover.with-alpha(0.7) : transparent;
+    animate background { duration: Theme.anim-fast; }
+    hover := TouchArea {
+        enabled: root.item.available && !TempFilesState.busy;
+        mouse-cursor: self.enabled ? pointer : default;
+        clicked => { TempFilesState.temp-toggled(root.index); }
+    }
+    Divider { x: 0; y: 0; width: parent.width; show: root.index > 0; }
+    row-body := HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 14px;
+        VerticalLayout {
+            alignment: center;
+            Check {
+                checked: root.item.checked;
+                enabled: root.item.available && !TempFilesState.busy;
+                label: root.item.name;
+                toggled => { TempFilesState.temp-toggled(root.index); }
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.item.name;
+                color: root.item.available ? Theme.text : Theme.text-soft;
+                font-weight: 600;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.path;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.note;
+                color: root.item.warn ? Theme.warn : Theme.text-faint;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            width: 260px;
+            alignment: center;
+            spacing: 2px;
+            if !root.item.blocked: Text {
+                text: root.item.size;
+                color: Theme.text;
+                font-weight: 700;
+                horizontal-alignment: right;
+            }
+            Text {
+                text: root.item.detail;
+                color: root.item.blocked ? Theme.warn : Theme.text-muted;
+                font-size: Theme.font-small;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.item.blocked: HorizontalLayout {
+                alignment: end;
+                padding-top: 4px;
+                RowButton {
+                    text: "Restart as administrator";
+                    accessible-name: "Restart LostByte as administrator to clean " + root.item.name;
+                    clicked => { TempFilesState.temp-restart-admin(); }
+                }
+            }
+        }
+    }
+}
+
+component TempSection inherits Card {
+    clip: true;
+    VerticalLayout {
+        Toolbar {
+            HorizontalLayout {
+                spacing: 16px;
+                CardTitle {
+                    horizontal-stretch: 0;
+                    title: "Locations on this PC";
+                    note: TempFilesState.temp-measuring ? "Measuring…" : "";
+                }
+                Summary { text: TempFilesState.temp-summary; }
+            }
+            InfoLine {
+                text: "Only the files inside are deleted, never the folders. Files in use are skipped and links are not followed. These files are deleted for good, not moved to the Recycle Bin.";
+            }
+        }
+        Divider { }
+        ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            VerticalLayout {
+                alignment: start;
+                for p[i] in TempFilesState.temp-places: TempRowView {
+                    item: p;
+                    index: i;
+                }
+            }
+        }
+        Divider { }
+        HorizontalLayout {
+            padding: 14px;
+            padding-left: 18px;
+            padding-right: 18px;
+            spacing: 10px;
+            alignment: end;
+            ThemedButton {
+                text: "Measure again";
+                enabled: !TempFilesState.temp-measuring && !TempFilesState.busy;
+                clicked => { TempFilesState.temp-refresh(); }
+            }
+            ThemedButton {
+                text: Prefs.confirm-before-delete ? TempFilesState.temp-clean-text + "…" : TempFilesState.temp-clean-text;
+                primary: true;
+                enabled: TempFilesState.can-clean-temp && !TempFilesState.busy;
+                clicked => { TempFilesState.temp-clean(); }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Shared pieces
+
+component OpStrip inherits Card {
+    clip: true;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 16px;
+        padding-top: 12px;
+        padding-bottom: 12px;
+        spacing: 16px;
+        VerticalLayout {
+            alignment: center;
+            Text {
+                text: TempFilesState.op-label;
+                font-size: Theme.font-small;
+                font-weight: 700;
+                letter-spacing: 0.6px;
+                color: TempFilesState.op-running ? Theme.accent : Theme.text-muted;
+                width: 96px;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 12px;
+                Text {
+                    text: TempFilesState.op-item;
+                    font-weight: 600;
+                    color: Theme.text;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                    min-width: 80px;
+                }
+                Text { text: TempFilesState.op-step; color: Theme.text-muted; overflow: elide; horizontal-stretch: 1; min-width: 40px; }
+            }
+            Rectangle {
+                height: 6px;
+                ShareBar {
+                    width: parent.width;
+                    share: TempFilesState.op-progress;
+                    thickness: 6px;
+                    accessible-role: progress-indicator;
+                    accessible-label: "Progress of " + TempFilesState.op-item;
+                    accessible-value: round(TempFilesState.op-progress * 100) + "%";
+                }
+                if TempFilesState.op-running: Shimmer { width: parent.width; height: parent.height; radius: 3px; background: transparent; }
+            }
+        }
+        if TempFilesState.op-running && TempFilesState.op-can-cancel: VerticalLayout {
+            alignment: center;
+            ThemedButton {
+                text: TempFilesState.op-cancel-text;
+                clicked => { TempFilesState.op-cancel(); }
+            }
+        }
+        if !TempFilesState.op-running: VerticalLayout {
+            alignment: center;
+            ThemedButton {
+                text: "Close";
+                accessible-name: "Close the summary";
+                clicked => { TempFilesState.op-close(); }
+            }
+        }
+    }
+}
+
+export component ConfirmDialog inherits Rectangle {
+    property <bool> shown;
+    // Dim the page and swallow clicks behind the dialog.
+    background: Theme.c.canvas.with-alpha(shown ? 0.72 : 0);
+    animate background { duration: Theme.anim-fast; }
+    TouchArea { }
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { TempFilesState.confirm-cancel(); return accept; }
+            reject
+        }
+        card := Rectangle {
+            width: min(520px, root.width - 48px);
+            height: body.preferred-height;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2 + (root.shown ? 0px : 10px);
+            animate y { duration: Theme.anim-fast; easing: ease-out; }
+            background: Theme.c.panel;
+            border-radius: Theme.radius-card + 2px;
+            border-width: 1px;
+            border-color: Theme.popover-border;
+            accessible-role: groupbox;
+            accessible-label: TempFilesState.confirm-title;
+            body := VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+                Text {
+                    text: TempFilesState.confirm-title;
+                    font-size: Theme.font-large;
+                    font-weight: 700;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                }
+                Text {
+                    text: TempFilesState.confirm-body;
+                    color: Theme.text-soft;
+                    wrap: word-wrap;
+                }
+                if TempFilesState.confirm-detail != "": Rectangle {
+                    background: Theme.c.surface;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.line;
+                    VerticalLayout {
+                        padding: 10px;
+                        Text {
+                            text: TempFilesState.confirm-detail;
+                            color: Theme.text-muted;
+                            font-size: Theme.font-small + 1px;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+                if TempFilesState.confirm-warning != "": Rectangle {
+                    background: Theme.tag-danger-bg;
+                    border-radius: Theme.radius;
+                    border-width: 1px;
+                    border-color: Theme.danger.with-alpha(0.5);
+                    VerticalLayout {
+                        padding: 12px;
+                        spacing: 10px;
+                        Text {
+                            text: TempFilesState.confirm-warning;
+                            color: Theme.tag-danger-fg;
+                            font-weight: 600;
+                            wrap: word-wrap;
+                        }
+                        if TempFilesState.confirm-danger: HorizontalLayout {
+                            spacing: 10px;
+                            ack := Check {
+                                y: 2px;
+                                checked: TempFilesState.confirm-ack;
+                                label: TempFilesState.confirm-ack-text;
+                                toggled => { TempFilesState.confirm-ack = !TempFilesState.confirm-ack; }
+                            }
+                            Text {
+                                text: TempFilesState.confirm-ack-text;
+                                color: Theme.tag-danger-fg;
+                                wrap: word-wrap;
+                                TouchArea { clicked => { TempFilesState.confirm-ack = !TempFilesState.confirm-ack; } }
+                            }
+                        }
+                    }
+                }
+                if !TempFilesState.confirm-danger: Text {
+                    text: "You can turn this question off in Settings (Confirm before deleting or moving files).";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+                HorizontalLayout {
+                    padding-top: 6px;
+                    spacing: 10px;
+                    alignment: end;
+                    cancel-btn := ThemedButton {
+                        text: "Cancel";
+                        clicked => { TempFilesState.confirm-cancel(); }
+                    }
+                    ThemedButton {
+                        text: TempFilesState.confirm-action;
+                        primary: true;
+                        enabled: !TempFilesState.confirm-danger || TempFilesState.confirm-ack;
+                        clicked => { TempFilesState.confirm-accept(); }
+                    }
+                }
+            }
+        }
+    }
+    init => {
+        shown = true;
+        cancel-btn.focus();
+    }
+}
+
+export component TempFilesPage inherits Rectangle {
+    VerticalLayout {
+        padding-top: 18px;
+        padding-bottom: 14px;
+        padding-left: max(16px, (root.width - 1080px) / 2);
+        padding-right: max(16px, (root.width - 1080px) / 2);
+        spacing: 12px;
+
+        Enter { delay: 0ms; height: head-card.preferred-height;
+            head-card := Card {
+                vertical-stretch: 0;
+                PageHeader {
+                    title: "Temporary files";
+                    subtitle: "Files programs and Windows leave behind. They are deleted for good, not moved to the Recycle Bin.";
+                }
+            }
+        }
+        if TempFilesState.notice != "": Banner {
+            text: TempFilesState.notice;
+            tone: TempFilesState.notice-error ? Theme.danger : Theme.ok;
+            closed => { TempFilesState.dismiss-notice(); }
+        }
+        Enter { delay: 70ms; vertical-stretch: 1;
+            places-card := TempSection { vertical-stretch: 1; }
+        }
+        if TempFilesState.op-visible: Enter { delay: 0ms; height: op-card.preferred-height;
+            op-card := OpStrip { }
+        }
+    }
+}

@@ -1,0 +1,214 @@
+// Explorer-style selection and the right-click menu, shared by every file list (Analyze tree,
+// Biggest files, Shrink files, History). Rows report clicks with their modifiers, drags and
+// right-clicks to `ListSel`; a `ListKeys` per list forwards keys. The selection itself lives
+// in Rust (src/lists.rs, src/selection.rs), which sets each row's `selected` flag.
+
+import { Theme } from "theme.slint";
+
+// One line of the right-click menu.
+export struct MenuEntry {
+    id: string,
+    label: string,
+    // Second line: what it does, how many files, estimated saving.
+    detail: string,
+    // Shortcut shown on the right ("Space").
+    keys: string,
+    enabled: bool,
+    danger: bool,
+    // A divider above this line.
+    gap: bool,
+}
+
+export global ListSel {
+    // list, row, Ctrl, Shift
+    callback clicked(int, int, bool, bool);
+    // list, row the drag started on, row under the pointer now
+    callback dragged(int, int, int);
+    // Double-click: preview.
+    callback activated(int, int);
+    // list, row, where in the window
+    callback menu(int, int, length, length);
+    // list, key name ("up", "down", "home", "end", "pageup", "pagedown", "esc", "space",
+    // "enter", "delete", "a"), Ctrl, Shift; true when handled
+    callback key(int, string, bool, bool) -> bool;
+
+    in property <[MenuEntry]> menu-items;
+    in property <string> menu-title;
+    in property <length> menu-x;
+    in property <length> menu-y;
+    callback menu-chosen(string);
+}
+
+// Background of a list row: hover, and the selection in the accent colors.
+export component RowFill inherits Rectangle {
+    in property <bool> selected;
+    in property <bool> hovered;
+    in property <bool> pressed;
+    border-radius: 8px;
+    background: root.selected ? Theme.accent-fill : root.pressed ? Theme.track : root.hovered ? Theme.hover.with-alpha(0.6) : transparent;
+    border-width: root.selected ? 1px : 0px;
+    border-color: Theme.accent-ring;
+    animate background { duration: Theme.anim-fast; }
+}
+
+// Pointer handling for one row of list `list`. Fills its parent.
+export component RowTouch inherits TouchArea {
+    in property <int> list;
+    in property <int> index;
+    // Height of every row, to tell which row a drag is over.
+    in property <length> row-height;
+    // A row that only reports plain clicks (the search results).
+    in property <bool> plain;
+    callback focus-list();
+    callback plain-clicked();
+    property <bool> ctrl;
+    property <bool> shift;
+    property <length> press-y;
+    property <bool> dragging;
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+            self.ctrl = e.modifiers.control;
+            self.shift = e.modifiers.shift;
+            self.press-y = self.mouse-y;
+            self.dragging = false;
+            root.focus-list();
+        }
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.right && !root.plain) {
+            root.focus-list();
+            ListSel.menu(root.list, root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+        }
+    }
+    moved => {
+        if (self.pressed && !root.plain && !self.ctrl && !self.shift && root.row-height > 0) {
+            if (self.dragging || abs(self.mouse-y - self.press-y) > 6px) {
+                self.dragging = true;
+                ListSel.dragged(root.list, root.index, root.index + floor(self.mouse-y / root.row-height));
+            }
+        }
+    }
+    clicked => {
+        if (root.plain) {
+            root.plain-clicked();
+            return;
+        }
+        if (!self.dragging) {
+            ListSel.clicked(root.list, root.index, self.ctrl, self.shift);
+        }
+        self.dragging = false;
+    }
+    double-clicked => {
+        if (!root.plain && !self.ctrl && !self.shift) {
+            ListSel.activated(root.list, root.index);
+        }
+    }
+}
+
+// Keyboard for list `list`; rows call `focus()` on it when clicked.
+export component ListKeys inherits FocusScope {
+    in property <int> list;
+    width: 0px;
+    height: 0px;
+    function name(t: string) -> string {
+        if (t == Key.UpArrow) { return "up"; }
+        if (t == Key.DownArrow) { return "down"; }
+        if (t == Key.Home) { return "home"; }
+        if (t == Key.End) { return "end"; }
+        if (t == Key.PageUp) { return "pageup"; }
+        if (t == Key.PageDown) { return "pagedown"; }
+        if (t == Key.Escape) { return "esc"; }
+        if (t == Key.Return) { return "enter"; }
+        if (t == Key.Delete) { return "delete"; }
+        if (t == " ") { return "space"; }
+        if (t == "a" || t == "A") { return "a"; }
+        return "";
+    }
+    key-pressed(e) => {
+        if (ListSel.key(root.list, root.name(e.text), e.modifiers.control, e.modifiers.shift)) {
+            return accept;
+        }
+        reject
+    }
+}
+
+component MenuRow inherits Rectangle {
+    in property <MenuEntry> entry;
+    callback chosen();
+    height: root.entry.detail != "" ? 46px : 34px;
+    border-radius: 7px;
+    background: ta.has-hover && root.entry.enabled ? (root.entry.danger ? Theme.tag-danger-bg : Theme.hover) : transparent;
+    animate background { duration: Theme.anim-fast; }
+    accessible-role: button;
+    accessible-label: root.entry.label;
+    accessible-description: root.entry.detail;
+    accessible-enabled: root.entry.enabled;
+    accessible-action-default => { root.chosen(); }
+    ta := TouchArea {
+        enabled: root.entry.enabled;
+        mouse-cursor: root.entry.enabled ? pointer : default;
+        clicked => { root.chosen(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 2px;
+            Text {
+                text: root.entry.label;
+                color: !root.entry.enabled ? Theme.text-faint : root.entry.danger ? Theme.danger : Theme.text;
+                font-weight: 500;
+                overflow: elide;
+            }
+            if root.entry.detail != "": Text {
+                text: root.entry.detail;
+                color: root.entry.enabled ? Theme.text-muted : Theme.text-faint;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+        }
+        Text {
+            text: root.entry.keys;
+            color: Theme.text-faint;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+    }
+}
+
+// Body of the right-click menu (the PopupWindow lives in AppWindow).
+export component FileMenuBody inherits VerticalLayout {
+    callback chosen(string);
+    padding: 6px;
+    spacing: 0px;
+    if ListSel.menu-title != "": HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        height: 26px;
+        Text {
+            text: ListSel.menu-title;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            font-weight: 600;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+    }
+    for e in ListSel.menu-items: VerticalLayout {
+        if e.gap: Rectangle {
+            height: 9px;
+            Rectangle {
+                x: 8px;
+                y: 4px;
+                width: parent.width - 16px;
+                height: 1px;
+                background: Theme.line;
+            }
+        }
+        MenuRow {
+            entry: e;
+            chosen => { root.chosen(e.id); }
+        }
+    }
+}

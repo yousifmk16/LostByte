@@ -1,0 +1,670 @@
+//! Temporary files page: the temp folders, Recent, Prefetch and the graphics shader caches,
+//! measured on a thread and emptied on a worker thread. Talks to ui/temp_files.slint through
+//! the `TempFilesState` global. The page's confirmation dialog and operation strip also serve
+//! Analyze's "Recycle Bin…" and "Uninstall…" buttons.
+//! Locations and the delete rules live in `temp_files/temp.rs`, long operations in
+//! `temp_files/worker.rs`.
+
+#[path = "temp_files/worker.rs"]
+mod worker;
+#[path = "temp_files/temp.rs"]
+pub(crate) mod temp;
+
+pub(crate) use worker::open_folder;
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use lostbyte_core::format;
+use rayon::prelude::*;
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+
+use self::temp::{Place, Stats};
+use self::worker::{Control, Done, Op};
+use crate::{AppWindow, Prefs, TempFilesState, TempPlace};
+
+/// Index of this page in the window's tabs.
+pub const PAGE: i32 = 2;
+
+const RESCAN_HINT: &str = "Rescan on Analyze to update sizes on the other tabs.";
+
+/// An item the Analyze page asked to move to the Recycle Bin.
+#[derive(Debug, Clone)]
+struct TrashItem {
+    path: PathBuf,
+    size: u64,
+    modified: i64,
+    is_dir: bool,
+}
+
+impl TrashItem {
+    fn name(&self) -> String {
+        self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned())
+    }
+}
+
+/// Waiting for the person to confirm.
+enum Pending {
+    Trash(TrashItem, Option<Warning>),
+    /// Several items picked together in a list.
+    TrashMany(Vec<TrashItem>, Option<Warning>),
+    CleanTemp,
+    /// Run a program's own uninstaller (name, command line).
+    Uninstall(String, String),
+}
+
+/// What the confirmation dialog must say before an item that something needs is deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    /// Shown in red above the buttons.
+    pub text: String,
+    /// Part of Windows: the dialog is always shown and the button stays off until the user
+    /// ticks `ack`.
+    pub danger: bool,
+    pub ack: String,
+}
+
+impl Pending {
+    /// Whether the dialog must be shown even with "Confirm before deleting" off.
+    fn forced(&self) -> bool {
+        matches!(self, Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w)) if w.danger)
+            || matches!(self, Pending::Uninstall(..))
+    }
+}
+
+/// One row of the page.
+struct TempRow {
+    place: Place,
+    path: Option<PathBuf>,
+    ticked: bool,
+    /// `None` until measured; `Err` when the folder could not be read.
+    stats: Option<Result<Stats, String>>,
+}
+
+impl TempRow {
+    /// Needs administrator rights LostByte does not have.
+    fn blocked(&self, elevated: bool) -> bool {
+        self.place.needs_admin() && !elevated
+    }
+
+    /// Ticked and ready to clean.
+    fn will_clean(&self, elevated: bool) -> bool {
+        self.ticked && !self.blocked(elevated) && self.path.is_some() && matches!(self.stats, Some(Ok(_)))
+    }
+
+    fn removable(&self) -> u64 {
+        match &self.stats {
+            Some(Ok(s)) => s.removable_bytes(),
+            _ => 0,
+        }
+    }
+}
+
+/// The operation in progress.
+struct OpRun {
+    op: Op,
+    control: Arc<Control>,
+}
+
+/// UI-thread state of the page.
+#[derive(Default)]
+struct Ctl {
+    ui: Option<Weak<AppWindow>>,
+    op: Option<OpRun>,
+    pending: Option<Pending>,
+    notice: Option<(String, bool)>,
+    poll: Option<Timer>,
+    /// The locations (shader caches only where they exist), whether LostByte runs as
+    /// administrator, and whether a measurement is running.
+    temp: Vec<TempRow>,
+    elevated: bool,
+    temp_measuring: bool,
+    temp_generation: u64,
+    /// Screenshot hook: keep the dialog even with "Confirm before deleting" off, and open it
+    /// once after the first measurement (`auto_open`).
+    auto_confirm: bool,
+    auto_open: bool,
+}
+
+thread_local! {
+    static CTL: RefCell<Ctl> = RefCell::new(Ctl::default());
+}
+
+fn with_ctl<R>(f: impl FnOnce(&mut Ctl) -> R) -> R {
+    CTL.with(|c| f(&mut c.borrow_mut()))
+}
+
+fn with_ui(f: impl FnOnce(AppWindow)) {
+    if let Some(ui) = with_ctl(|c| c.ui.clone()).and_then(|w| w.upgrade()) {
+        f(ui);
+    }
+}
+
+/// Changes the state, then redraws the page.
+fn update(f: impl FnOnce(&mut Ctl)) {
+    with_ctl(f);
+    let mut ask = true;
+    with_ui(|ui| ask = ui.global::<Prefs>().get_confirm_before_delete());
+    if with_ctl(|c| skip_dialog(c.pending.as_ref().is_some_and(|p| !p.forced()), ask, c.auto_confirm)) {
+        accept();
+        return;
+    }
+    with_ui(|ui| refresh(&ui));
+}
+
+/// With "Confirm before deleting" off, a pending change runs without the dialog
+/// (the screenshot hook still shows it).
+fn skip_dialog(pending: bool, ask: bool, screenshot_hook: bool) -> bool {
+    pending && !ask && !screenshot_hook
+}
+
+/// Connects the page's callbacks. Called once at startup.
+pub fn connect(ui: &AppWindow) {
+    with_ctl(|c| {
+        c.ui = Some(ui.as_weak());
+        c.elevated = lostbyte_core::elevation::is_elevated();
+        c.temp = Place::ALL
+            .iter()
+            .map(|&place| TempRow {
+                place,
+                path: temp::path_of(place),
+                ticked: place.ticked_by_default(),
+                stats: None,
+            })
+            .filter(|r| !r.place.is_shader_cache() || r.path.is_some())
+            .collect();
+    });
+    let s = ui.global::<TempFilesState>();
+    s.on_temp_toggled(|i| {
+        update(|c| {
+            let elevated = c.elevated;
+            if let Some(r) = c.temp.get_mut(i as usize)
+                && !r.blocked(elevated)
+            {
+                r.ticked = !r.ticked;
+            }
+        })
+    });
+    s.on_temp_refresh(measure_temp);
+    s.on_temp_clean(|| {
+        update(|c| {
+            if !c.busy() && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
+                c.pending = Some(Pending::CleanTemp);
+            }
+        })
+    });
+    s.on_temp_restart_admin(|| {
+        with_ui(|ui| {
+            let path = ui.get_path().trim().to_string();
+            let args = if path.is_empty() {
+                "--temp-files".to_string()
+            } else {
+                format!("{} --temp-files", crate::scan_task::quote_windows_arg(&path))
+            };
+            match lostbyte_core::elevation::relaunch_elevated(&args) {
+                Ok(()) => {
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => update(|c| c.notice = Some((format!("Could not restart as administrator: {e}"), true))),
+            }
+        })
+    });
+    s.on_dismiss_notice(|| update(|c| c.notice = None));
+    s.on_op_cancel(|| {
+        with_ctl(|c| {
+            if let Some(op) = &c.op {
+                op.control.cancel.store(true, Ordering::Relaxed);
+            }
+        })
+    });
+    s.on_op_close(|| update(|c| c.op = None));
+    s.on_confirm_cancel(|| update(|c| c.pending = None));
+    s.on_confirm_accept(accept);
+
+    // Screenshot hooks: open the page, then the confirmation dialog.
+    if std::env::var("LOSTBYTE_PAGE").ok().and_then(|v| v.parse::<i32>().ok()) == Some(PAGE) {
+        ui.set_page(PAGE);
+    }
+    with_ctl(|c| {
+        c.auto_confirm = std::env::var("LOSTBYTE_TEMP_CONFIRM").as_deref() == Ok("1");
+        c.auto_open = c.auto_confirm;
+    });
+    if ui.get_page() == PAGE {
+        measure_temp();
+    }
+    refresh(ui);
+}
+
+/// The window switched to this page: measure the first time.
+pub fn page_opened() {
+    if with_ctl(|c| !c.temp_measuring && c.temp.iter().all(|r| r.stats.is_none())) {
+        measure_temp();
+    }
+}
+
+/// Opens this page and measures (the `--temp-files` argument after a restart as
+/// administrator).
+pub fn open_temp(ui: &AppWindow) {
+    ui.set_page(PAGE);
+    measure_temp();
+}
+
+/// Measures the temp locations on a thread, then redraws.
+fn measure_temp() {
+    let (jobs, generation) = with_ctl(|c| {
+        c.temp_generation += 1;
+        c.temp_measuring = true;
+        let elevated = c.elevated;
+        let jobs: Vec<(usize, PathBuf, Option<Duration>)> = c
+            .temp
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| !r.blocked(elevated))
+            .filter_map(|(i, r)| Some((i, r.path.clone()?, r.place.keep_newer_than())))
+            .collect();
+        (jobs, c.temp_generation)
+    });
+    with_ui(|ui| refresh(&ui));
+    let spawned = std::thread::Builder::new().name("temp-measure".into()).spawn(move || {
+        let now = std::time::SystemTime::now();
+        let results: Vec<(usize, Result<Stats, String>)> = jobs
+            .into_par_iter()
+            .map(|(i, path, keep)| (i, temp::measure(&path, keep, now).map_err(|e| e.to_string())))
+            .collect();
+        let _ = slint::invoke_from_event_loop(move || {
+            update(|c| {
+                if c.temp_generation != generation {
+                    return;
+                }
+                c.temp_measuring = false;
+                for (i, r) in results {
+                    if let Some(row) = c.temp.get_mut(i) {
+                        row.stats = Some(r);
+                    }
+                }
+                if std::mem::take(&mut c.auto_open) && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
+                    c.pending = Some(Pending::CleanTemp);
+                }
+            })
+        });
+    });
+    if spawned.is_err() {
+        with_ctl(|c| c.temp_measuring = false);
+    }
+}
+
+impl Ctl {
+    fn busy(&self) -> bool {
+        self.op.is_some()
+    }
+}
+
+// ---------------------------------------------------------------- operations
+
+fn accept() {
+    let mut ack = false;
+    with_ui(|ui| ack = ui.global::<TempFilesState>().get_confirm_ack());
+    if let Some((name, cmd)) = with_ctl(|c| match c.pending.take() {
+        Some(Pending::Uninstall(n, cmd)) => Some((n, cmd)),
+        other => {
+            c.pending = other;
+            None
+        }
+    }) {
+        let text = match crate::deep_scan::run_uninstaller(&cmd) {
+            Ok(()) => format!("Started the uninstaller of {name}. Scan again when it is done to see the space it freed."),
+            Err(e) => format!("Could not start the uninstaller of {name}: {e}"),
+        };
+        with_ui(|ui| ui.set_status(text.into()));
+        with_ui(|ui| refresh(&ui));
+        return;
+    }
+    let op = with_ctl(|c| {
+        let pending = c.pending.take()?;
+        if c.busy() {
+            return None;
+        }
+        Some(match pending {
+            Pending::Uninstall(..) => return None,
+            Pending::Trash(it, warning) => {
+                let windows_ok = warning.as_ref().is_some_and(|w| w.danger);
+                if windows_ok && !ack {
+                    c.pending = Some(Pending::Trash(it, warning));
+                    return None;
+                }
+                Op::Trash { path: it.path, size: it.size, windows_ok }
+            }
+            Pending::TrashMany(items, warning) => {
+                let windows_ok = warning.as_ref().is_some_and(|w| w.danger);
+                if windows_ok && !ack {
+                    c.pending = Some(Pending::TrashMany(items, warning));
+                    return None;
+                }
+                Op::TrashMany { items: items.into_iter().map(|it| (it.path, it.size)).collect(), windows_ok }
+            }
+            Pending::CleanTemp => {
+                let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
+                Op::CleanTemp {
+                    size: rows.iter().map(|r| r.removable()).sum(),
+                    places: rows.iter().filter_map(|r| Some((r.place, r.path.clone()?))).collect(),
+                    log: temp::log_path(&crate::shrink_view::journal_path()),
+                }
+            }
+        })
+    });
+    let Some(op) = op else {
+        with_ui(|ui| refresh(&ui));
+        return;
+    };
+    let control = Arc::new(Control::default());
+    with_ctl(|c| {
+        c.op = Some(OpRun { op: op.clone(), control: Arc::clone(&control) });
+        c.notice = None;
+    });
+    with_ui(|ui| refresh(&ui));
+    ensure_poll();
+    worker::start(op, control, move |done| {
+        let _ = slint::invoke_from_event_loop(move || op_done(done));
+    });
+}
+
+/// Asks before starting a program's own uninstaller (from the Analyze page).
+pub fn request_uninstall(name: String, command: String) {
+    update(|c| {
+        if !c.busy() {
+            c.pending = Some(Pending::Uninstall(name, command));
+        }
+    });
+}
+
+/// Asks to move one item to the bin (from the Analyze page); `warning` comes from its Deep
+/// scan label.
+pub fn request_trash(path: PathBuf, size: u64, modified: i64, is_dir: bool, warning: Option<Warning>) {
+    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
+    update(|c| {
+        if !c.busy() {
+            c.pending = Some(Pending::Trash(TrashItem { path, size, modified, is_dir }, warning));
+        }
+    });
+}
+
+/// Several items from a list (path, size, modified, folder?) to the Recycle Bin, after the
+/// same confirmation as one; `warning` is the strongest any of them needs.
+pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>) {
+    if items.is_empty() {
+        return;
+    }
+    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
+    let items: Vec<TrashItem> = items.into_iter().map(|(path, size, modified, is_dir)| TrashItem { path, size, modified, is_dir }).collect();
+    update(|c| {
+        if !c.busy() {
+            c.pending = Some(Pending::TrashMany(items, warning));
+        }
+    });
+}
+
+fn op_done(done: Done) {
+    let message = done.message.clone();
+    let was_temp = with_ctl(|c| matches!(c.op.as_ref().map(|r| &r.op), Some(Op::CleanTemp { .. })));
+    with_ui(|ui| {
+        if ui.get_page() == 0 {
+            ui.set_status(format!("{message} {RESCAN_HINT}").into());
+        }
+    });
+    update(|c| {
+        c.op = None;
+        let hint = if done.gone.is_empty() { "" } else { RESCAN_HINT };
+        c.notice = Some((format!("{} {hint}", done.message).trim_end().to_string(), !done.ok));
+        if was_temp {
+            c.temp_measuring = true;
+        }
+    });
+    if was_temp {
+        measure_temp();
+        with_ui(|ui| crate::history_view::refresh(&ui));
+    }
+}
+
+/// Polls progress while an operation runs.
+fn ensure_poll() {
+    if with_ctl(|c| c.poll.is_some()) {
+        return;
+    }
+    let timer = Timer::default();
+    timer.start(TimerMode::Repeated, Duration::from_millis(150), || {
+        if !with_ctl(|c| c.busy()) {
+            with_ctl(|c| c.poll = None);
+            return;
+        }
+        with_ui(|ui| refresh_status(&ui));
+    });
+    with_ctl(|c| c.poll = Some(timer));
+}
+
+// ---------------------------------------------------------------- rendering
+
+/// "1 file", "3 files".
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{} {}", format::count(n as u64), if n == 1 { one } else { many })
+}
+
+/// Fraction done, clamped to 0..=1; 0 when the total is unknown.
+fn fraction(done: u64, total: u64) -> f32 {
+    if total == 0 { 0.0 } else { (done as f64 / total as f64).clamp(0.0, 1.0) as f32 }
+}
+
+/// Redraws everything.
+fn refresh(ui: &AppWindow) {
+    refresh_places(ui);
+    refresh_status(ui);
+}
+
+/// The locations, the summary and the clean button.
+fn refresh_places(ui: &AppWindow) {
+    let s = ui.global::<TempFilesState>();
+    with_ctl(|c| {
+        let elevated = c.elevated;
+        let places: Vec<TempPlace> = c
+            .temp
+            .iter()
+            .map(|r| {
+                let blocked = r.blocked(elevated);
+                let (size, detail) = match (&r.path, &r.stats) {
+                    (None, _) => (String::new(), "Not found on this PC".to_string()),
+                    _ if blocked => (String::new(), "Needs administrator".to_string()),
+                    (_, None) => ("…".to_string(), "Measuring…".to_string()),
+                    (_, Some(Err(e))) => (String::new(), format!("Could not read it: {e}")),
+                    (_, Some(Ok(st))) => (
+                        format::bytes(st.removable_bytes()),
+                        if st.recent_files > 0 {
+                            let removable_files = st.files.saturating_sub(st.recent_files);
+                            format!(
+                                "{} · {} (<24 h) kept",
+                                plural(removable_files as usize, "file", "files"),
+                                format::bytes(st.recent_bytes)
+                            )
+                        } else {
+                            plural(st.files as usize, "file", "files")
+                        },
+                    ),
+                };
+                TempPlace {
+                    name: r.place.label().into(),
+                    path: r.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into(),
+                    note: r.place.note().into(),
+                    size: size.into(),
+                    detail: detail.into(),
+                    checked: r.ticked && !blocked && r.path.is_some(),
+                    blocked,
+                    available: r.path.is_some() && !blocked,
+                    warn: !r.place.ticked_by_default(),
+                }
+            })
+            .collect();
+        s.set_temp_places(ModelRc::new(VecModel::from(places)));
+        s.set_temp_measuring(c.temp_measuring);
+        s.set_elevated(elevated);
+        let chosen: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(elevated)).collect();
+        let bytes: u64 = chosen.iter().map(|r| r.removable()).sum();
+        s.set_can_clean_temp(!chosen.is_empty() && !c.temp_measuring);
+        s.set_temp_summary(if chosen.is_empty() {
+            SharedString::default()
+        } else {
+            format!("Up to {} can be freed", format::bytes(bytes)).into()
+        });
+        s.set_temp_clean_text(if chosen.is_empty() {
+            "Delete temporary files".into()
+        } else {
+            format!("Delete from {}", plural(chosen.len(), "location", "locations")).into()
+        });
+    });
+}
+
+/// The operation strip, the dialog and the notice.
+fn refresh_status(ui: &AppWindow) {
+    let s = ui.global::<TempFilesState>();
+    with_ctl(|c| {
+        s.set_busy(c.busy());
+        match &c.op {
+            Some(run) => {
+                let done = run.control.done.load(Ordering::Relaxed);
+                let total = run.control.total.load(Ordering::Relaxed);
+                s.set_op_visible(true);
+                s.set_op_running(true);
+                s.set_op_label(run.op.label().into());
+                s.set_op_item(run.op.item().into());
+                let step = match &run.op {
+                    Op::Trash { .. } | Op::TrashMany { .. } => "Moving to the Recycle Bin…".to_string(),
+                    _ if run.control.cancel.load(Ordering::Relaxed) => "Stopping safely…".to_string(),
+                    Op::CleanTemp { .. } => {
+                        format!("{} freed of up to {}", format::bytes(done), format::bytes(total))
+                    }
+                };
+                s.set_op_step(step.into());
+                s.set_op_progress(fraction(done, total));
+                s.set_op_can_cancel(run.op.cancel_text().is_some() && !run.control.cancel.load(Ordering::Relaxed));
+                s.set_op_cancel_text(run.op.cancel_text().unwrap_or("Cancel").into());
+            }
+            None => {
+                s.set_op_visible(false);
+                s.set_op_running(false);
+            }
+        }
+
+        match &c.notice {
+            Some((text, error)) => {
+                s.set_notice(text.clone().into());
+                s.set_notice_error(*error);
+            }
+            None => s.set_notice(SharedString::default()),
+        }
+
+        let (open, title, body, detail, action) = match &c.pending {
+            None => (false, String::new(), String::new(), String::new(), String::new()),
+            Some(p) => {
+                let (t, b, d, a) = confirm_text(c, p);
+                (true, t, b, d, a)
+            }
+        };
+        let warning = match &c.pending {
+            Some(Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w))) => Some(w.clone()),
+            _ => None,
+        };
+        s.set_confirm_warning(warning.as_ref().map(|w| w.text.clone()).unwrap_or_default().into());
+        s.set_confirm_danger(warning.as_ref().is_some_and(|w| w.danger));
+        s.set_confirm_ack_text(warning.map(|w| w.ack).unwrap_or_default().into());
+        s.set_confirm_open(open);
+        s.set_confirm_title(title.into());
+        s.set_confirm_body(body.into());
+        s.set_confirm_detail(detail.into());
+        s.set_confirm_action(action.into());
+    });
+}
+
+/// Title, body, detail and button text of the confirmation dialog.
+fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
+    match p {
+        Pending::Trash(it, _) => {
+            let what = if it.is_dir { "This folder and everything in it" } else { "This file" };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let when = crate::rows::modified_text(it.modified, now);
+            (
+                format!("Move “{}” to the Recycle Bin?", it.name()),
+                format!(
+                    "{what} ({}, last changed {when}) goes to the Recycle Bin. You can put it back from there; the space comes back when the bin is emptied.",
+                    format::bytes(it.size)
+                ),
+                it.path.display().to_string(),
+                "Move to Recycle Bin".into(),
+            )
+        }
+        Pending::TrashMany(items, _) => {
+            let size: u64 = items.iter().map(|i| i.size).sum();
+            let folders = items.iter().filter(|i| i.is_dir).count();
+            let what = if folders > 0 { "These items (folders with everything in them)" } else { "These files" };
+            const LISTED: usize = 12;
+            let mut detail: Vec<String> = items.iter().take(LISTED).map(|i| i.path.display().to_string()).collect();
+            if items.len() > LISTED {
+                detail.push(format!("and {} more", items.len() - LISTED));
+            }
+            (
+                format!("Move {} to the Recycle Bin?", plural(items.len(), "item", "items")),
+                format!(
+                    "{what} ({} in all) go to the Recycle Bin. You can put them back from there; the space comes back when the bin is emptied.",
+                    format::bytes(size)
+                ),
+                detail.join("\n"),
+                "Move to Recycle Bin".into(),
+            )
+        }
+        Pending::CleanTemp => {
+            let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
+            let bytes: u64 = rows.iter().map(|r| r.removable()).sum();
+            (
+                format!("Delete temporary files from {}?", plural(rows.len(), "location", "locations")),
+                format!(
+                    "LostByte deletes the files inside these folders for good, up to {}. They do not go to the Recycle Bin and this cannot be undone. The folders themselves stay; files in use are skipped, and in the temp folders anything changed in the last 24 hours is kept.",
+                    format::bytes(bytes)
+                ),
+                rows.iter()
+                    .filter_map(|r| r.path.as_deref().map(Path::display).map(|d| d.to_string()))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                "Delete temporary files".into(),
+            )
+        }
+        Pending::Uninstall(name, cmd) => (
+            format!("Uninstall {name}?"),
+            format!("LostByte starts {name}'s own uninstaller, the same one Windows' Installed apps uses. It removes the program with its shortcuts and registry entries; your own files made with it stay. Some uninstallers remove the program at once without asking again."),
+            cmd.clone(),
+            "Start uninstaller".into(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_is_skipped_only_when_the_setting_is_off() {
+        assert!(skip_dialog(true, false, false));
+        assert!(!skip_dialog(true, true, false));
+        assert!(!skip_dialog(false, false, false));
+        assert!(!skip_dialog(true, false, true));
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(plural(1, "file", "files"), "1 file");
+        assert_eq!(plural(3, "file", "files"), "3 files");
+        assert_eq!(fraction(5, 0), 0.0);
+        assert_eq!(fraction(5, 10), 0.5);
+        assert_eq!(fraction(20, 10), 1.0);
+        let it = TrashItem { path: PathBuf::from("/a/b.txt"), size: 1, modified: 0, is_dir: false };
+        assert_eq!(it.name(), "b.txt");
+    }
+}

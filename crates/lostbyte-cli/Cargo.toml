@@ -1,0 +1,15 @@
+[package]
+name = "lostbyte-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Command-line scanner for benchmarking LostByte's scanners."
+
+[[bin]]
+name = "lostbyte-cli"
+path = "src/main.rs"
+
+[dependencies]
+lostbyte-core.workspace = true

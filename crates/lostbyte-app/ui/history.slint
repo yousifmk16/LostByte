@@ -1,0 +1,456 @@
+// History page: every change LostByte made (newest first), with Undo per change and "Confirm all"
+// for lossy originals still in the Recycle Bin. Rust side: src/history_view.rs.
+// Talks to Rust only through the HistoryState global.
+
+import { ListView, ComboBox, LineEdit } from "std-widgets.slint";
+import { Theme, ThemedButton, Card, Enter } from "theme.slint";
+import { LinkButton, Tag, RowButton, Divider, ColumnHeader, PageHeader, InfoLine, Banner, EmptyHero, SkeletonRows, Icons24, Disclosure } from "widgets.slint";
+import { RowFill, RowTouch, ListKeys } from "lists.slint";
+
+// One change from the journal.
+export struct HistoryRow {
+    // Journal swap id (for undo).
+    id: int,
+    name: string,
+    folder: string,
+    // "Optimized JPEG (lossy)"
+    action: string,
+    // "4.1 MB → 1.2 MB"
+    sizes: string,
+    // "−2.9 MB"; empty when nothing was saved
+    saved: string,
+    date: string,
+    // Short tag ("Shrunk", "Awaiting confirm"...) and where the original is.
+    state: string,
+    state-detail: string,
+    // 0 = ok, 1 = waiting for the user, 2 = settled (muted), 3 = failed
+    state-kind: int,
+    can-undo: bool,
+    // Highlighted by the list selection.
+    selected: bool,
+}
+
+// One line of the "Shrink runs" list: a run, or one session of it (Start or Resume until Stop).
+export struct RunLine {
+    header: bool,
+    // "Run started today 22:10" / "Session 2 · today 08:30 to 11:05"
+    title: string,
+    // "120 files · 80 done · 31 GB saved · 40 files left" / "12 files done · 4 GB saved · stopped"
+    detail: string,
+}
+
+export global HistoryState {
+    // Shrink runs from the session log, newest first, each followed by its sessions.
+    in property <[RunLine]> runs;
+    // Badge on the tab: changes waiting for a confirm; empty hides it.
+    in property <string> badge;
+    in property <[HistoryRow]> rows;
+    // The journal has been read at least once (avoids flashing the empty state).
+    in property <bool> loaded;
+    // "12 changes · 340 MB saved"
+    in property <string> summary;
+    // What startup recovery did; empty hides it.
+    in property <string> notice;
+    // Result of the last undo or confirm; empty hides it.
+    in property <string> message;
+    in property <bool> message-bad;
+    // Lossy changes whose original waits in the Recycle Bin.
+    in property <int> pending-count;
+    in property <string> pending-text;
+    in property <string> confirm-text: "Confirm all";
+    // An undo or confirm is running.
+    in property <bool> busy;
+
+    // All changes in the log, and the ones the filter and search let through.
+    in property <int> total-count;
+    in property <int> shown-count;
+    in property <[string]> filter-choices;
+    in property <int> filter-index;
+    in property <int> undoable-count;
+    in property <string> undo-all-text: "Undo all";
+
+    callback undo(int);
+    callback confirm-all();
+    callback filter-chosen(int);
+    callback search-edited(string);
+    callback undo-all();
+    callback export-csv();
+    callback dismiss-notice();
+    callback dismiss-message();
+}
+
+// Column widths shared by the header and the rows.
+global Cols {
+    out property <length> size: 196px;
+    out property <length> when: 96px;
+    out property <length> state: 210px;
+    out property <length> action: 84px;
+    out property <length> gap: 16px;
+}
+
+component ChangeRow inherits Rectangle {
+    in property <HistoryRow> item;
+    in property <bool> first;
+    in property <int> index;
+    callback focus-list();
+    height: Theme.row-height + 26px;
+    accessible-role: list-item;
+    accessible-label: item.name + ", " + item.action + ", " + item.sizes + ", " + item.date + ", " + item.state + ", " + item.state-detail;
+
+    Divider { x: 0; y: 0; width: parent.width; show: !root.first; }
+    RowFill {
+        x: 4px;
+        width: parent.width - 8px;
+        y: 2px;
+        height: parent.height - 4px;
+        selected: root.item.selected;
+        hovered: touch.has-hover;
+        pressed: touch.pressed;
+    }
+    touch := RowTouch {
+        list: 3;
+        index: root.index;
+        row-height: root.height;
+        focus-list => { root.focus-list(); }
+    }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 16px;
+        spacing: Cols.gap;
+
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 3px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.item.name;
+                    color: root.item.state-kind >= 2 ? Theme.text-soft : Theme.text;
+                    font-weight: 600;
+                    overflow: elide;
+                    horizontal-stretch: 0;
+                    min-width: 40px;
+                }
+                Text {
+                    text: root.item.action;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small + 1px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                    min-width: 40px;
+                }
+            }
+            Text {
+                text: root.item.folder;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            width: Cols.size;
+            alignment: center;
+            spacing: 3px;
+            Text {
+                text: root.item.sizes;
+                color: Theme.text-soft;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+            if root.item.saved != "": Text {
+                text: root.item.saved;
+                color: root.item.state-kind >= 2 ? Theme.text-muted : Theme.saving;
+                font-size: Theme.font-small + 1px;
+                font-weight: 600;
+                horizontal-alignment: right;
+                overflow: elide;
+            }
+        }
+        Text {
+            width: Cols.when;
+            text: root.item.date;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        VerticalLayout {
+            width: Cols.state;
+            alignment: center;
+            spacing: 4px;
+            HorizontalLayout {
+                alignment: start;
+                Tag {
+                    text: root.item.state;
+                    kind: root.item.state-kind == 0 ? 1 : root.item.state-kind == 1 ? 0 : root.item.state-kind == 3 ? 3 : 2;
+                    strong: root.item.state-kind == 1;
+                }
+            }
+            Text {
+                text: root.item.state-detail;
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            width: Cols.action;
+            alignment: center;
+            if root.item.can-undo: RowButton {
+                text: "Undo";
+                enabled: !HistoryState.busy;
+                accessible-name: "Undo the change to " + root.item.name;
+                clicked => { HistoryState.undo(root.item.id); }
+            }
+        }
+    }
+}
+
+component PendingCard inherits Card {
+    property <bool> shown;
+    vertical-stretch: 0;
+    clip: true;
+    opacity: shown ? 1 : 0;
+    animate opacity { duration: Theme.anim; easing: ease-out; }
+    init => { shown = true; }
+    Rectangle {
+        x: 0;
+        width: 3px;
+        height: parent.height;
+        background: Theme.accent;
+    }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 16px;
+        padding-top: 14px;
+        padding-bottom: 14px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            Text {
+                text: HistoryState.pending-text;
+                color: Theme.text;
+                font-weight: 600;
+                wrap: word-wrap;
+            }
+            Text {
+                text: "Confirming deletes those originals for good (empties them from the Recycle Bin) and frees their space. The smaller files stay; those changes can no longer be undone.";
+                color: Theme.text-muted;
+                font-size: Theme.font-small + 1px;
+                wrap: word-wrap;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            ThemedButton {
+                primary: true;
+                text: HistoryState.confirm-text;
+                enabled: !HistoryState.busy;
+                accessible-name: "Confirm all " + HistoryState.pending-count + " changes and empty their originals from the Recycle Bin";
+                clicked => { HistoryState.confirm-all(); }
+            }
+        }
+    }
+}
+
+// Shrink runs and their sessions, folded away by default.
+component RunsCard inherits Card {
+    property <bool> open;
+    vertical-stretch: 0;
+    VerticalLayout {
+        padding: 8px;
+        padding-left: 10px;
+        spacing: 4px;
+        Disclosure {
+            title: "Shrink runs";
+            note: "Each Start or Resume is a session; a stopped run picks up where it left off";
+            open: root.open;
+            toggled => { root.open = !root.open; }
+        }
+        if root.open: ListView {
+            height: min(HistoryState.runs.length * 26px + 8px, 220px);
+            for r in HistoryState.runs: HorizontalLayout {
+                height: 26px;
+                padding-left: r.header ? 8px : 28px;
+                padding-right: 12px;
+                spacing: 12px;
+                Text {
+                    text: r.title;
+                    color: r.header ? Theme.text : Theme.text-muted;
+                    font-weight: r.header ? 700 : 500;
+                    font-size: Theme.font-body;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: r.detail;
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small + 1px;
+                    vertical-alignment: center;
+                    horizontal-alignment: right;
+                    horizontal-stretch: 0;
+                }
+            }
+        }
+    }
+}
+
+export component HistoryPage inherits Rectangle {
+    VerticalLayout {
+        padding-top: 18px;
+        padding-bottom: 14px;
+        padding-left: max(16px, (root.width - 1240px) / 2);
+        padding-right: max(16px, (root.width - 1240px) / 2);
+        spacing: 12px;
+
+        Enter { delay: 0ms; height: head-card.preferred-height;
+            head-card := Card {
+                vertical-stretch: 0;
+                VerticalLayout {
+                    PageHeader {
+                        title: "History";
+                        subtitle: HistoryState.summary;
+                        if HistoryState.total-count > 0: VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            LinkButton {
+                                text: "Export CSV";
+                                font-size: Theme.font-body;
+                                accessible-name: "Export the history as a CSV file";
+                                clicked => { HistoryState.export-csv(); }
+                            }
+                        }
+                        if HistoryState.total-count > 0: VerticalLayout {
+                            horizontal-stretch: 0;
+                            alignment: center;
+                            ThemedButton {
+                                width: self.min-width;
+                                text: HistoryState.undo-all-text;
+                                enabled: HistoryState.undoable-count > 0 && !HistoryState.busy;
+                                accessible-name: "Undo every change that can still be undone";
+                                clicked => { HistoryState.undo-all(); }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 16px;
+                        padding-bottom: 14px;
+                        InfoLine {
+                            text: "Every change LostByte made to your files, newest first. Undo puts the original back in place of the smaller file.";
+                        }
+                    }
+                    if HistoryState.total-count > 0: Divider { }
+                    if HistoryState.total-count > 0: HorizontalLayout {
+                        padding-left: 18px;
+                        padding-right: 16px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        spacing: 12px;
+                        ComboBox {
+                            width: 180px;
+                            model: HistoryState.filter-choices;
+                            current-index: HistoryState.filter-index;
+                            accessible-label: "Show changes";
+                            selected => { HistoryState.filter-chosen(self.current-index); }
+                        }
+                        LineEdit {
+                            width: 260px;
+                            placeholder-text: "Search file or folder";
+                            edited(t) => { HistoryState.search-edited(t); }
+                        }
+                        Text {
+                            text: HistoryState.shown-count == HistoryState.total-count ? "" : HistoryState.shown-count + " of " + HistoryState.total-count + " shown";
+                            color: Theme.text-muted;
+                            font-size: Theme.font-small + 1px;
+                            vertical-alignment: center;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if HistoryState.notice != "": Banner {
+            text: HistoryState.notice;
+            tone: Theme.warn;
+            closed => { HistoryState.dismiss-notice(); }
+        }
+
+        if HistoryState.pending-count > 0: Enter { delay: 60ms; height: pending-card.preferred-height;
+            pending-card := PendingCard { }
+        }
+
+        if HistoryState.runs.length > 0: Enter { delay: 100ms; height: runs-card.preferred-height;
+            runs-card := RunsCard { }
+        }
+
+        if HistoryState.message != "": Banner {
+            text: HistoryState.message;
+            tone: HistoryState.message-bad ? Theme.danger : Theme.ok;
+            closed => { HistoryState.dismiss-message(); }
+        }
+
+        Enter { delay: 140ms; vertical-stretch: 1;
+            list-card := Card {
+                vertical-stretch: 1;
+                clip: true;
+
+                if !HistoryState.loaded: VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    alignment: start;
+                    padding-top: 10px;
+                    SkeletonRows { count: 6; item-height: Theme.row-height + 26px; }
+                }
+                if HistoryState.loaded && HistoryState.total-count == 0: EmptyHero {
+                    width: parent.width;
+                    height: parent.height;
+                    title: "No changes yet";
+                    body: "Files you shrink on the Shrink page are listed here, and each change can be undone.";
+                    icon: Icons24.clock;
+                }
+                if HistoryState.total-count > 0 && HistoryState.rows.length == 0: EmptyHero {
+                    width: parent.width;
+                    height: parent.height;
+                    title: "No changes match";
+                    body: "Try another filter or clear the search.";
+                    icon: Icons24.search;
+                    tone: Theme.text-muted;
+                }
+                if HistoryState.rows.length > 0: VerticalLayout {
+                    width: parent.width;
+                    height: parent.height;
+                    Rectangle {
+                        height: 36px;
+                        HorizontalLayout {
+                            padding-left: 18px;
+                            padding-right: 16px;
+                            spacing: Cols.gap;
+                            ColumnHeader { text: "FILE AND CHANGE"; horizontal-stretch: 1; }
+                            ColumnHeader { text: "SIZE"; width: Cols.size; horizontal-alignment: right; }
+                            ColumnHeader { text: "WHEN"; width: Cols.when; }
+                            ColumnHeader { text: "STATE"; width: Cols.state; }
+                            Rectangle { width: Cols.action; }
+                        }
+                        Divider { y: parent.height - 1px; width: parent.width; }
+                    }
+                    history-keys := ListKeys { list: 3; }
+                    ListView {
+                        vertical-stretch: 1;
+                        for r[i] in HistoryState.rows: ChangeRow {
+                            item: r;
+                            first: i == 0;
+                            index: i;
+                            focus-list => { history-keys.focus(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
