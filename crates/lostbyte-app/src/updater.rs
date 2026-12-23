@@ -290,6 +290,12 @@ fn ps_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// Saves a script for Windows PowerShell 5.1, which reads a file without a byte order mark in
+/// the system's legacy code page and so breaks every path with non-English letters.
+fn write_script(path: &Path, script: &str) -> std::io::Result<()> {
+    fs::write(path, format!("\u{FEFF}{script}"))
+}
+
 fn spawn_apply_and_exit(staged: &StagedUpdate, auto_resume: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Could not locate current executable: {e}"))?;
     let kind = detect_install_kind(&exe);
@@ -360,7 +366,7 @@ try {{
     );
 
     fs::create_dir_all(&dir).map_err(|e| format!("Could not prepare updater folder: {e}"))?;
-    fs::write(&script_path, script).map_err(|e| format!("Could not write updater script: {e}"))?;
+    write_script(&script_path, &script).map_err(|e| format!("Could not write updater script: {e}"))?;
 
     let mut cmd = Command::new("powershell.exe");
     cmd.args([
@@ -813,6 +819,28 @@ impl Sha256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn update_script_works_from_a_non_english_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("مجلد é");
+        fs::create_dir(&folder).unwrap();
+        let (script, from, to) = (folder.join("s.ps1"), folder.join("new.exe"), folder.join("app.exe"));
+        fs::write(&from, b"new").unwrap();
+        let body = format!(
+            "Copy-Item -LiteralPath {} -Destination {}",
+            ps_quote(&from.to_string_lossy()),
+            ps_quote(&to.to_string_lossy())
+        );
+        write_script(&script, &body).unwrap();
+        let out = Command::new("powershell.exe")
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        assert_eq!(fs::read(&to).ok().as_deref(), Some(&b"new"[..]), "{}", String::from_utf8_lossy(&out.stderr));
+    }
 
     #[test]
     fn versions_compare_as_semver() {

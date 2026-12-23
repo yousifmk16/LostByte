@@ -181,8 +181,20 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
 
-        ui.on_window_close(|| {
-            let _ = slint::quit_event_loop();
+        let w = ui.as_weak();
+        ui.on_window_close(move || {
+            if w.upgrade().is_none_or(|ui| shrink_view::close_requested(&ui)) {
+                let _ = slint::quit_event_loop();
+            }
+        });
+        // Alt+F4 and the taskbar's Close.
+        let w = ui.as_weak();
+        ui.window().on_close_requested(move || {
+            if w.upgrade().is_none_or(|ui| shrink_view::close_requested(&ui)) {
+                slint::CloseRequestResponse::HideWindow
+            } else {
+                slint::CloseRequestResponse::KeepWindowShown
+            }
         });
 
         let w = ui.as_weak();

@@ -9,18 +9,18 @@ pub fn free_and_total(path: &Path) -> Option<(u64, u64)> {
     if let Some(text) = path.to_str()
         && text.contains(';')
     {
-        let mut any = false;
-        let (mut free, mut total) = (0u64, 0u64);
-        for part in text.split(';').map(str::trim).filter(|p| !p.is_empty()) {
-            if let Some((f, t)) = imp::free_and_total(Path::new(part)) {
-                free = free.saturating_add(f);
-                total = total.saturating_add(t);
-                any = true;
-            }
-        }
-        return any.then_some((free, total));
+        return sum_parts(text, imp::free_and_total);
     }
     imp::free_and_total(path)
+}
+
+/// Adds up `read` over the `;`-separated paths of `text`; unreadable ones are left out.
+fn sum_parts(text: &str, read: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(u64, u64)> {
+    text.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| read(Path::new(p)))
+        .reduce(|(f, t), (f2, t2)| (f.saturating_add(f2), t.saturating_add(t2)))
 }
 
 #[cfg(windows)]
@@ -77,10 +77,13 @@ mod tests {
 
     #[test]
     fn sums_semicolon_separated_paths() {
-        let tmp = std::env::temp_dir();
-        let (f1, t1) = super::free_and_total(&tmp).expect("single volume");
-        let combined = format!("{}; {}", tmp.display(), tmp.display());
-        let (f2, t2) = super::free_and_total(std::path::Path::new(&combined)).expect("combined volumes");
-        assert_eq!((f2, t2), (f1.saturating_mul(2), t1.saturating_mul(2)));
+        // Fixed numbers: the real free space can change between two reads.
+        let read = |p: &std::path::Path| match p.to_str() {
+            Some("C:\\") => Some((10, 100)),
+            Some("D:\\") => Some((5, 50)),
+            _ => None,
+        };
+        assert_eq!(super::sum_parts("C:\\; D:\\; X:\\;", read), Some((15, 150)));
+        assert_eq!(super::sum_parts("X:\\; ;", read), None);
     }
 }

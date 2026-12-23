@@ -219,13 +219,13 @@ fn is_link(meta: &fs::Metadata) -> bool {
     false
 }
 
+/// Changed or created within `keep`. The creation time matters because an installer unpacks
+/// its files with their build date, so a file it needs right now can look years old.
 fn is_recent(meta: &fs::Metadata, keep: Option<Duration>, now: SystemTime) -> bool {
     let Some(keep) = keep else { return false };
-    match meta.modified() {
-        // A time in the future counts as recent too.
-        Ok(t) => now.duration_since(t).map_or(true, |age| age < keep),
-        Err(_) => false,
-    }
+    // A time in the future counts as recent too.
+    let within = |t: SystemTime| now.duration_since(t).map_or(true, |age| age < keep);
+    meta.modified().is_ok_and(within) || (cfg!(windows) && meta.created().is_ok_and(within))
 }
 
 /// What a folder holds.
@@ -467,7 +467,32 @@ mod tests {
 
     fn age(p: &Path, by: Duration) {
         let f = fs::OpenOptions::new().write(true).open(p).unwrap();
-        f.set_modified(SystemTime::now() - by).unwrap();
+        let t = SystemTime::now() - by;
+        let times = fs::FileTimes::new().set_modified(t);
+        #[cfg(windows)]
+        let times = std::os::windows::fs::FileTimesExt::set_created(times, t);
+        f.set_times(times).unwrap();
+    }
+
+    /// Installers unpack files with the date they were built, not the date they arrived.
+    #[cfg(windows)]
+    #[test]
+    fn keeps_a_just_created_file_with_an_old_modified_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        let f = dir.join("setup").join("just-unpacked.dll");
+        write(&f, 10);
+        fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(SystemTime::now() - OLD).unwrap();
+        let meta = fs::metadata(&f).unwrap();
+        let day = Some(Duration::from_secs(24 * 3600));
+        assert!(is_recent(&meta, day, SystemTime::now()));
+        assert!(!is_recent(&meta, None, SystemTime::now()));
+        let mut r = Report::default();
+        clean_dir(&dir, day, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0), &mut r, true).unwrap();
+        assert!(f.exists());
+        assert_eq!((r.deleted, r.recent), (0, 1));
+        age(&f, OLD);
+        assert!(!is_recent(&fs::metadata(&f).unwrap(), day, SystemTime::now()));
     }
 
     const OLD: Duration = Duration::from_secs(3 * 24 * 3600);
