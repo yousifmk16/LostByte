@@ -447,6 +447,8 @@ component KindRowView inherits Rectangle {
 
 component FileItemView inherits Rectangle {
     in property <FileItem> item;
+    // The arrow keys are on it (search).
+    in property <bool> current;
     // List number for selection and the right-click menu; -1: plain clicks only (search).
     in property <int> list: -1;
     in property <int> index;
@@ -455,7 +457,7 @@ component FileItemView inherits Rectangle {
     height: Metrics.file-row-height;
     accessible-role: list-item;
     accessible-label: item.name + ", " + item.size + ", in " + item.folder;
-    accessible-item-selected: item.selected;
+    accessible-item-selected: item.selected || root.current;
     accessible-action-default => {
         if (root.list < 0) {
             root.clicked();
@@ -464,7 +466,7 @@ component FileItemView inherits Rectangle {
         }
     }
     RowFill {
-        selected: root.item.selected;
+        selected: root.item.selected || root.current;
         hovered: ta.has-hover;
         pressed: ta.pressed;
     }
@@ -626,6 +628,8 @@ export component AppWindow inherits Window {
     in property <[FileItem]> biggest;
     in property <[FileItem]> search-results;
     in property <string> search-note;
+    // The result the arrow keys are on; Enter picks it.
+    in-out property <int> search-current;
 
     in property <bool> has-tree;
     in property <[PlaceItem]> places;
@@ -778,11 +782,26 @@ export component AppWindow inherits Window {
                     edited(t) => { root.search-edited(t); }
                     accepted => {
                         if (root.search-results.length > 0) {
-                            root.search-chosen(0);
+                            root.search-chosen(root.search-current);
                             search-popup.close();
                         }
                     }
-                    init => { self.focus(); }
+                    // The text box keeps the keyboard, so typing goes on after moving.
+                    key-pressed(e) => {
+                        if (e.text == Key.DownArrow) {
+                            root.search-current = max(0, min(root.search-results.length - 1, root.search-current + 1));
+                            return accept;
+                        }
+                        if (e.text == Key.UpArrow) {
+                            root.search-current = max(0, root.search-current - 1);
+                            return accept;
+                        }
+                        reject
+                    }
+                    init => {
+                        root.search-current = 0;
+                        self.focus();
+                    }
                 }
                 if root.search-note != "": Text {
                     text: root.search-note;
@@ -792,13 +811,22 @@ export component AppWindow inherits Window {
                     height: 34px;
                     vertical-alignment: center;
                 }
-                if root.search-results.length > 0: ScrollView {
+                if root.search-results.length > 0: search-scroll := ScrollView {
+                    property <length> current-y: root.search-current * (Metrics.file-row-height + 8px);
+                    changed current-y => {
+                        if (self.current-y < -self.content-y) {
+                            self.content-y = -self.current-y;
+                        } else if (self.current-y + Metrics.file-row-height > self.visible-height - self.content-y) {
+                            self.content-y = self.visible-height - self.current-y - Metrics.file-row-height;
+                        }
+                    }
                     // Up to 12 results: more than a small window has room for.
                     height: min(root.search-results.length * (Metrics.file-row-height + 8px) - 8px, root.height - 250px);
                     VerticalLayout {
                         spacing: 8px;
                         for f[i] in root.search-results: FileItemView {
                             item: f;
+                            current: i == root.search-current;
                             clicked => {
                                 root.search-chosen(i);
                                 search-popup.close();

@@ -765,6 +765,7 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     };
     let items: Vec<FileItem> = ids.iter().map(|&id| finder::item(&tree, &kinds, id)).collect();
     ui.set_search_results(ModelRc::new(VecModel::from(items)));
+    ui.set_search_current(0);
     ui.set_search_note(note.into());
     app.borrow_mut().found = ids;
 }

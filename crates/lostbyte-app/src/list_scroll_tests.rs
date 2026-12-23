@@ -12,7 +12,7 @@ use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, PlatformErr
 
 use crate::lists::{self, FileList, HISTORY, Item};
 use crate::selection::Selection;
-use crate::{AppWindow, HistoryRow, HistoryState};
+use crate::{AppWindow, FileItem, HistoryRow, HistoryState};
 
 const ROWS: usize = 200;
 /// A point on a row of the list, and one under its last visible row.
@@ -177,6 +177,47 @@ fn dragging_past_the_edge_scrolls_until_released() {
     p.release(UNDER_LIST);
     p.wait(2000);
     assert_eq!(lists::selected_count(HISTORY), held, "nothing moves after letting go");
+}
+
+#[test]
+fn arrow_keys_go_through_the_search_results() {
+    let p = Page::open();
+    p.ui.window().set_size(PhysicalSize::new(1060, 460));
+    p.ui.set_has_tree(true);
+    let results: Vec<FileItem> = (0..12).map(|i| FileItem { name: format!("{i}").into(), ..Default::default() }).collect();
+    p.ui.set_search_results(ModelRc::new(VecModel::from(results)));
+    let chosen = Rc::new(Cell::new(-1));
+    let c = chosen.clone();
+    p.ui.on_search_chosen(move |i| c.set(i));
+    let open = || {
+        p.ui.invoke_open_search();
+        p.wait(200);
+    };
+    let press = |key: Key, times: usize| {
+        for _ in 0..times {
+            p.hold(key.clone());
+            p.let_go(key.clone());
+        }
+        p.wait(200);
+    };
+    open();
+    press(Key::Return, 1);
+    assert_eq!(chosen.get(), 0, "Enter alone picks the first result");
+    open();
+    press(Key::DownArrow, 3);
+    press(Key::UpArrow, 1);
+    press(Key::Return, 1);
+    assert_eq!(chosen.get(), 2);
+    open();
+    press(Key::DownArrow, 30);
+    assert_eq!(p.ui.get_search_current(), 11, "stops at the last result");
+    // The list scrolled along: its last row in view is the last result.
+    let last = LogicalPosition::new(700.0, 380.0);
+    p.send(WindowEvent::PointerMoved { position: last });
+    p.send(WindowEvent::PointerPressed { position: last, button: PointerEventButton::Left });
+    p.send(WindowEvent::PointerReleased { position: last, button: PointerEventButton::Left });
+    p.wait(200);
+    assert_eq!(chosen.get(), 11, "the last result shows");
 }
 
 #[test]
