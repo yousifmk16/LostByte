@@ -613,18 +613,24 @@ fn refresh_places(ui: &AppWindow) {
         let chosen: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(elevated)).collect();
         let bytes: u64 = chosen.iter().map(|r| r.removable()).sum::<u64>() + c.ticked_builds().map(|b| b.size).sum::<u64>();
         let count = chosen.len() + c.ticked_builds().count();
-        s.set_can_clean_temp(count > 0 && !c.temp_measuring);
-        s.set_temp_summary(if count == 0 {
-            SharedString::default()
-        } else {
-            format!("Up to {} can be freed", format::bytes(bytes)).into()
-        });
-        s.set_temp_clean_text(if count == 0 {
-            "Delete temporary files".into()
-        } else {
-            format!("Delete from {}", plural(count, "location", "locations")).into()
-        });
+        let (enabled, summary, text) = clean_button(count, bytes);
+        s.set_can_clean_temp(enabled && !c.temp_measuring);
+        s.set_temp_summary(summary.into());
+        s.set_temp_clean_text(text.into());
     });
+}
+
+/// The clean button for `count` ticked locations holding `bytes` to delete: whether it is on,
+/// the summary next to the title, and its text.
+fn clean_button(count: usize, bytes: u64) -> (bool, String, String) {
+    if count == 0 {
+        return (false, String::new(), "Delete temporary files".into());
+    }
+    let text = format!("Delete from {}", plural(count, "location", "locations"));
+    if bytes == 0 {
+        return (false, "Nothing to delete".into(), text);
+    }
+    (true, format!("Up to {} can be freed", format::bytes(bytes)), text)
 }
 
 /// The operation strip, the dialog and the notice.
@@ -790,6 +796,17 @@ mod tests {
         assert!(!skip_dialog(true, true, false));
         assert!(!skip_dialog(false, false, false));
         assert!(!skip_dialog(true, false, true));
+    }
+
+    #[test]
+    fn nothing_to_delete_turns_the_button_off() {
+        assert!(!clean_button(0, 0).0, "nothing ticked");
+        let (on, summary, text) = clean_button(1, 0);
+        assert!(!on, "a ticked location with 0 bytes to delete");
+        assert_eq!((summary.as_str(), text.as_str()), ("Nothing to delete", "Delete from 1 location"));
+        let (on, summary, text) = clean_button(2, 2048);
+        assert!(on);
+        assert_eq!((summary.as_str(), text.as_str()), ("Up to 2.0 KB can be freed", "Delete from 2 locations"));
     }
 
     #[test]
