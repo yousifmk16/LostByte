@@ -198,7 +198,7 @@ component TempSection inherits Card {
                 Summary { text: TempFilesState.temp-summary; }
             }
             InfoLine {
-                text: "These locations stay: only the files inside are deleted, with any subfolders that end up empty. A ticked build folder, further down, is deleted as a whole. Files in use are skipped and links are not followed. Everything is deleted for good, not moved to the Recycle Bin.";
+                text: "These locations stay: only the files inside are deleted, with any subfolders that end up empty. A ticked build folder, further down, is deleted too, apart from files its tool did not make. Files in use are skipped and links are not followed. Everything is deleted for good, not moved to the Recycle Bin.";
             }
         }
         Divider { }
