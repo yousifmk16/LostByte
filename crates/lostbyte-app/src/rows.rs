@@ -371,7 +371,15 @@ impl TreeModel {
         let tree = self.tree.borrow().clone()?;
         let (changes, index) = self.flat.borrow_mut().reveal(&tree, id);
         for c in changes {
+            // The folder that opened, above its rows, shows an open arrow now.
+            let folder = match c {
+                Change::Inserted { at, .. } => at.checked_sub(1),
+                _ => None,
+            };
             self.apply(c);
+            if let Some(row) = folder {
+                self.notify.row_changed(row);
+            }
         }
         self.report();
         index
@@ -723,6 +731,17 @@ pub(crate) mod tests {
             t.name(f.get(idx.unwrap()).unwrap().id),
             "top.bin"
         );
+    }
+
+    #[test]
+    fn folders_opened_on_the_way_are_shown_open() {
+        let model = Rc::new(TreeModel::default());
+        model.set_tree(Some(Arc::new(sample())), Rc::default(), Arc::default());
+        // Only hears of what the model tells the list.
+        let open = slint::FilterModel::new(model.clone(), |r: &TreeRow| r.expanded);
+        assert_eq!(open.row_count(), 1, "the root");
+        model.reveal(8);
+        assert_eq!(open.row_count(), 3);
     }
 
     #[test]
