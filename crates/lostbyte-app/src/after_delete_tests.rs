@@ -158,7 +158,7 @@ fn a_deleted_file_leaves_and_the_page_keeps_its_place() {
     assert!(s.catch_up(&[at]));
     s.assert_like_a_new_scan();
     let next = format!("one/one {:02}.bin", number + 1);
-    assert_eq!(s.selected(TREE), [next.clone()], "the next file is selected");
+    assert_eq!(s.selected(TREE), std::slice::from_ref(&next), "the next file is selected");
     assert!(s.page.ui.get_selection_text().starts_with(&next[4..]), "{}", s.page.ui.get_selection_text());
     s.page.click_in(TREE, ON_TREE);
     assert_eq!(s.selected(TREE), [next], "and is where the deleted one was");
@@ -173,7 +173,7 @@ fn the_list_has_the_keyboard_again_after_the_dialog() {
     s.page.click_in(TREE, ON_TREE);
     let state = s.page.ui.global::<crate::TempFilesState>();
     let press = |k: Key| {
-        s.page.hold(k.clone());
+        s.page.hold(k);
         s.page.let_go(k);
         s.page.wait(200);
     };
@@ -203,7 +203,7 @@ fn the_arrow_keys_go_on_from_a_search_result() {
     s.page.ui.invoke_open_search();
     s.page.wait(300);
     for k in [Key::Return, Key::DownArrow] {
-        s.page.hold(k.clone());
+        s.page.hold(k);
         s.page.let_go(k);
         s.page.wait(500);
     }
