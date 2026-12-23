@@ -280,7 +280,6 @@ component TreeRowView inherits Rectangle {
     in property <bool> multi;
     in property <bool> show-files: true;
     in property <bool> show-modified: true;
-    callback clicked();
     callback focus-list();
 
     height: Metrics.row-height;
@@ -293,7 +292,7 @@ component TreeRowView inherits Rectangle {
     accessible-role: list-item;
     accessible-label: item.name + ", " + item.size + (item.expandable ? (item.expanded ? ", open" : ", closed") : "");
     accessible-item-selected: item.selected;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => { ListSel.clicked(0, root.index, false, false); }
 
     touch := RowTouch {
         list: 0;
@@ -457,7 +456,13 @@ component FileItemView inherits Rectangle {
     accessible-role: list-item;
     accessible-label: item.name + ", " + item.size + ", in " + item.folder;
     accessible-item-selected: item.selected;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => {
+        if (root.list < 0) {
+            root.clicked();
+        } else {
+            ListSel.clicked(root.list, root.index, false, false);
+        }
+    }
     RowFill {
         selected: root.item.selected;
         hovered: ta.has-hover;
