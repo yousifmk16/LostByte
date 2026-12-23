@@ -66,6 +66,40 @@ impl Kind {
     }
 }
 
+/// What decides how long a run takes besides the files.
+#[derive(Debug, Clone, Copy)]
+pub struct Pace {
+    pub preset: Preset,
+    /// Expert mode's speed preset (1 slowest ..= 10 fastest), when expert mode is on.
+    pub expert_speed: Option<u32>,
+    pub gpu_av1: bool,
+    /// Processors the CPU limit allows, of `cores`.
+    pub processors: f64,
+    pub cores: usize,
+}
+
+impl Pace {
+    /// How much longer SVT-AV1 takes at speed presets 1..=10 than at 6, measured on 1080p.
+    const SVT_TIME: [f64; 10] = [11.0, 6.0, 3.3, 1.8, 1.25, 1.0, 0.9, 0.55, 0.45, 0.4];
+
+    /// Rough seconds for `size` bytes of `kind`.
+    pub fn seconds(&self, kind: Kind, size: u64) -> f64 {
+        let on_cpu = matches!(self.preset, Preset::KeepQuality | Preset::SaveMore) || (self.preset == Preset::Av1Fast && !self.gpu_av1);
+        // Processors the work keeps busy without a limit: SVT-AV1 about 12, a GPU encode about
+        // 4 (decoding, audio), other files as many as there are.
+        let (full, used) = match kind {
+            Kind::Video if on_cpu => {
+                let default = if self.preset == Preset::Av1Fast { 8 } else { 6 };
+                let speed = self.expert_speed.unwrap_or(default).clamp(1, 10) as usize;
+                (size as f64 / kind.throughput(Preset::KeepQuality) * Self::SVT_TIME[speed - 1], 12)
+            }
+            Kind::Video => (size as f64 / kind.throughput(self.preset), 4),
+            _ => (size as f64 / kind.throughput(self.preset), self.cores),
+        };
+        full * (used.min(self.cores) as f64 / self.processors.max(0.01)).max(1.0)
+    }
+}
+
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
 /// Videos probed with ffprobe for a real estimate (largest first); the rest use the average.
@@ -1323,6 +1357,24 @@ mod tests {
             entry("small.pdf", 7, 10 * KB, false, OLD),            // 18
         ];
         Tree::build(e, 0)
+    }
+
+    #[test]
+    fn time_estimates_follow_the_cpu_limit_and_expert_speed() {
+        let pace = Pace { preset: Preset::KeepQuality, expert_speed: None, gpu_av1: true, processors: 24.0, cores: 24 };
+        let size = 45 * MB;
+        let secs = |p: Pace| p.seconds(Kind::Video, size);
+        let full = secs(pace);
+        assert!((full - 7.5).abs() < 1e-9, "{full}");
+        assert_eq!(secs(Pace { processors: 12.0, ..pace }), full, "half of 24 is all SVT-AV1 uses");
+        // 5% and preset 1: "under a minute" was shown for what takes the best part of an hour.
+        let slow = secs(Pace { processors: 1.2, expert_speed: Some(1), ..pace });
+        assert!(slow > 600.0, "{slow}");
+        // AV1 Fast without a GPU encoder runs on the processor.
+        let fast = Pace { preset: Preset::Av1Fast, ..pace };
+        assert!(secs(Pace { gpu_av1: false, processors: 1.2, ..fast }) > 2.0 * secs(Pace { processors: 1.2, ..fast }));
+        // A PC with few processors is not slowed down by a limit it does not have.
+        assert_eq!(secs(Pace { processors: 4.0, cores: 4, ..pace }), full);
     }
 
     #[test]

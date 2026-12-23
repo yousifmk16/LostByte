@@ -40,7 +40,7 @@ pub fn pick_files(ui: &AppWindow, start: &str, done: impl FnOnce(&AppWindow, Vec
 }
 
 #[cfg(windows)]
-fn owner_window(ui: &AppWindow) -> isize {
+pub(crate) fn owner_window(ui: &AppWindow) -> isize {
     use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     ui.window()

@@ -10,6 +10,7 @@ mod clock;
 mod temp_files_view;
 mod crash;
 mod filetype;
+mod drop_files;
 mod finder;
 mod folder_picker;
 mod history_view;
@@ -369,6 +370,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     log_first_frame(&ui, launched);
     ui.show()?;
+    drop_files::install(&ui);
     view.refresh_icon(&ui);
     slint::run_event_loop()?;
     view.save_now();

@@ -83,7 +83,7 @@ fn demo_folder_end_to_end() {
     qopts.recycler = bin.clone();
     let run = |qopts: lostbyte_shrink::queue::QueueOptions| {
         let t = Instant::now();
-        let q = Queue::start(jobs::planned(&jobs_list, Preset::KeepQuality, None, &opts, 100), qopts).unwrap();
+        let q = Queue::start(jobs::planned(&jobs_list, Preset::KeepQuality, None, &opts), qopts).unwrap();
         q.pause();
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(q.snapshot().paused);
@@ -136,4 +136,69 @@ fn demo_folder_end_to_end() {
     assert_eq!(fs::read(&victim).unwrap(), original, "recovery put the original back");
 
     let _ = fs::remove_dir_all(&side);
+}
+
+/// Every file of `LOSTBYTE_E2E_DIR` through the page's own plan and jobs, and then Undo, with
+/// the video mode, CPU limit and expert settings from the environment. Prints one line per file.
+#[test]
+#[ignore]
+fn matrix() {
+    let Some(work) = std::env::var_os("LOSTBYTE_E2E_DIR").map(PathBuf::from) else { return };
+    let n = |key: &str, d: usize| std::env::var(key).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+    let (mode, cpu) = (n("E2E_MODE", 1), n("E2E_CPU", 100) as u8);
+    let speed = n("E2E_SPEED", 0);
+    let mut opts = Options { jpeg: n("E2E_JPEG", 0), png: n("E2E_PNG", 0), min_saving: n("E2E_MIN", 2), ..Options::default() };
+    let expert = (speed > 0).then(|| {
+        opts.expert_speed = speed as u32;
+        opts.expert_crf = n("E2E_CRF", 28) as u32;
+        opts.expert_audio = 1;
+        opts.expert_video(true).unwrap()
+    });
+    let pristine = files(&work);
+    let side = work.with_extension("e2e");
+    fs::create_dir_all(&side).unwrap();
+    let journal = side.join("journal.jsonl");
+    let bin = Arc::new(FolderRecycler::new(side.join("bin")).unwrap());
+    let caps = Capabilities::detect();
+    println!("caps {caps:?}");
+    let preset = plan::video_preset(mode);
+    let mut groups = plan::estimate_dropped(plan::collect_paths(std::slice::from_ref(&work), &opts), &caps, &opts, preset, expert, &|_, _| {});
+    for g in &mut groups {
+        println!("group {:?} selected={} unavailable={:?} already_small={}", g.kind, g.selected, g.unavailable, g.already_small);
+        for i in &mut g.items {
+            println!("  item {} {} -> {} ticked={} {:?}", i.rel, i.size, i.after, i.selected, i.warnings());
+            i.selected = true;
+        }
+    }
+    let list = plan::queue(&groups);
+    let mut qopts = jobs::options(&opts, CpuLimit::new(cpu), None);
+    qopts.journal_path = journal.clone();
+    qopts.recycler = bin.clone();
+    let t = Instant::now();
+    let q = Queue::start(jobs::planned(&list, preset, expert, &opts), qopts).unwrap();
+    let limit = std::time::Duration::from_secs(n("E2E_SECS", 240) as u64);
+    let mut next = 0;
+    while !q.snapshot().finished && t.elapsed() < limit {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if t.elapsed().as_secs() >= next {
+            next += 10;
+            for j in q.snapshot().jobs.iter().filter(|j| matches!(j.state, JobState::Running { .. })) {
+                println!("{:>4}s {} {:?}", t.elapsed().as_secs(), j.path.file_name().unwrap().to_string_lossy(), j.state);
+            }
+        }
+    }
+    if !q.snapshot().finished {
+        println!("TIME LIMIT");
+        q.cancel();
+    }
+    let s = q.wait();
+    for j in &s.jobs {
+        println!("job {}: {:?}", j.path.file_name().unwrap().to_string_lossy(), j.state);
+    }
+    println!("mode {mode} cpu {cpu}: {} done, {} skipped, {} failed in {:?}", s.totals.files_done, s.totals.files_skipped, s.totals.files_failed, t.elapsed());
+    for h in history(&journal).unwrap() {
+        undo(&journal, h.entry.id, &*bin).unwrap_or_else(|e| println!("UNDO FAILED {}: {e}", h.entry.original.display()));
+    }
+    let after = files(&work);
+    println!("undo restored everything: {}", after == pristine);
 }

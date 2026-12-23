@@ -198,6 +198,19 @@ impl State {
                 if remaining[pool] <= 0.0 {
                     continue;
                 }
+                // Videos run one at a time: go by how fast the current one is going now.
+                let current = self.jobs.iter().filter(|j| j.pool == POOL_VIDEO).find_map(|j| match j.status.state {
+                    JobState::Running { stage: Stage::Shrinking, fraction, eta, .. } => Some((j.status.size as f64, fraction, eta)),
+                    _ => None,
+                });
+                if pool == POOL_VIDEO && let Some((size, fraction, left)) = current {
+                    let bytes = size * (1.0 - f64::from(fraction.unwrap_or(0.0)).clamp(0.0, 1.0));
+                    eta = match (eta, left) {
+                        (Some(e), Some(left)) if bytes > 0.0 => Some(e.max(left.as_secs_f64() * remaining[pool] / bytes)),
+                        _ => None,
+                    };
+                    continue;
+                }
                 let done = self.done_bytes[pool] as f64 + in_progress[pool];
                 let pool_secs = self.pool_active_secs[pool];
                 eta = match eta {
@@ -911,10 +924,14 @@ fn run_job(shared: &Arc<Shared>, id: JobId, path: &Path, action: &Action, cancel
         }
         Action::Video(v) => {
             let began = Instant::now();
+            let meter = Mutex::new(SpeedMeter::default());
             let on_progress = |p: &Progress| {
+                // ffmpeg's own speed is the average since the start, and the first frames only
+                // fill the encoder's queue: at a low CPU limit it promises far too much.
+                let p = &Progress { speed: meter.lock().unwrap_or_else(|e| e.into_inner()).add(Instant::now(), p.out_time, shared.cpu.percent()), ..*p };
                 let fraction = p.fraction.clamp(0.0, 1.0) as f32;
                 let speed = p.speed.filter(|s| s.is_finite() && *s > 0.0).map(|s| s as f32);
-                let eta = video_eta(p, began.elapsed());
+                let eta = p.speed.and_then(|_| video_eta(p, began.elapsed()));
                 let mut st = shared.lock();
                 st.advance_clock(Instant::now(), shared.cpu.is_paused());
                 if !matches!(st.jobs[id].status.state, JobState::Running { stage: Stage::Shrinking, .. }) {
@@ -994,6 +1011,42 @@ impl Shrinker for VideoJob<'_> {
     }
     fn verify(&self, original: &Path, candidate: &Path) -> Result<(), String> {
         self.video.verify_with_cancel(original, candidate, self.cancel)
+    }
+}
+
+/// How fast an encode has been going lately: media seconds per second over the last
+/// [`SpeedMeter::WINDOW`] at one CPU limit. Frames come out in bursts, hence the long window.
+#[derive(Default)]
+pub(super) struct SpeedMeter {
+    /// (when, position in the output), oldest first.
+    samples: VecDeque<(Instant, f64)>,
+    cpu_percent: u8,
+}
+
+impl SpeedMeter {
+    pub(super) const WINDOW: Duration = Duration::from_secs(60);
+    /// Nothing is said before this much was watched.
+    const SETTLE: Duration = Duration::from_secs(3);
+
+    pub(super) fn add(&mut self, now: Instant, out_time: f64, cpu_percent: u8) -> Option<f64> {
+        // Another limit, paused, asleep, or a new pass over the file: start watching again.
+        if std::mem::replace(&mut self.cpu_percent, cpu_percent) != cpu_percent
+            || self.samples.back().is_some_and(|&(t, at)| now.duration_since(t) >= Self::WINDOW || out_time < at)
+        {
+            self.samples.clear();
+        }
+        if out_time <= 0.0 {
+            return None;
+        }
+        self.samples.push_back((now, out_time));
+        // Keep one sample at or beyond the window's edge.
+        while self.samples.len() > 2 && now.duration_since(self.samples[1].0) >= Self::WINDOW {
+            self.samples.pop_front();
+        }
+        let &(t0, at0) = self.samples.front()?;
+        let secs = now.duration_since(t0);
+        let speed = (out_time - at0) / secs.as_secs_f64();
+        (secs >= Self::SETTLE && speed > 0.0).then_some(speed)
     }
 }
 
