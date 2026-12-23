@@ -1239,32 +1239,46 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                     }
                 }
-                if UpdateState.can-stop-resume: ThemedButton {
-                    text: "Stop, update & resume";
-                    clicked => { UpdateState.stop-and-update(); }
-                }
-                if !UpdateState.busy: ThemedButton {
-                    text: UpdateState.action-label;
-                    primary: !UpdateState.can-stop-resume;
-                    clicked => { UpdateState.primary-action(); }
-                }
-                Rectangle {
-                    width: 28px;
-                    height: 28px;
-                    border-radius: 6px;
-                    background: upd-x.has-hover ? Theme.hover : transparent;
-                    accessible-role: button;
-                    accessible-label: "Dismiss update notice";
-                    upd-x := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => { UpdateState.dismiss(); }
+                if UpdateState.can-stop-resume: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ThemedButton {
+                        text: "Stop, update & resume";
+                        horizontal-stretch: 0;
+                        clicked => { UpdateState.stop-and-update(); }
                     }
-                    Text {
-                        text: "×";
-                        color: Theme.text-muted;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                        font-size: 16px;
+                }
+                if !UpdateState.busy: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    ThemedButton {
+                        text: UpdateState.action-label;
+                        primary: !UpdateState.can-stop-resume;
+                        horizontal-stretch: 0;
+                        clicked => { UpdateState.primary-action(); }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 0;
+                    Rectangle {
+                        width: 28px;
+                        height: 28px;
+                        border-radius: 6px;
+                        background: upd-x.has-hover ? Theme.hover : transparent;
+                        accessible-role: button;
+                        accessible-label: "Dismiss update notice";
+                        upd-x := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { UpdateState.dismiss(); }
+                        }
+                        Text {
+                            text: "×";
+                            color: Theme.text-muted;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                            font-size: 16px;
+                        }
                     }
                 }
             }

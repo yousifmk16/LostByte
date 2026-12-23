@@ -385,10 +385,21 @@ pub fn load_saved_run(journal: &Path) -> io::Result<Option<SavedRun>> {
     Ok(Some(run))
 }
 
-/// Drops the saved run of `journal` and the video segments kept for it.
+/// Drops the saved run of `journal`, the video segments kept for it and the half-written
+/// copies a killed run left next to its unfinished files.
 pub fn discard_saved_run(journal: &Path) -> io::Result<()> {
     if is_run_locked(journal) {
         return Err(locked_err());
+    }
+    if let Ok(Some(run)) = SavedRun::load(&saved_run_path(journal)) {
+        for job in run.jobs.iter().filter(|j| !j.state.is_final()) {
+            let temp = crate::temp_output_for(&job.path);
+            let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
+            // Without the original in place the copy may be all that is left: keep it.
+            if is_file(&job.path) && is_file(&temp) {
+                let _ = fs::remove_file(&temp);
+            }
+        }
     }
     let _ = fs::remove_dir_all(work_root(journal));
     match fs::remove_file(saved_run_path(journal)) {
@@ -491,6 +502,47 @@ mod tests {
         let loaded = load_saved_run(&journal).unwrap().unwrap();
         assert!(matches!(loaded.jobs[0].state, SavedState::Done { saved: 600, swap: Some(1), .. }));
         assert!(!work.exists(), "settled job work dir must be cleaned up");
+    }
+
+    #[test]
+    fn discard_removes_half_written_copies_of_unfinished_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.jsonl");
+        let job = |name: &str, state| SavedJob {
+            path: dir.path().join(name),
+            size: 1000,
+            label: "video".into(),
+            lossy: true,
+            estimated_ratio: 0.5,
+            estimated_saving: 500,
+            tag: String::new(),
+            state,
+            segments: None,
+        };
+        let jobs = vec![
+            job("half.mp4", SavedState::Pending),
+            // The original is not there: its copy may be all that is left, so it stays.
+            job("gone.mp4", SavedState::Pending),
+            job("done.mp4", SavedState::Cancelled),
+        ];
+        let tmp = |i: usize| crate::temp_output_for(&jobs[i].path);
+        for i in [0, 2] {
+            fs::write(&jobs[i].path, b"original").unwrap();
+        }
+        for i in 0..3 {
+            fs::write(tmp(i), b"part").unwrap();
+        }
+        let (half, gone, done) = (tmp(0), tmp(1), tmp(2));
+        let original = jobs[0].path.clone();
+        let mut run =
+            SavedRun { version: 1, id: 1, saved_at: 1, settings: serde_json::Value::Null, jobs, sessions: vec![] };
+        run.save(&saved_run_path(&journal)).unwrap();
+
+        discard_saved_run(&journal).unwrap();
+        assert!(!half.exists(), "half-written copy left behind");
+        assert_eq!(fs::read(original).unwrap(), b"original");
+        assert!(gone.exists() && done.exists());
+        assert!(!saved_run_path(&journal).exists());
     }
 
     #[test]

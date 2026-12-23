@@ -601,6 +601,7 @@ struct CountingBin {
     inner: FolderRecycler,
     purges: std::sync::atomic::AtomicUsize,
     batches: std::sync::atomic::AtomicUsize,
+    restores: std::sync::atomic::AtomicUsize,
 }
 
 impl crate::pipeline::Recycler for CountingBin {
@@ -608,7 +609,12 @@ impl crate::pipeline::Recycler for CountingBin {
         self.inner.recycle(path)
     }
     fn restore(&self, path: &Path) -> std::io::Result<()> {
+        self.restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.restore(path)
+    }
+    fn restore_many(&self, paths: &[&Path]) -> Vec<std::io::Result<()>> {
+        self.batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        paths.iter().map(|p| self.inner.restore(p)).collect()
     }
     fn purge(&self, path: &Path) -> std::io::Result<()> {
         self.purges.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -621,6 +627,32 @@ impl crate::pipeline::Recycler for CountingBin {
 }
 
 #[test]
+fn undo_batch_asks_the_bin_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = Env::new();
+    let bin = Arc::new(CountingBin {
+        inner: FolderRecycler::new(env.dir.path().join("bin")).unwrap(),
+        purges: 0.into(),
+        batches: 0.into(),
+        restores: 0.into(),
+    });
+    let reg = registry(&[Arc::new(Fake::new("n", 0.5))]);
+    let paths: Vec<_> = (0..3).map(|i| env.file(&format!("{i}.n"), 4000)).collect();
+    let before: Vec<_> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    let mut opts = env.options();
+    opts.recycler = bin.clone();
+    assert!(Queue::start(reg.plan(&paths), opts).unwrap().wait_timeout(WAIT).unwrap().finished);
+
+    let mut ids: Vec<_> = pending_confirmations(&env.journal()).unwrap().iter().map(|e| e.id).collect();
+    ids.insert(1, 999);
+    let res = undo_batch(&env.journal(), &ids, &*bin).unwrap();
+    assert_eq!(res.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, true], "{res:?}");
+    assert_eq!((bin.batches.load(SeqCst), bin.restores.load(SeqCst)), (1, 0));
+    assert_eq!(paths.iter().map(|p| fs::read(p).unwrap()).collect::<Vec<_>>(), before);
+    assert!(pending_confirmations(&env.journal()).unwrap().is_empty());
+}
+
+#[test]
 fn confirm_lossy_only_and_batched_purge() {
     use std::sync::atomic::Ordering::SeqCst;
     let env = Env::new();
@@ -628,6 +660,7 @@ fn confirm_lossy_only_and_batched_purge() {
         inner: FolderRecycler::new(env.dir.path().join("bin")).unwrap(),
         purges: 0.into(),
         batches: 0.into(),
+        restores: 0.into(),
     });
     let lossy = Arc::new(Fake::new("l", 0.5).lossy());
     let lossless = Arc::new(Fake::new("n", 0.5));

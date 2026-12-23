@@ -232,6 +232,8 @@ struct Ctl {
     external_locked: bool,
     /// One-shot flag set when relaunched by the updater with `--auto-resume`.
     auto_resume: bool,
+    /// The window was closed during a run: quit once the run has stopped.
+    quit_after_run: bool,
 }
 
 thread_local! {
@@ -1772,6 +1774,9 @@ fn on_event(serial: u64, e: QueueEvent) {
             crate::history_view::refresh(&ui);
             crate::updater::on_shrink_run_finished(&ui);
         });
+        if with_ctl(|c| c.quit_after_run) {
+            let _ = slint::quit_event_loop();
+        }
     }
 }
 
@@ -2526,6 +2531,7 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
             format::bytes(run.freed),
             if run.shrunk > 0 { ". Undo any of them on History" } else { "" }
         ),
+        None if c.quit_after_run => "Saving the run, then LostByte closes. Close again to quit right now.".into(),
         None if run.stopping && run.running.is_empty() => "Stopping…".into(),
         None if run.stopping => "Stopping: a video encode stops at once and keeps its finished segments; photos and other quick files finish first.".into(),
         None if more > 0 => format!("+ {} more {} at once", format::count(more as u64), plural(more as u64, "file", "files")),
@@ -2635,6 +2641,22 @@ pub fn stop_for_update() -> bool {
         with_ui(|ui| refresh(&ui));
     }
     asked
+}
+
+/// The window is being closed. During a run the first close stops and saves the run, and the
+/// app quits when that is done; a second close quits at once. Returns whether to quit now.
+pub fn close_requested(ui: &AppWindow) -> bool {
+    let wait = with_ctl(|c| {
+        let wait = c.running() && !c.quit_after_run;
+        c.quit_after_run |= wait;
+        wait
+    });
+    if wait {
+        ui.set_page(1);
+        // Already cancelling: nothing more to ask for, the run is ending.
+        stop_for_update();
+    }
+    !wait
 }
 
 /// Configures one-shot automatic resume of a saved run on startup (`--auto-resume`).

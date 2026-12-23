@@ -533,6 +533,37 @@ pub fn undo(entry: &Entry, journal: &Journal, recycler: &dyn Recycler) -> io::Re
     }
 }
 
+/// [`undo`] for many swaps at once, one result per entry in order. Originals in the Recycle Bin
+/// come back with a single [`Recycler::restore_many`] call; each file is then put in place by
+/// [`undo`], with all its checks. If that stops part-way, the originals already out of the bin
+/// wait next to their files, where [`undo`] finds them.
+pub fn undo_many(entries: &[Entry], journal: &Journal, recycler: &dyn Recycler) -> Vec<io::Result<()>> {
+    let in_bin: Vec<bool> = entries
+        .iter()
+        .map(|e| {
+            e.state == SwapState::OriginalRecycled
+                && checked(e).is_ok()
+                && current_is_ours(e).is_ok()
+                && fs::symlink_metadata(&e.backup).is_err()
+        })
+        .collect();
+    let batch: Vec<&Path> =
+        entries.iter().zip(&in_bin).filter(|(_, bin)| **bin).map(|(e, _)| e.backup.as_path()).collect();
+    let mut restored = if batch.is_empty() { Vec::new() } else { recycler.restore_many(&batch) }.into_iter();
+    entries
+        .iter()
+        .zip(in_bin)
+        .map(|(e, bin)| {
+            if bin {
+                restored
+                    .next()
+                    .unwrap_or_else(|| Err(err(io::ErrorKind::Other, "recycler returned too few results")))?;
+            }
+            undo(e, journal, recycler)
+        })
+        .collect()
+}
+
 /// Accepts a swap: the original is deleted for good (purged from the Recycle Bin), freeing its
 /// space. After this, [`undo`] is impossible.
 pub fn confirm(entry: &Entry, journal: &Journal, recycler: &dyn Recycler) -> io::Result<()> {
