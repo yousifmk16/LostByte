@@ -34,29 +34,29 @@ fn norm_path(p: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// `items` without repeats and without what lies in another selected folder.
 fn top_items(items: &[Item]) -> Vec<&Item> {
     let norms: Vec<std::path::PathBuf> = items.iter().map(|i| norm_path(&i.path)).collect();
+    let dirs: HashSet<&std::path::Path> = items.iter().zip(&norms).filter(|(i, _)| i.is_dir).map(|(_, p)| p.as_path()).collect();
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for (idx, it) in items.iter().enumerate() {
-        let p = &norms[idx];
-        let nested = items
-            .iter()
-            .enumerate()
-            .any(|(j, other)| j != idx && other.is_dir && norms[j] != *p && p.starts_with(&norms[j]));
-        if !nested && seen.insert(p.clone()) {
-            out.push(it);
-        }
-    }
-    out
+    items
+        .iter()
+        .zip(&norms)
+        .filter(|(_, p)| !p.ancestors().skip(1).any(|a| dirs.contains(a)) && seen.insert(p.as_path()))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// Size of a selection, counting what lies in a selected folder once.
+pub fn total_size(items: &[Item]) -> u64 {
+    top_items(items).iter().map(|i| i.size).sum()
 }
 
 fn recycle_extra(items: &[Item], root: Option<u64>) -> Vec<Extra> {
     if items.iter().any(|i| Some(i.key) == root) {
         return Vec::new();
     }
-    let top = top_items(items);
-    let size: u64 = top.iter().map(|i| i.size).sum();
+    let size = total_size(items);
     vec![Extra {
         id: "recycle",
         label: if crate::settings::current().confirm_before_delete { "Move to Recycle Bin…".into() } else { "Move to Recycle Bin".into() },
@@ -264,5 +264,6 @@ mod tests {
         let top = top_items(&items);
         let keys: Vec<u64> = top.iter().map(|i| i.key).collect();
         assert_eq!(keys, [1, 4]);
+        assert_eq!(total_size(&items), 550, "a file in a selected folder is not counted again");
     }
 }

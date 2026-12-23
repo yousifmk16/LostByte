@@ -455,7 +455,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         line.danger = e.danger;
         lines.push(line);
     }
-    let size: u64 = items.iter().map(|i| i.size).sum();
+    let size = crate::analyze_lists::total_size(&items);
     let title = if items.len() == 1 {
         items[0].path.file_name().map_or_else(|| items[0].path.display().to_string(), |n| n.to_string_lossy().into_owned())
     } else {
