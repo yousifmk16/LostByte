@@ -450,6 +450,33 @@ fn confirm_many_batches_recycled_and_handles_other_states() {
 }
 
 #[test]
+fn undo_many_restores_the_good_ones_and_reports_the_rest() {
+    let env = env();
+    let files: Vec<PathBuf> = (0..4).map(|i| env.root.join(format!("{i}.bin"))).collect();
+    for f in &files {
+        fs::write(f, ORIGINAL).unwrap();
+        assert!(run(&Fake::lossless(0.5), f, &env.opts, &env.journal).is_replaced());
+    }
+    let entries = env.journal.entries().unwrap();
+    fs::write(&files[1], b"edited since").unwrap();
+    env.recycler.purge(&entries[2].backup).unwrap();
+
+    let res = undo_many(&entries, &env.journal, env.recycler.as_ref());
+    assert!(res[0].is_ok() && res[3].is_ok(), "{res:?}");
+    assert_eq!(res[1].as_ref().unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    assert!(res[2].is_err());
+    assert_eq!(fs::read(&files[0]).unwrap(), ORIGINAL);
+    assert_eq!(fs::read(&files[1]).unwrap(), b"edited since");
+    assert_ne!(fs::read(&files[2]).unwrap(), ORIGINAL);
+    assert_eq!(fs::read(&files[3]).unwrap(), ORIGINAL);
+    let states: Vec<_> = env.journal.entries().unwrap().into_iter().map(|e| e.state).collect();
+    use SwapState::{OriginalRecycled, Undone};
+    assert_eq!(states, [Undone, OriginalRecycled, OriginalRecycled, Undone]);
+    // The edited file's original never left the bin.
+    assert!(!entries[1].backup.exists());
+}
+
+#[test]
 fn failed_double_rename_rollback_leaves_planned_for_recovery() {
     let env = env();
     let f = env.root.join("stuck.bin");

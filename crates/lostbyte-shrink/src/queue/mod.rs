@@ -33,7 +33,7 @@ mod tests;
 
 pub use confirm::{
     ConfirmReport, confirm, confirm_all, confirm_all_where, confirm_lossy, history, open_journal, pending_confirmations,
-    recover_on_startup, undo,
+    recover_on_startup, undo, undo_batch,
 };
 /// The channel types [`QueueHandle::subscribe`] hands out, so callers need no direct
 /// `crossbeam-channel` dependency.

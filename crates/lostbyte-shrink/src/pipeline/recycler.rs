@@ -21,6 +21,12 @@ pub trait Recycler: Send + Sync + fmt::Debug {
     fn purge_many(&self, paths: &[&Path]) -> Vec<io::Result<()>> {
         paths.iter().map(|p| self.purge(p)).collect()
     }
+    /// [`Recycler::restore`] for a batch: one result per path, in order. The default calls
+    /// `restore` for each; [`TrashRecycler`] lists the Recycle Bin once and moves the whole
+    /// batch in one go.
+    fn restore_many(&self, paths: &[&Path]) -> Vec<io::Result<()>> {
+        paths.iter().map(|p| self.restore(p)).collect()
+    }
 }
 
 /// The system Recycle Bin (Windows) or freedesktop Trash (Linux), via the `trash` crate.
@@ -57,22 +63,8 @@ impl Recycler for TrashRecycler {
                 return paths.iter().map(|_| Err(io::Error::other(msg.clone()))).collect();
             }
         };
-        let keys: Vec<String> = listed.iter().map(|item| path_key(&item.original_path())).collect();
-        let mut taken = vec![false; listed.len()];
-        // For each path, the newest bin item recycled from it (each item used once).
-        let picks: Vec<Option<usize>> = paths
-            .iter()
-            .map(|p| {
-                let want = path_key(p);
-                let best = (0..listed.len())
-                    .filter(|&i| !taken[i] && keys[i] == want)
-                    .max_by_key(|&i| listed[i].time_deleted)?;
-                taken[best] = true;
-                Some(best)
-            })
-            .collect();
-        let mut items: Vec<Option<trash::TrashItem>> = listed.into_iter().map(Some).collect();
-        let batch: Vec<trash::TrashItem> = picks.iter().flatten().filter_map(|&i| items[i].take()).collect();
+        let picks = pick_items(listed, paths);
+        let batch: Vec<trash::TrashItem> = picks.iter().flatten().cloned().collect();
         let purged = if batch.is_empty() { Ok(()) } else { trash::os_limited::purge_all(batch).map_err(trash_err) };
         let purge_msg = purged.err().map(|e| e.to_string());
         paths
@@ -82,6 +74,41 @@ impl Recycler for TrashRecycler {
                 (None, _) => Err(not_in_bin(p)),
                 (Some(_), None) => Ok(()),
                 (Some(_), Some(msg)) => Err(io::Error::other(msg.clone())),
+            })
+            .collect()
+    }
+
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    fn restore_many(&self, paths: &[&Path]) -> Vec<io::Result<()>> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        let listed = match trash::os_limited::list() {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = trash_err(e).to_string();
+                return paths.iter().map(|_| Err(io::Error::other(msg.clone()))).collect();
+            }
+        };
+        let picks = pick_items(listed, paths);
+        let there = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+        // Something already at a path would make the whole batch fail: it gets its own error below.
+        let blocked: Vec<bool> = paths.iter().map(|p| there(p)).collect();
+        let batch: Vec<trash::TrashItem> =
+            picks.iter().zip(&blocked).filter(|(_, b)| !**b).filter_map(|(i, _)| i.clone()).collect();
+        if !batch.is_empty() {
+            // One bad item stops the batch part-way, so its result says little: look at the
+            // disk instead, and try what is missing one by one.
+            let _ = trash::os_limited::restore_all(batch);
+        }
+        paths
+            .iter()
+            .zip(picks)
+            .zip(blocked)
+            .map(|((p, pick), blocked)| match pick {
+                None => Err(not_in_bin(p)),
+                Some(_) if !blocked && there(p) => Ok(()),
+                Some(item) => trash::os_limited::restore_all([item]).map_err(trash_err),
             })
             .collect()
     }
@@ -106,6 +133,19 @@ fn find_trash_item(path: &Path) -> io::Result<trash::TrashItem> {
         .filter(|item| path_key(&item.original_path()) == want)
         .max_by_key(|item| item.time_deleted)
         .ok_or_else(|| not_in_bin(path))
+}
+
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+/// For each path, the newest bin item recycled from it (each item used once).
+fn pick_items(listed: Vec<trash::TrashItem>, paths: &[&Path]) -> Vec<Option<trash::TrashItem>> {
+    let mut by_path: std::collections::HashMap<String, Vec<trash::TrashItem>> = std::collections::HashMap::new();
+    for item in listed {
+        by_path.entry(path_key(&item.original_path())).or_default().push(item);
+    }
+    for items in by_path.values_mut() {
+        items.sort_by_key(|i| i.time_deleted);
+    }
+    paths.iter().map(|p| by_path.get_mut(&path_key(p))?.pop()).collect()
 }
 
 #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
@@ -217,6 +257,47 @@ mod tests {
         assert!(res[0].is_ok() && res[2].is_ok(), "{res:?}");
         assert_eq!(res[1].as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
         assert_eq!(r.purge(&g).unwrap_err().kind(), io::ErrorKind::NotFound);
+        // Batch restore: a taken path and a missing item fail alone, the rest come back.
+        let h = std::path::absolute(dir.path().join(".z.lostbyte-orig-test")).unwrap();
+        for (p, text) in [(&f, "1"), (&g, "2"), (&h, "3")] {
+            std::fs::write(p, text).unwrap();
+            r.recycle(p).unwrap();
+        }
+        std::fs::write(&g, b"in the way").unwrap();
+        let res = r.restore_many(&[&f, &g, &dir.path().join("never-there"), &h]);
+        assert!(res[0].is_ok() && res[3].is_ok(), "{res:?}");
+        assert!(res[1].is_err());
+        assert_eq!(res[2].as_ref().unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read(&f).unwrap(), b"1");
+        assert_eq!(std::fs::read(&g).unwrap(), b"in the way");
+        assert_eq!(std::fs::read(&h).unwrap(), b"3");
+        r.purge(&g).unwrap();
+    }
+
+    #[test]
+    #[ignore = "touches the real Recycle Bin / Trash; prints timings"]
+    fn trash_batch_restore_timing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = TrashRecycler;
+        let make = |tag: &str| -> Vec<PathBuf> {
+            let files: Vec<PathBuf> = (0..100)
+                .map(|i| std::path::absolute(dir.path().join(format!(".{tag}{i}.lostbyte-orig-1"))).unwrap())
+                .collect();
+            for f in &files {
+                std::fs::write(f, vec![1u8; 20_000]).unwrap();
+            }
+            trash::delete_all(&files).unwrap();
+            files
+        };
+        let (one, many) = (make("a"), make("b"));
+        let t = std::time::Instant::now();
+        assert!(one.iter().all(|f| r.restore(f).is_ok()));
+        eprintln!("one by one: {:?}", t.elapsed());
+        let t = std::time::Instant::now();
+        let refs: Vec<&Path> = many.iter().map(PathBuf::as_path).collect();
+        assert!(r.restore_many(&refs).iter().all(Result::is_ok));
+        eprintln!("batch: {:?}", t.elapsed());
+        assert!(one.iter().chain(&many).all(|f| f.exists()));
     }
 
     #[test]

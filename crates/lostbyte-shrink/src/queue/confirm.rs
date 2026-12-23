@@ -77,6 +77,22 @@ pub fn undo(journal_path: &Path, id: SwapId, recycler: &dyn Recycler) -> io::Res
     pipeline::undo(&entry(&j, id)?, &j, recycler)
 }
 
+/// [`undo`] for many swaps, one result per id in order. The Recycle Bin is read once for all
+/// of them. See [`pipeline::undo_many`].
+pub fn undo_batch(journal_path: &Path, ids: &[SwapId], recycler: &dyn Recycler) -> io::Result<Vec<io::Result<()>>> {
+    let j = open_journal(journal_path)?;
+    let by_id: std::collections::HashMap<SwapId, Entry> = j.entries()?.into_iter().map(|e| (e.id, e)).collect();
+    let found: Vec<Entry> = ids.iter().filter_map(|id| by_id.get(id).cloned()).collect();
+    let mut results = pipeline::undo_many(&found, &j, recycler).into_iter();
+    Ok(ids
+        .iter()
+        .map(|id| match by_id.contains_key(id) {
+            true => results.next().unwrap_or_else(|| Err(io::Error::other("undo returned too few results"))),
+            false => Err(io::Error::new(io::ErrorKind::NotFound, format!("no swap {id} in the journal"))),
+        })
+        .collect())
+}
+
 /// What [`confirm_all`] did.
 #[derive(Debug, Default)]
 pub struct ConfirmReport {
