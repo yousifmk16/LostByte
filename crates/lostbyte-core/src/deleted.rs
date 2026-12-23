@@ -21,8 +21,28 @@ fn key(name: &str) -> String {
     if cfg!(windows) { name.to_lowercase() } else { name.to_string() }
 }
 
+/// `path` with short names (`LONGUS~1`) written out, as the scan has them: %TEMP% holds one
+/// when the user name is long. What is gone keeps the name it was given.
+fn long_names(path: &Path) -> PathBuf {
+    if !cfg!(windows) || !path.to_string_lossy().contains('~') {
+        return path.to_path_buf();
+    }
+    for there in path.ancestors() {
+        let Ok(full) = fs::canonicalize(there) else { continue };
+        let full = full.to_string_lossy();
+        let full = match full.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => full.strip_prefix(r"\\?\").unwrap_or(&full).to_string(),
+        };
+        let rest = path.strip_prefix(there).unwrap_or(Path::new(""));
+        return Path::new(&full).join(rest);
+    }
+    path.to_path_buf()
+}
+
 fn parts(path: &Path) -> Vec<String> {
-    path.components()
+    long_names(path)
+        .components()
         .filter(|c| !matches!(c, Component::CurDir | Component::RootDir))
         .map(|c| key(&c.as_os_str().to_string_lossy()))
         .collect()
@@ -246,6 +266,26 @@ mod tests {
         fs::remove_dir_all(tmp.path().join("a")).unwrap();
         let typed = PathBuf::from(tmp.path().join("A").to_string_lossy().to_uppercase());
         assert_eq!(missing(&tree, &[typed]).len(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_names_are_understood() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("a rather long name");
+        let tree = sample(&dir);
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = [0u16; 1024];
+        // SAFETY: a terminated string and a buffer of the given length.
+        let n = unsafe { windows_sys::Win32::Storage::FileSystem::GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), 1024) };
+        let short = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n as usize]));
+        fs::remove_dir_all(dir.join("a")).unwrap();
+        if short == dir {
+            eprintln!("this drive makes no short names: not tested");
+        }
+        assert_eq!(missing(&tree, &[short.clone()]).len(), 1, "{short:?}");
+        assert_eq!(missing(&tree, &[short.join("a")]).len(), 1, "{short:?}");
     }
 
     #[test]
