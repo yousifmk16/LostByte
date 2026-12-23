@@ -62,6 +62,8 @@ pub enum Op {
     /// Empties temporary-file folders (deleted for good, logged for History).
     CleanTemp {
         places: Vec<(super::temp::Place, PathBuf)>,
+        /// Build folders to delete whole.
+        builds: Vec<PathBuf>,
         /// Bytes that may go, for the progress bar.
         size: u64,
         log: PathBuf,
@@ -88,9 +90,11 @@ impl Op {
         match self {
             Op::Trash { path, .. } => name(path),
             Op::TrashMany { items, .. } => format!("{} items", items.len()),
-            Op::CleanTemp { places, .. } => match places.as_slice() {
-                [(p, _)] => p.label().to_string(),
-                _ => format!("{} temporary-file folders", places.len()),
+            Op::CleanTemp { places, builds, .. } => match (places.as_slice(), builds.as_slice()) {
+                ([(p, _)], []) => p.label().to_string(),
+                ([], [b]) => b.display().to_string(),
+                (_, []) => format!("{} temporary-file folders", places.len()),
+                _ => format!("{} locations", places.len() + builds.len()),
             },
         }
     }
@@ -134,12 +138,12 @@ fn run(op: Op, c: &Control) -> Done {
     match op {
         Op::Trash { path, size, windows_ok } => trash(&path, size, windows_ok, c),
         Op::TrashMany { items, windows_ok } => trash_many(&items, windows_ok, c),
-        Op::CleanTemp { places, size, log } => clean_temp(&places, size, &log, c),
+        Op::CleanTemp { places, builds, size, log } => clean_temp(&places, &builds, size, &log, c),
     }
 }
 
-fn clean_temp(places: &[(super::temp::Place, PathBuf)], size: u64, log: &Path, c: &Control) -> Done {
-    use super::temp;
+fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], size: u64, log: &Path, c: &Control) -> Done {
+    use super::{builds, temp};
     c.total.store(size.max(1), Ordering::Relaxed);
     let now = std::time::SystemTime::now();
     let mut total = temp::Report::default();
@@ -168,12 +172,53 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], size: u64, log: &Path, c
             Err(e) => problems.push(format!("{}: {e}", place.label())),
         }
     }
+    let (mut gone, mut kept) = (Vec::new(), 0);
+    for dir in build_dirs {
+        if c.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let refused = trash_refusal(dir, false)
+            .or_else(|| builds::in_off_limits(dir).then(|| format!("{} belongs to a program; left alone", dir.display())));
+        if let Some(why) = refused {
+            problems.push(why);
+            continue;
+        }
+        match builds::remove(dir, &c.cancel, &c.done) {
+            Ok(r) => {
+                total.deleted += r.deleted;
+                total.freed += r.freed;
+                total.in_use += r.in_use;
+                kept += r.kept;
+                let entry = temp::LogEntry {
+                    time: now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+                    place: "Build folder".into(),
+                    path: dir.display().to_string(),
+                    freed: r.freed,
+                    deleted: r.deleted,
+                    skipped: r.in_use + r.kept,
+                };
+                if r.deleted > 0
+                    && let Err(e) = temp::append_log(log, &entry)
+                {
+                    problems.push(format!("History not updated: {e}"));
+                }
+                if r.in_use == 0 && !c.cancel.load(Ordering::Relaxed) {
+                    gone.push(dir.clone());
+                }
+            }
+            Err(e) => problems.push(e.to_string()),
+        }
+    }
+    let (one, many) = if build_dirs.is_empty() { ("temporary file", "temporary files") } else { ("file", "files") };
     let mut message = format!(
         "Freed {} by deleting {} {}.",
         format::bytes(total.freed),
         format::count(total.deleted),
-        if total.deleted == 1 { "temporary file" } else { "temporary files" }
+        if total.deleted == 1 { one } else { many }
     );
+    if kept > 0 {
+        message.push_str(&format!(" {} loose in a build folder kept.", format::count(kept)));
+    }
     if total.in_use + total.links > 0 {
         message.push_str(&format!(
             " {} skipped because they are in use or locked.",
@@ -195,7 +240,7 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], size: u64, log: &Path, c
     Done {
         ok: problems.is_empty(),
         message,
-        ..Done::default()
+        gone,
     }
 }
 
@@ -329,13 +374,30 @@ mod tests {
     #[test]
     fn labels_and_cancel_texts() {
         let p = PathBuf::from("x");
-        let op = Op::CleanTemp { places: Vec::new(), size: 1, log: p.clone() };
+        let op = Op::CleanTemp { places: Vec::new(), builds: Vec::new(), size: 1, log: p.clone() };
         assert_eq!(op.label(), "CLEANING");
         assert_eq!(op.cancel_text(), Some("Stop"));
         let op = Op::Trash { path: p.clone(), size: 1, windows_ok: false };
         assert_eq!((op.label(), op.cancel_text()), ("RECYCLING", None));
         let op = Op::TrashMany { items: vec![(p.clone(), 1), (p, 2)], windows_ok: false };
         assert_eq!((op.label(), op.item().as_str(), op.cancel_text()), ("RECYCLING", "2 items", None));
+    }
+
+    #[test]
+    fn a_build_folder_inside_a_program_is_refused() {
+        // The system temp folder is under AppData, where nothing counts as a build folder.
+        #[cfg(windows)]
+        {
+            let d = tmp("build-refused");
+            std::fs::create_dir_all(d.join("target").join("debug")).unwrap();
+            std::fs::write(d.join("Cargo.toml"), b"x").unwrap();
+            std::fs::write(d.join("target").join("CACHEDIR.TAG"), b"x").unwrap();
+            let op = Op::CleanTemp { places: Vec::new(), builds: vec![d.join("target")], size: 1, log: d.join("log") };
+            let done = run(op, &Control::default());
+            assert!(!done.ok && done.gone.is_empty(), "{}", done.message);
+            assert!(d.join("target").join("CACHEDIR.TAG").exists());
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]

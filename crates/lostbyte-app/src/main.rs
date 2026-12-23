@@ -862,6 +862,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     ui.set_treemap_labels(ModelRc::default());
     shrink_view::on_tree(ui, None, None);
     history_view::on_tree(ui, None);
+    temp_files_view::on_tree(ui, None);
     analyze_actions::show_selection(ui, app);
     ui.set_treemap_image(Image::default());
     ui.set_types(ModelRc::default());
@@ -1044,7 +1045,8 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     }
     ui.set_search_note("Type at least two letters of a file or folder name.".into());
     shrink_view::on_tree(ui, tree.clone(), labels);
-    history_view::on_tree(ui, tree);
+    history_view::on_tree(ui, tree.clone());
+    temp_files_view::on_tree(ui, tree);
     set_focus(ui, app, root, false);
     trim_memory();
     demo_select(ui, app);

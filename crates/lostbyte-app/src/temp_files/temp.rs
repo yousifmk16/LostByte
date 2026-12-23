@@ -204,7 +204,7 @@ fn recent_dir() -> Option<PathBuf> {
 }
 
 /// A symlink, junction or other reparse point: never followed, never deleted.
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -401,7 +401,7 @@ fn clean_dir(
 }
 
 /// Deletes a file; a read-only one gets its flag cleared first.
-fn remove_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+pub(super) fn remove_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
             let mut p = meta.permissions();

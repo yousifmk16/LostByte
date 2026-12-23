@@ -7,6 +7,8 @@
 
 #[path = "temp_files/worker.rs"]
 mod worker;
+#[path = "temp_files/builds.rs"]
+mod builds;
 #[path = "temp_files/temp.rs"]
 pub(crate) mod temp;
 
@@ -51,7 +53,8 @@ enum Pending {
     Trash(TrashItem, Option<Warning>),
     /// Several items picked together in a list.
     TrashMany(Vec<TrashItem>, Option<Warning>),
-    CleanTemp,
+    /// `builds`: build folders are among the ticked ones.
+    CleanTemp { builds: bool },
     /// Run a program's own uninstaller (name, command line).
     Uninstall(String, String),
 }
@@ -71,7 +74,7 @@ impl Pending {
     /// Whether the dialog must be shown even with "Confirm before deleting" off.
     fn forced(&self) -> bool {
         matches!(self, Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w)) if w.danger)
-            || matches!(self, Pending::Uninstall(..))
+            || matches!(self, Pending::Uninstall(..) | Pending::CleanTemp { builds: true })
     }
 }
 
@@ -103,6 +106,21 @@ impl TempRow {
     }
 }
 
+/// A build folder of the last scan.
+struct BuildRow {
+    found: builds::Found,
+    ticked: bool,
+}
+
+/// Where the list of build folders stands.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum BuildsFrom {
+    #[default]
+    NoScan,
+    Looking,
+    Scan,
+}
+
 /// The operation in progress.
 struct OpRun {
     op: Op,
@@ -123,6 +141,9 @@ struct Ctl {
     elevated: bool,
     temp_measuring: bool,
     temp_generation: u64,
+    builds: Vec<BuildRow>,
+    builds_from: BuildsFrom,
+    builds_generation: u64,
     /// Screenshot hook: keep the dialog even with "Confirm before deleting" off, and open it
     /// once after the first measurement (`auto_open`).
     auto_confirm: bool,
@@ -191,8 +212,15 @@ pub fn connect(ui: &AppWindow) {
     s.on_temp_refresh(measure_temp);
     s.on_temp_clean(|| {
         update(|c| {
-            if !c.busy() && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
-                c.pending = Some(Pending::CleanTemp);
+            if !c.busy() && c.anything_ticked() {
+                c.pending = Some(c.clean_request());
+            }
+        })
+    });
+    s.on_build_toggled(|i| {
+        update(|c| {
+            if let Some(r) = c.builds.get_mut(i as usize) {
+                r.ticked = !r.ticked;
             }
         })
     });
@@ -286,7 +314,7 @@ fn measure_temp() {
                     }
                 }
                 if std::mem::take(&mut c.auto_open) && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
-                    c.pending = Some(Pending::CleanTemp);
+                    c.pending = Some(c.clean_request());
                 }
             })
         });
@@ -299,6 +327,48 @@ fn measure_temp() {
 impl Ctl {
     fn busy(&self) -> bool {
         self.op.is_some()
+    }
+
+    fn ticked_builds(&self) -> impl Iterator<Item = &builds::Found> {
+        self.builds.iter().filter(|b| b.ticked).map(|b| &b.found)
+    }
+
+    fn anything_ticked(&self) -> bool {
+        self.temp.iter().any(|r| r.will_clean(self.elevated)) || self.ticked_builds().next().is_some()
+    }
+
+    fn clean_request(&self) -> Pending {
+        Pending::CleanTemp { builds: self.ticked_builds().next().is_some() }
+    }
+}
+
+/// A scan finished (or was cleared with `None`): look for build folders in it on a thread.
+pub fn on_tree(ui: &AppWindow, tree: Option<Arc<lostbyte_core::tree::Tree>>) {
+    let tree = tree.filter(|t| !t.is_empty());
+    let generation = with_ctl(|c| {
+        c.builds_generation += 1;
+        c.builds.clear();
+        c.builds_from = if tree.is_some() { BuildsFrom::Looking } else { BuildsFrom::NoScan };
+        c.builds_generation
+    });
+    refresh_places(ui);
+    let Some(tree) = tree else { return };
+    let spawned = std::thread::Builder::new().name("build-folders".into()).spawn(move || {
+        let mut found = builds::find(&tree);
+        // The scan may be older than the disk.
+        found.retain(|f| f.path.is_dir());
+        let _ = slint::invoke_from_event_loop(move || {
+            with_ctl(|c| {
+                if c.builds_generation == generation {
+                    c.builds = found.into_iter().map(|found| BuildRow { found, ticked: false }).collect();
+                    c.builds_from = BuildsFrom::Scan;
+                }
+            });
+            with_ui(|ui| refresh_places(&ui));
+        });
+    });
+    if spawned.is_err() {
+        with_ctl(|c| c.builds_from = BuildsFrom::Scan);
     }
 }
 
@@ -345,10 +415,11 @@ fn accept() {
                 }
                 Op::TrashMany { items: items.into_iter().map(|it| (it.path, it.size)).collect(), windows_ok }
             }
-            Pending::CleanTemp => {
+            Pending::CleanTemp { .. } => {
                 let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
                 Op::CleanTemp {
-                    size: rows.iter().map(|r| r.removable()).sum(),
+                    size: rows.iter().map(|r| r.removable()).sum::<u64>() + c.ticked_builds().map(|b| b.size).sum::<u64>(),
+                    builds: c.ticked_builds().map(|b| b.path.clone()).collect(),
                     places: rows.iter().filter_map(|r| Some((r.place, r.path.clone()?))).collect(),
                     log: temp::log_path(&crate::shrink_view::journal_path()),
                 }
@@ -416,6 +487,7 @@ fn op_done(done: Done) {
     });
     update(|c| {
         c.op = None;
+        c.builds.retain(|b| !done.gone.contains(&b.found.path));
         let hint = if done.gone.is_empty() { "" } else { RESCAN_HINT };
         c.notice = Some((format!("{} {hint}", done.message).trim_end().to_string(), !done.ok));
         if was_temp {
@@ -449,6 +521,12 @@ fn ensure_poll() {
 /// "1 file", "3 files".
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", format::count(n as u64), if n == 1 { one } else { many })
+}
+
+/// "lostbyte · target": the project's folder and the build folder in it.
+fn build_name(b: &builds::Found) -> String {
+    let project = b.path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned());
+    project.map_or_else(|| b.kind.folder().to_string(), |p| format!("{p} · {}", b.kind.folder()))
 }
 
 /// Fraction done, clamped to 0..=1; 0 when the total is unknown.
@@ -505,20 +583,46 @@ fn refresh_places(ui: &AppWindow) {
             })
             .collect();
         s.set_temp_places(ModelRc::new(VecModel::from(places)));
+        let builds: Vec<TempPlace> = c
+            .builds
+            .iter()
+            .map(|b| TempPlace {
+                name: build_name(&b.found).into(),
+                path: b.found.path.display().to_string().into(),
+                note: b.found.kind.note().into(),
+                size: format::bytes(b.found.size).into(),
+                detail: plural(b.found.files as usize, "file", "files").into(),
+                checked: b.ticked,
+                blocked: false,
+                available: true,
+                warn: false,
+            })
+            .collect();
+        s.set_builds_note(
+            match c.builds_from {
+                BuildsFrom::NoScan => "Scan a drive or folder on Analyze to list them here.",
+                BuildsFrom::Looking => "Looking through the last scan…",
+                BuildsFrom::Scan if builds.is_empty() => "None found in the last scan.",
+                BuildsFrom::Scan => "Sizes are from the last scan. A ticked folder is deleted for good; its tool makes it again when you next need it. Close editors and running builds of the project first.",
+            }
+            .into(),
+        );
+        s.set_build_places(ModelRc::new(VecModel::from(builds)));
         s.set_temp_measuring(c.temp_measuring);
         s.set_elevated(elevated);
         let chosen: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(elevated)).collect();
-        let bytes: u64 = chosen.iter().map(|r| r.removable()).sum();
-        s.set_can_clean_temp(!chosen.is_empty() && !c.temp_measuring);
-        s.set_temp_summary(if chosen.is_empty() {
+        let bytes: u64 = chosen.iter().map(|r| r.removable()).sum::<u64>() + c.ticked_builds().map(|b| b.size).sum::<u64>();
+        let count = chosen.len() + c.ticked_builds().count();
+        s.set_can_clean_temp(count > 0 && !c.temp_measuring);
+        s.set_temp_summary(if count == 0 {
             SharedString::default()
         } else {
             format!("Up to {} can be freed", format::bytes(bytes)).into()
         });
-        s.set_temp_clean_text(if chosen.is_empty() {
+        s.set_temp_clean_text(if count == 0 {
             "Delete temporary files".into()
         } else {
-            format!("Delete from {}", plural(chosen.len(), "location", "locations")).into()
+            format!("Delete from {}", plural(count, "location", "locations")).into()
         });
     });
 }
@@ -574,6 +678,7 @@ fn refresh_status(ui: &AppWindow) {
             _ => None,
         };
         s.set_confirm_warning(warning.as_ref().map(|w| w.text.clone()).unwrap_or_default().into());
+        s.set_confirm_always(c.pending.as_ref().is_some_and(Pending::forced));
         s.set_confirm_danger(warning.as_ref().is_some_and(|w| w.danger));
         s.set_confirm_ack_text(warning.map(|w| w.ack).unwrap_or_default().into());
         s.set_confirm_open(open);
@@ -620,7 +725,37 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
                 "Move to Recycle Bin".into(),
             )
         }
-        Pending::CleanTemp => {
+        Pending::CleanTemp { builds: true } => {
+            let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
+            let builds: Vec<&builds::Found> = c.ticked_builds().collect();
+            let bytes: u64 = rows.iter().map(|r| r.removable()).chain(builds.iter().map(|b| b.size)).sum();
+            const LISTED: usize = 12;
+            let mut detail: Vec<String> = builds
+                .iter()
+                .map(|b| b.path.as_path())
+                .chain(rows.iter().filter_map(|r| r.path.as_deref()))
+                .map(|p| p.display().to_string())
+                .collect();
+            let more = detail.len().saturating_sub(LISTED);
+            detail.truncate(LISTED);
+            if more > 0 {
+                detail.push(format!("and {more} more"));
+            }
+            let title = if rows.is_empty() {
+                format!("Delete {}?", plural(builds.len(), "build folder", "build folders"))
+            } else {
+                format!("Delete {} and temporary files?", plural(builds.len(), "build folder", "build folders"))
+            };
+            let mut body = format!(
+                "LostByte deletes up to {} for good. Nothing goes to the Recycle Bin and this cannot be undone. The projects need to build or install again before they run; files in use are skipped.",
+                format::bytes(bytes)
+            );
+            if !rows.is_empty() {
+                body.push_str(" The temporary-file folders themselves stay, and in the temp folders anything changed in the last 24 hours is kept.");
+            }
+            (title, body, detail.join("\n"), "Delete for good".into())
+        }
+        Pending::CleanTemp { builds: false } => {
             let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
             let bytes: u64 = rows.iter().map(|r| r.removable()).sum();
             (
