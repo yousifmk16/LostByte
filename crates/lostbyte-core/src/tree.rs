@@ -488,8 +488,7 @@ impl Tree {
 
         // 1. Counting sort children per parent into temporary `temp_children`.
         let mut counts = vec![0u32; n];
-        for i in 0..n {
-            let p = flat.parents[i];
+        for (i, &p) in flat.parents.iter().enumerate() {
             if i as NodeId != root && (p as usize) < n && p as usize != i && is_dir(p as usize) {
                 counts[p as usize] += 1;
             }
@@ -502,8 +501,7 @@ impl Tree {
         }
         let mut temp_children = vec![0u32; acc as usize];
         let mut fill = starts.clone();
-        for i in 0..n {
-            let p = flat.parents[i];
+        for (i, &p) in flat.parents.iter().enumerate() {
             if i as NodeId != root && (p as usize) < n && p as usize != i && is_dir(p as usize) {
                 temp_children[fill[p as usize] as usize] = i as NodeId;
                 fill[p as usize] += 1;
