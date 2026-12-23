@@ -1583,7 +1583,11 @@ export component AppWindow inherits Window {
                                     // The selection: one rectangle that glides to the selected row.
                                     property <length> sel-y: max(0, root.selected-row) * Metrics.row-height;
                                     animate sel-y { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-                                    tree-keys := ListKeys { list: 0; }
+                                    tree-keys := ListKeys {
+                                        list: 0;
+                                        view-height: tree-list.visible-height;
+                                        row-height: Metrics.row-height;
+                                    }
                                     if root.selected-row >= 0 && !root.tree-multi: Rectangle {
                                         x: 0;
                                         y: parent.sel-y + tree-list.content-y;
@@ -1827,7 +1831,11 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            big-keys := ListKeys { list: 1; }
+                            big-keys := ListKeys {
+                                list: 1;
+                                view-height: big-list.visible-height;
+                                row-height: Metrics.file-row-height;
+                            }
                             ListScroll {
                                 list: 1;
                                 row-height: Metrics.file-row-height;

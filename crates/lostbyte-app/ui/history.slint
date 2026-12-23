@@ -439,7 +439,11 @@ export component HistoryPage inherits Rectangle {
                         }
                         Divider { y: parent.height - 1px; width: parent.width; }
                     }
-                    history-keys := ListKeys { list: 3; }
+                    history-keys := ListKeys {
+                        list: 3;
+                        view-height: history-list.visible-height;
+                        row-height: Cols.row;
+                    }
                     ListScroll {
                         list: 3;
                         row-height: Cols.row;

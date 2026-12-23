@@ -496,7 +496,11 @@ component ExpandedFilesDrawer inherits VerticalLayout {
     padding-right: 18px;
     padding-bottom: 12px;
     padding-top: 4px;
-    shrink-keys := ListKeys { list: 2; }
+    shrink-keys := ListKeys {
+        list: 2;
+        view-height: PlanView.height;
+        row-height: Theme.row-height;
+    }
     // The rows are part of the page, so it is the page that scrolls.
     files-top := Rectangle {
         height: 0px;

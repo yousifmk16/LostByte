@@ -180,6 +180,26 @@ fn dragging_past_the_edge_scrolls_until_released() {
 }
 
 #[test]
+fn page_keys_move_by_the_rows_in_view() {
+    let p = Page::open();
+    let shown = |height: u32| {
+        p.ui.window().set_size(PhysicalSize::new(1200, height));
+        p.wait(2000);
+        let from = p.click(ON_LIST);
+        p.hold(Key::PageDown);
+        p.wait(1000);
+        let down = lists::selection(HISTORY)[0].key;
+        p.hold(Key::PageUp);
+        p.wait(1000);
+        assert_eq!(lists::selection(HISTORY)[0].key, from, "Page Up goes back as far");
+        down - from
+    };
+    let (small, large) = (shown(600), shown(1000));
+    assert!(small >= 2 && small != 10, "{small} rows in a small window");
+    assert!(large >= small + 5, "{large} rows in a tall window, {small} in a small one");
+}
+
+#[test]
 fn keyboard_selection_stays_in_view() {
     let p = Page::open();
     let first = p.click(ON_LIST);
