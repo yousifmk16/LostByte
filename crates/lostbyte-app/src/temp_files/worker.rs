@@ -217,7 +217,7 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
         if total.deleted == 1 { one } else { many }
     );
     if kept > 0 {
-        message.push_str(&format!(" {} loose in a build folder kept.", format::count(kept)));
+        message.push_str(&format!(" Kept {} in a build folder that Cargo did not make.", format::count(kept)));
     }
     if total.in_use + total.links > 0 {
         message.push_str(&format!(

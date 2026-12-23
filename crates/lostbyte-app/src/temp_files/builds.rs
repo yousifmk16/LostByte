@@ -39,7 +39,7 @@ impl Kind {
 
     pub fn note(self) -> &'static str {
         match self {
-            Kind::Cargo => "Rust build output. The next build takes longer. Loose files you put directly in it are kept.",
+            Kind::Cargo => "Rust build output. The next build takes longer. Files and folders in it that Cargo did not make are kept.",
             Kind::Node => "Installed packages. Your package manager's install command brings them back.",
         }
     }
@@ -137,8 +137,17 @@ pub struct Removed {
     pub freed: u64,
     /// Files and folders in use or locked, left where they are.
     pub in_use: u64,
-    /// Loose files at the top of a `target` that Cargo did not write.
+    /// Files and folders at the top of a `target` that Cargo did not make.
     pub kept: u64,
+}
+
+/// Whether Cargo made this folder at the top of a `target`: one of its fixed names, or a custom
+/// profile or a platform (`x86_64-pc-windows-gnu`), known by what Cargo puts in it.
+fn made_by_cargo(dir: &Path) -> bool {
+    const NAMES: [&str; 5] = ["debug", "release", "doc", "package", "tmp"];
+    const INSIDE: [&str; 3] = [".cargo-lock", ".fingerprint", "CACHEDIR.TAG"];
+    dir.file_name().is_some_and(|n| NAMES.iter().any(|k| n.eq_ignore_ascii_case(k)))
+        || INSIDE.iter().any(|k| dir.join(k).exists())
 }
 
 /// Deletes a build folder for good after checking on disk that it still is one. Links inside
@@ -158,16 +167,17 @@ pub fn remove(path: &Path, cancel: &AtomicBool, freed: &AtomicU64) -> io::Result
         return refuse("no longer looks like a build folder");
     }
     let count = Count::default();
-    let own = |name: &str| kind != Kind::Cargo || kind.inside().iter().any(|n| name.eq_ignore_ascii_case(n));
     // The tool's own marker files go last: a stopped or partly blocked run can be repeated.
     let (mut markers, mut rest) = (Vec::new(), Vec::new());
     for entry in fs::read_dir(path)? {
         let entry = entry?;
-        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir() || t.is_symlink());
-        if is_dir || kind != Kind::Cargo {
-            rest.push(entry.path());
-        } else if own(&entry.file_name().to_string_lossy()) {
-            markers.push(entry.path());
+        let (path, name) = (entry.path(), entry.file_name());
+        if kind != Kind::Cargo {
+            rest.push(path);
+        } else if kind.inside().iter().any(|n| name.eq_ignore_ascii_case(n)) {
+            markers.push(path);
+        } else if entry.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) && made_by_cargo(&path) {
+            rest.push(path);
         } else {
             count.kept.fetch_add(1, Ordering::Relaxed);
         }
@@ -328,6 +338,20 @@ mod tests {
 
     fn run(p: &Path) -> io::Result<Removed> {
         remove(p, &AtomicBool::new(false), &AtomicU64::new(0))
+    }
+
+    #[test]
+    fn keeps_folders_cargo_did_not_make() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path().join("Cargo.toml"));
+        let t = d.path().join("target");
+        put(t.join("CACHEDIR.TAG"));
+        let made = ["release/app.exe", "x86_64-pc-windows-gnu/CACHEDIR.TAG", "dist/.fingerprint/a", "doc/index.html"];
+        let made = made.map(|f| put(t.join(f)));
+        let mine = put(t.join("screenshots/before.png"));
+        let r = run(&t).unwrap();
+        assert_eq!((r.deleted, r.kept, r.in_use), (5, 1, 0));
+        assert!(mine.exists() && made.iter().all(|f| !f.exists()));
     }
 
     #[test]
