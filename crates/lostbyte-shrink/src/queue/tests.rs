@@ -485,6 +485,34 @@ fn jobs_report_their_stages_in_order() {
 }
 
 #[test]
+fn speed_is_the_recent_one_not_the_average() {
+    let t0 = std::time::Instant::now();
+    let at = |s: f64| t0 + Duration::from_secs_f64(s);
+    let mut m = super::runner::SpeedMeter::default();
+    // Real case at a 5% limit: 2 s of media at once (the encoder's queue filling), then a crawl.
+    assert_eq!(m.add(at(0.5), 0.0, 5), None);
+    assert_eq!(m.add(at(1.0), 2.0, 5), None, "too early to say");
+    let mut last = None;
+    for i in 1..=120 {
+        last = m.add(at(1.0 + f64::from(i)), 2.0 + 0.01 * f64::from(i), 5);
+    }
+    assert!((last.unwrap() - 0.01).abs() < 1e-6, "{last:?}");
+    // The limit is removed: the crawl before it is forgotten at once.
+    for i in 1..=5 {
+        last = m.add(at(121.0 + f64::from(i)), 3.2 + f64::from(i), 100);
+    }
+    assert!((last.unwrap() - 1.0).abs() < 1e-6, "{last:?}");
+    // No movement at all in the window: no speed, rather than a wrong one.
+    for i in 1..=65 {
+        last = m.add(at(126.0 + f64::from(i)), 8.2, 100);
+    }
+    assert_eq!(last, None);
+    // A long pause does not count as slowness.
+    assert_eq!(m.add(at(1000.0), 8.3, 100), None);
+    assert!((m.add(at(1004.0), 12.3, 100).unwrap() - 1.0).abs() < 1e-6);
+}
+
+#[test]
 fn video_eta_uses_speed_then_elapsed() {
     use crate::video::Progress;
     let p = |fraction, out_time, speed| Progress { fraction, out_time, speed, done: false };

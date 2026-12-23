@@ -3,7 +3,8 @@
 //!
 //! - Child processes (ffmpeg, ffprobe, qpdf) started through [`spawn`] or [`output`] while a
 //!   limit is in scope ([`scoped`]) join one Windows Job Object per limit, with a hard CPU
-//!   rate cap that [`CpuLimit::set`] changes on the running processes. At 0% their threads
+//!   rate cap that [`CpuLimit::set`] changes on the running processes, and are pinned to as
+//!   many processors as the limit allows, which follows the limit too. At 0% their threads
 //!   are also suspended, and resumed when the limit goes up again.
 //! - In-process work (PNG, JPEG, PDF via lopdf) is paced by the queue between files:
 //!   [`CpuLimit::slots`] says how many files may run at once and [`CpuLimit::rest_after`]
@@ -21,6 +22,10 @@ use std::process::{Child, Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+
+/// SVT-AV1 started for 6 threads runs 2 to 4 times faster on a free PC than one started for
+/// 2, and as fast at a low limit; it takes about 0.6 GB more memory for a 1080p video.
+const MIN_CHILD_THREADS: usize = 6;
 
 /// A CPU limit shared by a run and the UI. Cheap to clone; every clone is the same limit.
 #[derive(Clone)]
@@ -109,7 +114,9 @@ impl CpuLimit {
             if let Some(job) = &children.job {
                 job.set_rate(percent);
             }
+            let processors = self.child_processors();
             for t in &mut children.list {
+                t.process.pin(processors);
                 if percent == 0 {
                     t.process.suspend();
                 } else if old == 0 {
@@ -133,6 +140,7 @@ impl CpuLimit {
                 job.set_rate(100);
             }
             for t in &mut children.list {
+                t.process.pin(0);
                 t.process.resume();
             }
         }
@@ -165,6 +173,23 @@ impl CpuLimit {
             return 0;
         }
         (self.processors().ceil() as usize).clamp(1, self.inner.cores)
+    }
+
+    /// Threads a child process started now should use, or 0 (let it decide) without a limit.
+    /// One per allowed processor, but not fewer than [`MIN_CHILD_THREADS`]: a child cannot
+    /// get more threads later, and with one or two it stays slow after the limit is raised.
+    /// The rate cap and [`Self::child_processors`] hold it to the limit whatever it starts.
+    pub fn child_threads(&self) -> usize {
+        match self.percent() {
+            100 => 0,
+            _ => self.slots().max(MIN_CHILD_THREADS.min(self.inner.cores)),
+        }
+    }
+
+    /// Processors running children are held to (0 = all of them).
+    #[cfg(windows)]
+    fn child_processors(&self) -> usize {
+        if self.inner.released.load(Ordering::Acquire) || self.percent() == 100 { 0 } else { self.slots().max(1) }
     }
 
     /// How long a worker rests after a job that ran for `worked`, so `slots` workers average
@@ -221,6 +246,7 @@ impl CpuLimit {
                 job.assign(child);
             }
             let mut process = windows::Process::new(child);
+            process.pin(self.child_processors());
             if self.is_paused() {
                 process.suspend();
             }

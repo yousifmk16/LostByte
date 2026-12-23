@@ -199,17 +199,12 @@ fn demo_segment_seconds() -> Option<f64> {
 
 /// The plan's jobs as queue jobs, in the same order (queue job id = index in `jobs`).
 /// The action follows the page's group, not the file extension.
-/// Under a partial CPU limit (`1..=99`), gives SVT-AV1 a matching thread budget so it does not
-/// spawn unbounded threads fighting the Windows Job Object cap.
-pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &Options, cpu_percent: u8) -> Vec<PlannedJob> {
+/// The video shrinker gets no thread cap of its own: each encode takes its threads from the
+/// run's live CPU limit when it starts, so raising the limit speeds up the rest of the run.
+pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &Options) -> Vec<PlannedJob> {
     let png: Arc<dyn Shrinker> = Arc::new(opts.png_shrinker());
     let jpeg: Arc<dyn Shrinker> = Arc::new(opts.jpeg_shrinker());
     let pdf: Arc<dyn Shrinker> = Arc::new(PdfShrinker::lossless());
-    let threads = if (1..100).contains(&cpu_percent) {
-        CpuLimit::new(cpu_percent).slots()
-    } else {
-        0
-    };
     let video = Arc::new(VideoShrinker::new(VideoConfig {
         preset: video,
         expert,
@@ -217,7 +212,6 @@ pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &
         allow_lossy_features: true,
         probe_for_estimate: false,
         vmaf_min: opts.vmaf_min(),
-        threads,
         segment_seconds: demo_segment_seconds().unwrap_or(lostbyte_shrink::video::DEFAULT_SEGMENT_SECONDS),
         ..VideoConfig::default()
     }));
@@ -369,14 +363,14 @@ pub(crate) mod tests {
             job(Kind::Pdf, "b.pdf".into(), 100),
             job(Kind::Jpeg, "c.jpg".into(), 100),
         ];
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100);
+        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
         assert_eq!(p.len(), 3);
         assert!(p[1].label.to_lowercase().contains("pdf"), "{}", p[1].label);
         assert!(p[2].lossy, "ratio 0.5 is a re-encode");
         assert!(!p[0].lossy && !p[1].lossy);
         assert_eq!(p[0].estimated_saving, 50);
         let lossless = Options { jpeg: 3, ..Options::default() };
-        let p = planned(&jobs, Preset::KeepQuality, None, &lossless, 100);
+        let p = planned(&jobs, Preset::KeepQuality, None, &lossless);
         assert!(!p[2].lossy, "lossless only never re-encodes");
     }
 
@@ -401,7 +395,7 @@ pub(crate) mod tests {
             ..Options::default()
         };
         let settings = run_settings(&opts, 3, true, Some(&root));
-        let planned_jobs = planned(&jobs, Preset::HevcSlow, opts.expert_video(true), &opts, 100);
+        let planned_jobs = planned(&jobs, Preset::HevcSlow, opts.expert_video(true), &opts);
         assert_eq!(planned_jobs[0].tag, "video");
         let saved = SavedRun::new(&planned_jobs, settings);
         let text = serde_json::to_string(&saved).unwrap();
@@ -440,7 +434,7 @@ pub(crate) mod tests {
         jobs[2].mode = Some(Mode::Encode);
         jobs[3].mode = Some(Mode::Both);
         jobs[4].mode = Some(Mode::Both);
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100);
+        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
         assert!(p[0].lossy && !p[1].lossy);
         assert_eq!(p[2].label, "pdf (images)");
         assert!(p[2].lossy && !p[3].lossy && p[4].lossy && p[4].action.is_video());
@@ -470,7 +464,7 @@ pub(crate) mod tests {
         cpu.set(5);
         assert_eq!(o.cpu.percent(), 5, "the queue shares the page's limit");
         let jobs = vec![job(Kind::Video, "a.mp4".into(), 100)];
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100);
+        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
         let Action::Video(v) = &p[0].action else {
             panic!("video job expected");
         };
@@ -491,7 +485,7 @@ pub(crate) mod tests {
             job(Kind::Png, bad.clone(), 100_000),
         ];
         let q = Queue::start(
-            planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100),
+            planned(&jobs, Preset::KeepQuality, None, &Options::default()),
             test_options(&dir),
         )
         .unwrap();

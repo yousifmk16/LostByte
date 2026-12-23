@@ -41,6 +41,9 @@ windows-sys = { version = "0.61", features = [
     # Temporary files: known folders (Windows, Recent)
     "Win32_UI_Shell",
     "Win32_System_Com",
+    # Shrink: files dropped from Explorer onto the elevated window
+    "Win32_System_Ole",
+    "Win32_UI_WindowsAndMessaging",
     # Shrink "stop at" and History run times: local time with daylight saving
     "Win32_System_Time",
     # Scan picker: drive letters present now (USB plugged in or removed)
