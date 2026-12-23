@@ -1782,7 +1782,7 @@ component PlanSkeleton inherits HorizontalLayout {
         }
     }
     Card {
-        width: clamp(root.width * 0.25, 390px, 480px);
+        width: clamp(root.width * 0.25, root.width < 1200px ? 340px : 390px, 480px);
         VerticalLayout {
             padding: 20px;
             spacing: 16px;
@@ -2002,7 +2002,7 @@ export component ShrinkPage inherits Rectangle {
                     }
                 }
                 VerticalLayout {
-                    width: clamp(root.width * 0.25, 390px, 480px);
+                    width: clamp(root.width * 0.25, root.width < 1200px ? 340px : 390px, 480px);
                     spacing: 16px;
                     Enter { height: pac.preferred-height; pac := PlanActionCard { } }
                     Enter {
