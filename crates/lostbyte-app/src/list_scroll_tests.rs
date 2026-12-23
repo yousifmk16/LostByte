@@ -195,8 +195,8 @@ fn arrow_keys_go_through_the_search_results() {
     };
     let press = |key: Key, times: usize| {
         for _ in 0..times {
-            p.hold(key.clone());
-            p.let_go(key.clone());
+            p.hold(key);
+            p.let_go(key);
         }
         p.wait(200);
     };
