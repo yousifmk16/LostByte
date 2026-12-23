@@ -130,6 +130,13 @@ impl FileList for TreeList {
         }
     }
 
+    fn sideways(&self, row: usize, right: bool) -> Option<usize> {
+        let model = self.app.borrow().model.clone();
+        let to = model.sideways(row, right)?;
+        crate::settle_rows(&self.app);
+        Some(to)
+    }
+
     fn browse_all(&self) -> bool {
         false
     }

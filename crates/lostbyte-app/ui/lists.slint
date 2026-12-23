@@ -51,7 +51,8 @@ export global ListSel {
     callback activated(int, int);
     // list, row, where in the window
     callback menu(int, int, length, length);
-    // list, key name ("up", "down", "home", "end", "esc", "space", "enter", "delete", "a"), Ctrl, Shift; true when handled
+    // list, key name ("up", "down", "left", "right", "home", "end", "esc", "space",
+    // "enter", "delete", "a"), Ctrl, Shift; true when handled
     callback key(int, string, bool, bool) -> bool;
     // Page Up and Page Down: list, down, Shift, height of the part that shows rows, height of a
     // plain row.
@@ -220,6 +221,8 @@ export component ListKeys inherits FocusScope {
     function name(t: string) -> string {
         if (t == Key.UpArrow) { return "up"; }
         if (t == Key.DownArrow) { return "down"; }
+        if (t == Key.LeftArrow) { return "left"; }
+        if (t == Key.RightArrow) { return "right"; }
         if (t == Key.Home) { return "home"; }
         if (t == Key.End) { return "end"; }
         if (t == Key.Escape) { return "esc"; }

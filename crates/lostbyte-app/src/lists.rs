@@ -58,6 +58,10 @@ pub trait FileList {
     fn show(&self, sel: &Selection<u64>);
     /// A plain click (no Ctrl or Shift) or Enter on a row: the list's own action.
     fn clicked(&self, _row: usize) {}
+    /// ← or → on a row, in a list with folders: opens or closes it, and tells which row to go to.
+    fn sideways(&self, _row: usize, _right: bool) -> Option<usize> {
+        None
+    }
     /// Top and height of a row in the list, where a plain row is `h` tall.
     fn row_span(&self, row: usize, h: f32) -> (f32, f32) {
         (row as f32 * h, h)
@@ -361,6 +365,13 @@ fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     match name.as_str() {
         "up" => step(-1),
         "down" => step(1),
+        "left" | "right" if !ctrl && !shift => {
+            let Some(row) = sel_of(id).focus_index(&l.keys()) else { return false };
+            let Some(to) = l.sideways(row, name == "right") else { return false };
+            change(id, |s, keys| s.click(keys, to));
+            reveal(id, to);
+            true
+        }
         "home" => step(i64::MIN / 2),
         "end" => step(i64::MAX / 2),
         "a" if ctrl => {
