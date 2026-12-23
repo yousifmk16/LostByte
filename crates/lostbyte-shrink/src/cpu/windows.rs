@@ -14,7 +14,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation, JobObjectCpuRateControlInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenThread, ResumeThread, SuspendThread, THREAD_SUSPEND_RESUME};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessAffinityMask, OpenThread, ResumeThread, SetProcessAffinityMask, SuspendThread, THREAD_SUSPEND_RESUME,
+};
 
 /// An unnamed Job Object holding the limited child processes.
 pub struct Job(HANDLE);
@@ -136,6 +138,22 @@ impl Process {
         };
         let handle = if ok != 0 { dup } else { std::ptr::null_mut() };
         Process { pid: child.id(), handle, suspended: Vec::new() }
+    }
+
+    /// Holds the process to `processors` logical processors (0 = as many as we may use).
+    /// Works on a running process, both down and up. Best effort.
+    pub fn pin(&self, processors: usize) {
+        if self.handle.is_null() {
+            return;
+        }
+        let (mut ours, mut system) = (0usize, 0usize);
+        // SAFETY: the pseudo-handle and our duplicated handle are valid; the out pointers are
+        // to live locals.
+        unsafe {
+            if GetProcessAffinityMask(GetCurrentProcess(), &mut ours, &mut system) != 0 && ours != 0 {
+                SetProcessAffinityMask(self.handle, crate::video::encode::affinity_mask(ours, processors));
+            }
+        }
     }
 
     /// Suspends every thread of the process. Two passes, so a thread started while the

@@ -684,7 +684,7 @@ pub fn segment_encoder_args(info: &ProbeInfo, opts: &PlanOptions) -> Result<Vec<
 }
 
 /// Builds segment ffmpeg arguments using a previously saved thread-neutral `encoder_args` list,
-/// injecting the live `threads` cap (including `:lp=<threads>` for SVT-AV1 when present).
+/// injecting the live `threads` cap (including `:lp=<level>` for SVT-AV1 when present).
 pub fn segment_args_with_encoder(
     input: &Path,
     output: &Path,
@@ -719,13 +719,13 @@ pub fn segment_args_with_encoder(
             if has_lp {
                 let updated: Vec<String> = val
                     .split(':')
-                    .map(|kv| if kv.starts_with("lp=") { format!("lp={threads}") } else { kv.to_string() })
+                    .map(|kv| if kv.starts_with("lp=") { format!("lp={}", svt_lp(threads)) } else { kv.to_string() })
                     .collect();
                 a.push(updated.join(":").into());
             } else if val.is_empty() {
-                a.push(format!("lp={threads}").into());
+                a.push(format!("lp={}", svt_lp(threads)).into());
             } else {
-                a.push(format!("{val}:lp={threads}").into());
+                a.push(format!("{val}:lp={}", svt_lp(threads)).into());
             }
             i += 2;
             continue;
