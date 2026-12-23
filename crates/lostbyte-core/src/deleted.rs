@@ -284,7 +284,7 @@ mod tests {
         if short == dir {
             eprintln!("this drive makes no short names: not tested");
         }
-        assert_eq!(missing(&tree, &[short.clone()]).len(), 1, "{short:?}");
+        assert_eq!(missing(&tree, std::slice::from_ref(&short)).len(), 1, "{short:?}");
         assert_eq!(missing(&tree, &[short.join("a")]).len(), 1, "{short:?}");
     }
 
