@@ -678,6 +678,12 @@ export component AppWindow inherits Window {
     callback search-edited(string);
     callback search-chosen(int);
 
+    // The tree gets the keyboard, once what has it now has closed.
+    function keys-to-tree() {
+        ListSel.keys-list = 0;
+        ListSel.keys-back += 1;
+    }
+
     public function open-places() {
         if (root.scanning) { return; }
         root.places-opened();
@@ -795,6 +801,7 @@ export component AppWindow inherits Window {
                         if (root.search-results.length > 0) {
                             root.search-chosen(root.search-current);
                             search-popup.close();
+                            root.keys-to-tree();
                         }
                     }
                     // The text box keeps the keyboard, so typing goes on after moving.
@@ -841,6 +848,7 @@ export component AppWindow inherits Window {
                             clicked => {
                                 root.search-chosen(i);
                                 search-popup.close();
+                                root.keys-to-tree();
                             }
                         }
                     }

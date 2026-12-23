@@ -190,6 +190,27 @@ fn the_list_has_the_keyboard_again_after_the_dialog() {
 }
 
 #[test]
+fn the_arrow_keys_go_on_from_a_search_result() {
+    let s = Scanned::open();
+    let found = {
+        let a = s.app.borrow();
+        let tree = a.tree.clone().unwrap();
+        crate::finder::search(&tree, "one 05", 10, false)
+    };
+    let tree = s.app.borrow().tree.clone().unwrap();
+    s.app.borrow_mut().found = found.clone();
+    crate::show_found(&s.page.ui, &s.app, &tree, &found);
+    s.page.ui.invoke_open_search();
+    s.page.wait(300);
+    for k in [Key::Return, Key::DownArrow] {
+        s.page.hold(k.clone());
+        s.page.let_go(k);
+        s.page.wait(500);
+    }
+    assert_eq!(s.selected(TREE), ["one/one 06.bin"]);
+}
+
+#[test]
 fn several_files_and_a_folder() {
     let s = Scanned::open();
     s.toggle("three");
