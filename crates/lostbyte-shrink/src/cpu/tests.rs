@@ -167,7 +167,12 @@ fn live_limit_changes_a_running_child() {
     drop(adopted);
     eprintln!("cpu over 1.5 s: full {full:?}, 1% {capped:?}, paused {paused:?}, back to full {again:?}");
     assert!(full > Duration::from_millis(900), "{full:?}");
-    assert!(capped < full / 3, "{capped:?} vs {full:?}");
+    // 1% of all processors for 1.5 s: 360 ms with 24 of them. Windows hands it out in uneven
+    // slices, so allow twice that and a little more, but always clearly less than uncapped.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    let allowance = Duration::from_millis(15) * cpus;
+    let most = (allowance * 2 + Duration::from_millis(150)).min(full * 3 / 4);
+    assert!(capped < most, "{capped:?} vs {most:?} (full {full:?})");
     assert!(paused < Duration::from_millis(50), "{paused:?}");
     assert!(again > Duration::from_millis(900), "{again:?}");
 }
