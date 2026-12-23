@@ -584,6 +584,8 @@ export component AppWindow inherits Window {
     in property <string> status: "Pick a folder or drive and press Scan.";
     in property <string> volume-text;
     in property <string> scanned-text;
+    // Too narrow for everything in Analyze's top bar.
+    property <bool> tight: root.width < 1280px;
     in property <[CapSeg]> capacity;
 
     in property <[TreeRow]> rows;
@@ -1334,6 +1336,11 @@ export component AppWindow inherits Window {
                     Card {
                         height: 58px;
                         HorizontalLayout {
+                            // Placed by hand, so that `tight` does not depend on itself.
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
                             padding-left: 12px;
                             padding-right: 12px;
                             padding-top: 11px;
@@ -1416,8 +1423,9 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                         color: Theme.text;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                     }
-                                    Text {
+                                    if !root.tight: Text {
                                         text: root.scanned-text;
                                         font-size: Theme.font-body - 1px;
                                         color: Theme.text-muted;
@@ -1453,7 +1461,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             search-btn := Rectangle {
-                                width: 230px;
+                                width: root.tight ? 130px : 230px;
                                 border-radius: 9px;
                                 border-width: 1px;
                                 border-color: sb.has-hover && root.has-tree ? Theme.line-strong.mix(Theme.text, 0.8) : Theme.control-border;
@@ -1477,7 +1485,7 @@ export component AppWindow inherits Window {
                                         Glyph { commands: "M16 10.5 A5.5 5.5 0 1 1 5 10.5 A5.5 5.5 0 1 1 16 10.5 Z M14.6 14.6 L20 20"; }
                                     }
                                     Text { text: "Search"; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; horizontal-stretch: 1; }
-                                    VerticalLayout {
+                                    if !root.tight: VerticalLayout {
                                         alignment: center;
                                         Rectangle {
                                             width: kbd.preferred-width + 12px;
