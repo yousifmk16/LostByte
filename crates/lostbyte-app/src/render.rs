@@ -107,17 +107,17 @@ pub fn layout_framed_with_vis(
         if node.hidden {
             return (Vec::new(), Vec::new());
         }
-        if let Some(v) = vis.filter(|v| v.len() == tree.len() && v[focus as usize] > 0) {
+        if let Some(v) = vis.filter(|v| v.len() == tree.dir_count() && treemap::node_visible_size(tree, v, focus) > 0) {
             Some(v)
         } else {
             owned_vis = treemap::visible_sizes(tree, focus);
-            if owned_vis[focus as usize] == 0 {
+            if treemap::node_visible_size(tree, &owned_vis, focus) == 0 {
                 return (Vec::new(), Vec::new());
             }
             Some(&owned_vis)
         }
     };
-    let size_of = |id: NodeId| active_vis.map_or_else(|| tree.node(id).size, |v| v[id as usize]);
+    let size_of = |id: NodeId| active_vis.map_or_else(|| tree.node(id).size, |v| treemap::node_visible_size(tree, v, id));
     let mut children: Vec<NodeId> = tree
         .shown_children(focus, show_hidden)
         .filter(|&c| size_of(c) > 0)
@@ -754,5 +754,94 @@ mod tests {
         let users = blocks.iter().find(|b| b.node == users_id).unwrap();
         let games = blocks.iter().find(|b| b.node == games_id).unwrap();
         assert!((users.rect.w * users.rect.h - games.rect.w * games.rect.h).abs() < 2.0);
+    }
+
+    #[test]
+    fn combined_two_drive_tree_zooms_into_second_drive_without_hidden() {
+        let e = |name: &str, parent, size, is_dir, hidden| RawEntry {
+            name: name.into(),
+            parent,
+            size,
+            is_dir,
+            hidden,
+            modified: 0,
+        };
+        // Larger D:\ drive so its node count pushes C:\'s children past tree.dir_count().
+        let mut d_entries = vec![e("D:\\", NO_PARENT, 0, true, false)];
+        for i in 0..25u64 {
+            d_entries.push(e(&format!("d_{i}.bin"), 0, 1000, false, false));
+        }
+        let d_tree = Tree::build(d_entries, 0);
+
+        // Smaller C:\ drive with hidden folder/file, visible siblings, and a visible subfolder inside a hidden folder.
+        let c_tree = Tree::build(
+            vec![
+                e("C:\\", NO_PARENT, 0, true, false),         // 0
+                e("Alpha", 0, 0, true, false),                // 1
+                e("Beta", 0, 0, true, false),                 // 2
+                e("HiddenRoot", 0, 0, true, true),            // 3 (hidden folder)
+                e("pagefile.sys", 0, 5000, false, true),      // 4 (hidden file)
+                e("a.txt", 1, 200, false, false),             // 5
+                e("b.txt", 2, 200, false, false),             // 6
+                e("NestedVis", 3, 0, true, false),            // 7 (visible inside hidden)
+                e("nested.dat", 7, 300, false, false),        // 8
+                e("DeepVis", 1, 0, true, false),              // 9
+                e("deep.bin", 9, 200, false, false),          // 10
+            ],
+            0,
+        );
+
+        let tree = Tree::combine("C:\\; D:\\", vec![c_tree, d_tree]);
+        let c_root = tree.children(tree.root()).find(|&c| tree.name(c) == "C:\\").unwrap();
+        let c_first_child = tree.children(c_root).start;
+        assert!(
+            c_first_child as usize >= tree.dir_count(),
+            "expected c_first_child ({c_first_child}) >= dir_count ({}) to reproduce OOB crash",
+            tree.dir_count()
+        );
+
+        let vis = treemap::visible_sizes(&tree, tree.root());
+        let kinds = crate::filetype::folder_kinds(&tree);
+        let bounds = treemap::Rect { x: 0.0, y: 0.0, w: 600.0, h: 300.0 };
+        let style = Style {
+            header: 20.0,
+            show_hidden: false,
+            ..Style::default()
+        };
+
+        // 1. Root with precomputed vis.
+        let (root_blocks, _) = layout_framed_with_vis(&tree, tree.root(), bounds, 20.0, false, Some(&vis));
+        assert!(!root_blocks.is_empty());
+
+        // 2. Second drive (C:\) with precomputed vis AND with None.
+        let (c_blocks_vis, _) = layout_framed_with_vis(&tree, c_root, bounds, 20.0, false, Some(&vis));
+        let (c_blocks_none, _) = layout_framed_with_vis(&tree, c_root, bounds, 20.0, false, None);
+        assert!(!c_blocks_vis.is_empty());
+        assert_eq!(c_blocks_vis.len(), c_blocks_none.len());
+        let (_buf, _rblocks, _) = render_with_vis(&tree, &kinds, c_root, 600, 300, &style, Some(&vis));
+
+        // Hidden items must be excluded.
+        assert!(!c_blocks_vis.iter().any(|b| tree.name(b.node) == "HiddenRoot"));
+        assert!(!c_blocks_vis.iter().any(|b| tree.name(b.node) == "pagefile.sys"));
+
+        // Visible proportions: Alpha (a.txt 200 + DeepVis 200 = 400) vs Beta (b.txt 200) -> 2:1 area ratio.
+        let alpha = c_blocks_vis.iter().find(|b| tree.name(b.node) == "Alpha").unwrap();
+        let beta = c_blocks_vis.iter().find(|b| tree.name(b.node) == "Beta").unwrap();
+        let alpha_area = alpha.rect.w * alpha.rect.h;
+        let beta_area = beta.rect.w * beta.rect.h;
+        let ratio = alpha_area / beta_area;
+        assert!((ratio - 2.0).abs() < 0.05, "expected Alpha:Beta ratio ~2.0, got {ratio:.3}");
+
+        // 3. Deep visible subfolder inside C:\ whose NodeId >= dir_count().
+        let deep_vis = (0..tree.len() as NodeId).find(|&i| tree.name(i) == "DeepVis").unwrap();
+        assert!(deep_vis as usize >= tree.dir_count());
+        let (deep_blocks, _) = layout_framed_with_vis(&tree, deep_vis, bounds, 20.0, false, Some(&vis));
+        assert!(deep_blocks.iter().any(|b| tree.name(b.node) == "deep.bin"));
+
+        // 4. Non-hidden subfolder inside hidden ancestor -> fallback computes visible_sizes(tree, focus).
+        let nested_vis = (0..tree.len() as NodeId).find(|&i| tree.name(i) == "NestedVis").unwrap();
+        assert_eq!(treemap::node_visible_size(&tree, &vis, nested_vis), 0);
+        let (nested_blocks, _) = layout_framed_with_vis(&tree, nested_vis, bounds, 20.0, false, Some(&vis));
+        assert!(nested_blocks.iter().any(|b| tree.name(b.node) == "nested.dat"));
     }
 }

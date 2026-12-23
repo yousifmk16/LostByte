@@ -393,19 +393,36 @@ pub fn check_basic(info: &ProbeInfo) -> Result<(), String> {
     Ok(())
 }
 
+/// Returns `Some(reason)` when the video is already too compact for AV1 re-encoding,
+/// accounting for higher frame rates (>= 48 fps) that need more bits per pixel.
+pub fn compact_reason_for_av1(info: &ProbeInfo) -> Option<String> {
+    let v = info.video()?;
+    if v.codec == "av1" {
+        return Some("already AV1".into());
+    }
+    let bpp = info.bits_per_pixel();
+    if bpp <= 0.0 {
+        return None;
+    }
+    let (min_any, min_modern) = if v.fps >= 48.0 {
+        (0.065, 0.12)
+    } else {
+        (MIN_BPP_ANY, MIN_BPP_EFFICIENT_CODEC)
+    };
+    if bpp < min_any {
+        return Some(format!("already compact ({bpp:.3} bits/pixel)"));
+    }
+    if is_modern_codec(&v.codec) && bpp < min_modern {
+        return Some(format!("already {} at a low bitrate ({bpp:.3} bits/pixel)", v.codec));
+    }
+    None
+}
+
 /// Returns `Err(reason)` when the file should be skipped as not worth re-encoding to AV1.
 pub fn check_worth_it(info: &ProbeInfo) -> Result<(), String> {
     check_basic(info)?;
-    let v = info.video().expect("checked by check_basic");
-    if v.codec == "av1" {
-        return Err("already AV1".into());
-    }
-    let bpp = info.bits_per_pixel();
-    if bpp > 0.0 && bpp < MIN_BPP_ANY {
-        return Err(format!("already compact ({bpp:.3} bits/pixel)"));
-    }
-    if is_modern_codec(&v.codec) && bpp > 0.0 && bpp < MIN_BPP_EFFICIENT_CODEC {
-        return Err(format!("already {} at a low bitrate ({bpp:.3} bits/pixel)", v.codec));
+    if let Some(reason) = compact_reason_for_av1(info) {
+        return Err(reason);
     }
     Ok(())
 }

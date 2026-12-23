@@ -61,6 +61,24 @@ export global Prefs {
     callback explorer-menu-toggled(bool);
 }
 
+export global UpdateState {
+    in property <string> current-version: "0.1.0";
+    in property <bool> banner-visible;
+    in property <string> banner-text;
+    in property <string> banner-detail;
+    in property <bool> busy;
+    in property <bool> staged;
+    in property <bool> apply-after-run;
+    in property <bool> can-stop-resume;
+    in property <string> status-text: "Checks GitHub Releases safely.";
+    in property <string> action-label: "Check for updates";
+    callback check();
+    callback primary-action();
+    callback toggle-after-run();
+    callback stop-and-update();
+    callback dismiss();
+}
+
 export component Slider inherits Rectangle {
     in-out property <float> value;
     in property <float> minimum: 0;
@@ -755,6 +773,16 @@ export component SettingsPage inherits Rectangle {
                                         Prefs.shrink-expert = v;
                                         Prefs.changed();
                                     }
+                                }
+                            }
+                            Divider { }
+                            Row {
+                                title: "Updates";
+                                hint: UpdateState.status-text;
+                                ThemedButton {
+                                    text: UpdateState.action-label;
+                                    enabled: !UpdateState.busy;
+                                    clicked => { UpdateState.primary-action(); }
                                 }
                             }
                             Divider { }

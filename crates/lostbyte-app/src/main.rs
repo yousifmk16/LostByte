@@ -21,6 +21,7 @@ mod settings;
 mod shell_menu;
 mod shrink_view;
 mod size_guard;
+mod updater;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -228,6 +229,8 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    let auto_resume = args.iter().any(|a| a == "--auto-resume");
+    shrink_view::set_auto_resume(auto_resume);
     let shrink_path = shell_menu::shrink_arg(&args);
     let arg_path = shrink_path.clone().or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned());
     let start_path = arg_path
@@ -281,6 +284,7 @@ fn main() -> Result<(), slint::PlatformError> {
     connect(&ui, &app);
     connect_settings(&ui, &app, &view);
     shrink_view::connect(&ui);
+    updater::connect(&ui);
     temp_files_view::connect(&ui);
     analyze_actions::connect(&ui, &app, &view);
     shell_menu::connect(&ui);

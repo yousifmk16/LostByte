@@ -4,7 +4,7 @@
 //! the swaps themselves stay in the journal, which is what crash recovery trusts.
 
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub const SAVED_RUN: &str = "saved-run.json";
 pub const RUN_LOG: &str = "runs.jsonl";
 /// Folder of video segments being kept between sessions, next to the journal.
 pub const WORK_DIR: &str = "work";
+/// Exclusive OS lock held while a shrink queue is actively running.
+pub const RUN_LOCK: &str = "run.lock";
 
 const VERSION: u32 = 1;
 
@@ -39,6 +41,59 @@ pub fn run_log_path(journal: &Path) -> PathBuf {
 /// Where video segments of the journal at `journal` are kept.
 pub fn work_root(journal: &Path) -> PathBuf {
     beside(journal, WORK_DIR)
+}
+
+/// Where the active-run OS lock file of `journal` lives.
+pub fn run_lock_path(journal: &Path) -> PathBuf {
+    beside(journal, RUN_LOCK)
+}
+
+/// Exclusive OS lock held for the lifetime of an active shrink run so a second
+/// LostByte instance never settles, rewrites, or deletes files belonging to it.
+pub struct RunLock {
+    _file: fs::File,
+}
+
+impl RunLock {
+    /// Tries to acquire the exclusive active-run lock next to `journal`.
+    /// Returns `Ok(None)` if another handle currently holds the lock.
+    pub fn try_acquire(journal: &Path) -> io::Result<Option<RunLock>> {
+        let path = run_lock_path(journal);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut file = fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&path)?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = file.seek(io::SeekFrom::Start(0));
+                let _ = writeln!(file, "{}", std::process::id());
+                let _ = file.flush();
+                Ok(Some(RunLock { _file: file }))
+            }
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        }
+    }
+}
+
+/// Returns `true` if another active shrink queue currently holds `run.lock`.
+pub fn is_run_locked(journal: &Path) -> bool {
+    if !run_lock_path(journal).exists() {
+        return false;
+    }
+    match RunLock::try_acquire(journal) {
+        Ok(None) => true,
+        Ok(Some(_lock)) => false,
+        Err(_) => false,
+    }
+}
+
+fn locked_err() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "another LostByte instance is currently shrinking files",
+    )
 }
 
 /// One file of a saved run.
@@ -299,6 +354,9 @@ pub fn run_log(path: &Path) -> io::Result<Vec<LoggedSession>> {
 /// interrupted session logged. `Ok(None)` when there is none, or when nothing is left to do
 /// (then the file is removed). A damaged file is renamed `saved-run.corrupt.json`.
 pub fn load_saved_run(journal: &Path) -> io::Result<Option<SavedRun>> {
+    if is_run_locked(journal) {
+        return Err(locked_err());
+    }
     let path = saved_run_path(journal);
     let mut run = match SavedRun::load(&path) {
         Ok(Some(r)) => r,
@@ -329,6 +387,9 @@ pub fn load_saved_run(journal: &Path) -> io::Result<Option<SavedRun>> {
 
 /// Drops the saved run of `journal` and the video segments kept for it.
 pub fn discard_saved_run(journal: &Path) -> io::Result<()> {
+    if is_run_locked(journal) {
+        return Err(locked_err());
+    }
     let _ = fs::remove_dir_all(work_root(journal));
     match fs::remove_file(saved_run_path(journal)) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -430,5 +491,56 @@ mod tests {
         let loaded = load_saved_run(&journal).unwrap().unwrap();
         assert!(matches!(loaded.jobs[0].state, SavedState::Done { saved: 600, swap: Some(1), .. }));
         assert!(!work.exists(), "settled job work dir must be cleaned up");
+    }
+
+    #[test]
+    fn run_lock_blocks_load_and_discard_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.jsonl");
+        let file = dir.path().join("clip.mp4");
+        let work = crate::video::segments::work_dir(&work_root(&journal), &file);
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("seg-0000.mp4"), b"abc").unwrap();
+
+        let mut run = SavedRun {
+            version: 1,
+            id: 42,
+            saved_at: 100,
+            settings: serde_json::Value::Null,
+            jobs: vec![SavedJob {
+                path: file,
+                size: 1000,
+                label: "video".into(),
+                lossy: true,
+                estimated_ratio: 0.5,
+                estimated_saving: 500,
+                tag: "video".into(),
+                state: SavedState::Pending,
+                segments: Some((1, 2)),
+            }],
+            sessions: vec![RunSession {
+                started: 100,
+                stopped: None,
+                end: None,
+                files_done: 0,
+                bytes_saved: 0,
+            }],
+        };
+        let saved_path = saved_run_path(&journal);
+        run.save(&saved_path).unwrap();
+        let before = fs::read_to_string(&saved_path).unwrap();
+
+        let lock = RunLock::try_acquire(&journal).unwrap().expect("first lock succeeds");
+        assert!(is_run_locked(&journal));
+        assert!(RunLock::try_acquire(&journal).unwrap().is_none());
+        assert_eq!(load_saved_run(&journal).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(discard_saved_run(&journal).unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read_to_string(&saved_path).unwrap(), before);
+        assert!(work.join("seg-0000.mp4").exists());
+
+        drop(lock);
+        assert!(!is_run_locked(&journal));
+        let loaded = load_saved_run(&journal).unwrap().unwrap();
+        assert_eq!(loaded.files_left(), 1);
     }
 }

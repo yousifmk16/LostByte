@@ -288,6 +288,97 @@ impl std::fmt::Display for EncodeError {
     }
 }
 
+/// Total CPU time (kernel + user) used by `child` in 100 ns ticks, for stall detection.
+fn child_cpu_ticks(child: &std::process::Child) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        let ft = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let mut create = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `child` holds a valid process handle and all out pointers reference live locals.
+        let ok = unsafe {
+            GetProcessTimes(child.as_raw_handle(), &mut create, &mut exit, &mut kernel, &mut user)
+        };
+        (ok != 0).then(|| ft(kernel).saturating_add(ft(user)))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = child;
+        None
+    }
+}
+
+/// If a 100 ms poll loop tick jumps by at least this much, assume the PC slept/hibernated.
+const SLEEP_JUMP: Duration = Duration::from_secs(15);
+
+/// Activity-aware, sleep-safe stall detector for a running `ffmpeg` child process.
+struct StallWatch {
+    last_activity: Instant,
+    last_progress_or_io: Instant,
+    last_tick: Instant,
+    last_cpu_ticks: Option<u64>,
+    last_out_bytes: Option<u64>,
+}
+
+impl StallWatch {
+    fn new(now: Instant) -> Self {
+        StallWatch {
+            last_activity: now,
+            last_progress_or_io: now,
+            last_tick: now,
+            last_cpu_ticks: None,
+            last_out_bytes: None,
+        }
+    }
+
+    fn note_progress(&mut self, now: Instant) {
+        self.last_activity = now;
+        self.last_progress_or_io = now;
+        self.last_tick = now;
+    }
+
+    fn poll(
+        &mut self,
+        now: Instant,
+        paused: bool,
+        cpu_ticks: Option<u64>,
+        out_bytes: Option<u64>,
+        idle_limit: Duration,
+        spin_limit: Duration,
+    ) -> Option<Duration> {
+        if paused || now.saturating_duration_since(self.last_tick) >= SLEEP_JUMP {
+            self.last_activity = now;
+            self.last_progress_or_io = now;
+        }
+        self.last_tick = now;
+        if let Some(cur) = out_bytes {
+            if self.last_out_bytes.is_some_and(|prev| cur > prev) {
+                self.last_activity = now;
+                self.last_progress_or_io = now;
+            }
+            self.last_out_bytes = Some(cur);
+        }
+        if let Some(cur) = cpu_ticks {
+            if self.last_cpu_ticks.is_some_and(|prev| cur > prev) {
+                self.last_activity = now;
+            }
+            self.last_cpu_ticks = Some(cur);
+        }
+        if now.saturating_duration_since(self.last_activity) >= idle_limit {
+            return Some(idle_limit);
+        }
+        if now.saturating_duration_since(self.last_progress_or_io) >= spin_limit {
+            return Some(spin_limit);
+        }
+        None
+    }
+}
+
 /// Runs `ffmpeg args` (which must include `-progress pipe:1`), reporting progress and
 /// killing the child when `cancel` is set or ffmpeg stalls for `stall_timeout`.
 pub fn run_ffmpeg(
@@ -327,7 +418,9 @@ pub fn run_ffmpeg(
         String::from_utf8_lossy(&buf).into_owned()
     });
 
-    let mut last_activity = Instant::now();
+    let out_path = args.last().map(Path::new);
+    let mut watch = StallWatch::new(Instant::now());
+    let mut last_probe = Instant::now();
     let outcome = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -335,7 +428,7 @@ pub fn run_ffmpeg(
         }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(p) => {
-                last_activity = Instant::now();
+                watch.note_progress(Instant::now());
                 on_progress(p);
                 continue;
             }
@@ -355,15 +448,25 @@ pub fn run_ffmpeg(
             Ok(None) => {
                 // Paused (0%) is not a stall, and a process held to a sliver of the CPU
                 // reports progress less often.
-                let slowdown = limit.as_ref().map_or(1, |l| {
-                    if l.is_paused() {
-                        last_activity = Instant::now();
-                    }
-                    l.slowdown()
-                });
-                if last_activity.elapsed() >= stall_timeout * slowdown {
+                let (paused, slowdown) = limit.as_ref().map_or((false, 1), |l| (l.is_paused(), l.slowdown()));
+                let now = Instant::now();
+                let (cpu_ticks, out_bytes) = if !paused && now.saturating_duration_since(last_probe) >= Duration::from_secs(1) {
+                    last_probe = now;
+                    (
+                        child_cpu_ticks(&child),
+                        out_path.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()),
+                    )
+                } else {
+                    (None, None)
+                };
+                let idle_limit = stall_timeout.saturating_mul(slowdown);
+                let spin_limit = stall_timeout
+                    .saturating_mul(6)
+                    .saturating_mul(slowdown)
+                    .max(Duration::from_secs(1800));
+                if let Some(d) = watch.poll(now, paused, cpu_ticks, out_bytes, idle_limit, spin_limit) {
                     let _ = child.kill();
-                    break Err(EncodeError::Stalled(stall_timeout));
+                    break Err(EncodeError::Stalled(d));
                 }
                 if matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)) {
                     std::thread::sleep(Duration::from_millis(50));
@@ -671,5 +774,59 @@ mod tests {
     #[test]
     fn last_lines_tail() {
         assert_eq!(last_lines("a\n\nb\nc\n", 2), "b | c");
+    }
+
+    #[test]
+    fn stall_watch_resets_on_cpu_activity_and_output_growth() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(10);
+        let spin = Duration::from_secs(60);
+        let mut w = StallWatch::new(t0);
+        assert_eq!(w.poll(t0 + Duration::from_secs(5), false, Some(100), Some(1000), idle, spin), None);
+        // Active CPU ticks reset idle_limit even with no stdout or byte growth.
+        assert_eq!(w.poll(t0 + Duration::from_secs(12), false, Some(200), Some(1000), idle, spin), None);
+        assert_eq!(w.poll(t0 + Duration::from_secs(20), false, Some(300), Some(1000), idle, spin), None);
+        // Byte growth resets both idle_limit and spin_limit.
+        assert_eq!(w.poll(t0 + Duration::from_secs(28), false, Some(300), Some(2048), idle, spin), None);
+        assert_eq!(w.poll(t0 + Duration::from_secs(35), false, Some(300), Some(2048), idle, spin), None);
+    }
+
+    #[test]
+    fn stall_watch_ignores_sleep_jump_and_pause() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(10);
+        let spin = Duration::from_secs(60);
+        let mut w = StallWatch::new(t0);
+        // A 60s jump between ticks simulates sleep/hibernate wake -> must reset timers, not stall.
+        assert_eq!(w.poll(t0 + Duration::from_secs(60), false, Some(100), Some(100), idle, spin), None);
+        // Paused never stalls even across long periods with no CPU or output.
+        assert_eq!(w.poll(t0 + Duration::from_secs(65), true, Some(100), Some(100), idle, spin), None);
+        assert_eq!(w.poll(t0 + Duration::from_secs(74), true, Some(100), Some(100), idle, spin), None);
+        assert_eq!(w.poll(t0 + Duration::from_secs(80), false, Some(100), Some(100), idle, spin), None);
+    }
+
+    #[test]
+    fn stall_watch_trips_when_frozen_or_spinning_forever() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(10);
+        let spin = Duration::from_secs(30);
+        // Frozen: zero CPU & zero output growth trips at idle_limit.
+        let mut frozen = StallWatch::new(t0);
+        assert_eq!(frozen.poll(t0 + Duration::from_secs(1), false, Some(50), Some(100), idle, spin), None);
+        assert_eq!(frozen.poll(t0 + Duration::from_secs(6), false, Some(50), Some(100), idle, spin), None);
+        assert_eq!(frozen.poll(t0 + Duration::from_secs(11), false, Some(50), Some(100), idle, spin), Some(idle));
+
+        // Infinite spin: CPU keeps growing, but zero stdout progress & zero output bytes trips at spin_limit.
+        let mut spinning = StallWatch::new(t0);
+        let mut ticks = 0u64;
+        let mut tripped = None;
+        for s in 1..=35 {
+            ticks += 100;
+            if let Some(d) = spinning.poll(t0 + Duration::from_secs(s), false, Some(ticks), Some(100), idle, spin) {
+                tripped = Some((s, d));
+                break;
+            }
+        }
+        assert_eq!(tripped, Some((30, spin)));
     }
 }

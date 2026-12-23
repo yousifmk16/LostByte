@@ -69,7 +69,7 @@ impl Kind {
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
 /// Videos probed with ffprobe for a real estimate (largest first); the rest use the average.
-const MAX_VIDEO_PROBES: usize = 250;
+const MAX_VIDEO_PROBES: usize = 1000;
 /// JPEG headers read for an estimate (largest first); the rest use the average ratio.
 const MAX_JPEG_ESTIMATES: usize = 200;
 const MAX_PNG_ESTIMATES: usize = 100;
@@ -1159,10 +1159,12 @@ fn finish_group(kind: Kind, items: Vec<Item>, unavailable: Option<String>, min_s
     let before = items.len();
     let mut items: Vec<Item> = if kind == Kind::Video {
         items
+    } else if matches!(kind, Kind::Png | Kind::Pdf) {
+        items.into_iter().filter(|i| kind == Kind::Pdf || i.after < i.size).collect()
     } else {
         items
             .into_iter()
-            .filter(|i| kind == Kind::Pdf || worth_it(i.size, i.after, min_saving))
+            .filter(|i| worth_it(i.size, i.after, min_saving))
             .collect()
     };
     items.shrink_to_fit();
@@ -1205,7 +1207,7 @@ fn finish_explicit_group(kind: Kind, mut items: Vec<Item>, unavailable: Option<S
 }
 
 fn worth_it(size: u64, after: u64, min_saving: f64) -> bool {
-    size > 0 && (size.saturating_sub(after) as f64) >= size as f64 * min_saving
+    size > 0 && after < size && (min_saving <= 0.0 || ((size - after) as f64) >= size as f64 * min_saving)
 }
 
 /// Re-estimates the video group for another preset/expert setting (no ffprobe: uses stored probes).
@@ -1236,7 +1238,12 @@ pub fn queue(groups: &[Group]) -> Vec<Job> {
         .filter(|g| g.runnable())
         .flat_map(|g| {
             g.selected_items()
-                .filter(|i| g.kind == Kind::Video || g.explicit || g.kind == Kind::Pdf || worth_it(i.size, i.after, g.min_saving))
+                .filter(|i| {
+                    g.kind == Kind::Video
+                        || g.explicit
+                        || matches!(g.kind, Kind::Pdf | Kind::Png)
+                        || worth_it(i.size, i.after, g.min_saving)
+                })
                 .map(move |i| Job {
                     kind: g.kind,
                     path: i.path.clone(),
@@ -1360,7 +1367,7 @@ mod tests {
         };
         let mut groups = vec![
             finish_group(
-                Kind::Png,
+                Kind::Jpeg,
                 vec![item("p1", 100, 80), item("p2", 1000, 990)],
                 None,
                 0.10,
@@ -1444,11 +1451,19 @@ mod tests {
             warn_kind: 0,
             user_override: None,
         };
-        let g = finish_group(Kind::Png, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0);
+        let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0);
         assert_eq!((g.items.len(), g.already_small), (2, 0));
-        let g = finish_group(Kind::Png, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.30, 0);
+        let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.30, 0);
         assert_eq!((g.items.len(), g.already_small), (1, 1));
         assert_eq!(queue(&[g]).len(), 1);
+        // Lossless PNG keeps any strictly smaller saving even below min_saving.
+        let png = finish_group(Kind::Png, vec![item("a", 100, 98), item("b", 100, 100)], None, 0.30, 0);
+        assert_eq!((png.items.len(), png.already_small), (1, 1));
+        assert_eq!(queue(&[png]).len(), 1);
+        // `Any` (0.0) keeps any strictly smaller lossy saving.
+        let any = finish_group(Kind::Jpeg, vec![item("a", 100, 98), item("b", 100, 100)], None, 0.0, 0);
+        assert_eq!((any.items.len(), any.already_small), (1, 1));
+        assert_eq!(queue(&[any]).len(), 1);
     }
 
     fn logged(id: u64, path: &str, after: u64, state: SwapState) -> Entry {

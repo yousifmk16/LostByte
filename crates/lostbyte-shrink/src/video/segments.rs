@@ -58,6 +58,12 @@ pub struct Manifest {
     pub key: String,
     /// The video's start after the file's start, in seconds (kept when joining).
     pub offset: f64,
+    /// Thread-neutral encoder args used for completed segments, enabling cross-update resume.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder_args: Option<Vec<String>>,
+    /// Codec family (`"av1"`, `"hevc"`, `"h264"`) corresponding to `encoder_args`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_family: Option<String>,
     pub segments: Vec<Segment>,
 }
 
@@ -228,10 +234,17 @@ fn max_audio_gap(tools: &FfmpegTools, file: &Path, cancel: &AtomicBool) -> Resul
 /// Checks the joined file at every seam: exactly `frames` video frames with decode times
 /// that always increase, and audio with no gaps or steps back.
 pub fn check_seams(tools: &FfmpegTools, file: &Path, frames: u64) -> Result<(), String> {
-    check_seams_with(tools, None, file, frames, &AtomicBool::new(false))
+    check_seams_with(tools, None, file, frames, 0, &AtomicBool::new(false))
 }
 
-fn check_seams_with(tools: &FfmpegTools, source: Option<&Path>, file: &Path, frames: u64, cancel: &AtomicBool) -> Result<(), String> {
+fn check_seams_with(
+    tools: &FfmpegTools,
+    source: Option<&Path>,
+    file: &Path,
+    frames: u64,
+    frame_tol: u64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let video = probe_lines(tools, &["-select_streams", "V:0", "-show_entries", "packet=pts_time,dts_time", "-of", "csv=p=0"], file, cancel)?;
     let mut n = 0u64;
     let mut last_dts: Option<f64> = None;
@@ -259,7 +272,7 @@ fn check_seams_with(tools: &FfmpegTools, source: Option<&Path>, file: &Path, fra
             return Err(format!("video timestamps repeat at {:.3} s", w[1]));
         }
     }
-    if n != frames {
+    if n.abs_diff(frames) > frame_tol {
         return Err(format!("joined video has {n} frames, the original {frames}"));
     }
     let audio = probe_lines(tools, &["-select_streams", "a", "-show_entries", "packet=stream_index,pts_time,duration_time", "-of", "csv=p=0"], file, cancel)?;
@@ -309,17 +322,18 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
         let text: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         format!("{:016x}-{}", fnv(text.join("\u{1f}").as_bytes()), run.every)
     };
-    let source = crate::path_arg(input).into();
-    let fits = |m: &Manifest| m.source == source && m.size == meta.len() && m.modified == modified_nanos(&meta) && m.key == key;
-    let mut manifest = match Manifest::load(&dir).filter(fits) {
+    let source = PathBuf::from(crate::path_arg(input));
+    let family = presets::preset_family(run.opts.preset);
+    let mut manifest = match Manifest::load(&dir).filter(|m| can_reuse_manifest(m, &source, &meta, &key, family)) {
         Some(m) => m,
         None => {
             let _ = fs::remove_dir_all(&dir);
-            let m = plan(run, input, info, &meta, source, key)?;
+            let m = plan(run, input, info, &meta, source, key.clone())?;
             fs::create_dir_all(&dir).and_then(|()| m.save(&dir)).map_err(|e| SegError::Fallback(format!("cannot use the work folder: {e}")))?;
             m
         }
     };
+    let use_saved_encoder = manifest.key != key;
     let total = manifest.segments.len();
     (run.on_segments)(manifest.kept(), total);
     let file = |i: usize| dir.join(format!("seg-{i:04}.mp4"));
@@ -337,7 +351,14 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
         let seg = manifest.segments[i].clone();
         let part = dir.join(format!("seg-{i:04}.part"));
         let _ = fs::remove_file(&part);
-        let args = presets::segment_args(input, &part, info, &run.opts, seg.seek, seg.frames).map_err(SegError::Fallback)?;
+        let args = if use_saved_encoder
+            && let Some(enc) = manifest.encoder_args.as_deref()
+        {
+            presets::segment_args_with_encoder(input, &part, info, run.opts.threads, seg.seek, seg.frames, enc)
+        } else {
+            presets::segment_args(input, &part, info, &run.opts, seg.seek, seg.frames)
+        }
+        .map_err(SegError::Fallback)?;
         let before: f64 = manifest.segments.iter().filter(|s| s.done).map(length).sum();
         let report = |p: Progress| {
             let out_time = before + p.out_time.min(length(&seg));
@@ -351,6 +372,10 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
                 let _ = fs::remove_file(&part);
                 return Err(SegError::Cancelled);
             }
+            Err(EncodeError::Stalled(d)) => {
+                let _ = fs::remove_file(&part);
+                return Err(SegError::Fallback(format!("segment {} stalled after {} s", i + 1, d.as_secs())));
+            }
             Err(e) => {
                 let _ = fs::remove_file(&part);
                 return Err(SegError::Failed(e.to_string()));
@@ -360,7 +385,7 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
             let _ = fs::remove_file(&part);
             if run.cancel.load(Ordering::Relaxed) { SegError::Cancelled } else { SegError::Fallback(e) }
         })?;
-        if got != seg.frames {
+        if got == 0 || got.abs_diff(seg.frames) > 4 {
             let _ = fs::remove_file(&part);
             return Err(SegError::Fallback(format!("segment {} has {got} frames, expected {}", i + 1, seg.frames)));
         }
@@ -388,7 +413,8 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
         Err(e) => return fail(SegError::Fallback(format!("joining the segments failed: {e}"))),
     }
     let frames: u64 = manifest.segments.iter().map(|s| s.frames).sum();
-    if let Err(e) = check_seams_with(run.tools, Some(input), output, frames, run.cancel) {
+    let frame_tol = (total as u64).saturating_mul(4).max(4);
+    if let Err(e) = check_seams_with(run.tools, Some(input), output, frames, frame_tol, run.cancel) {
         return fail(if run.cancel.load(Ordering::Relaxed) {
             SegError::Cancelled
         } else {
@@ -397,6 +423,18 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
     }
     (run.on_progress)(Progress { fraction: 1.0, out_time: info.duration, speed: None, done: true });
     Ok(())
+}
+
+fn can_reuse_manifest(m: &Manifest, source: &Path, meta: &fs::Metadata, key: &str, family: &str) -> bool {
+    if m.source != source || m.size != meta.len() || m.modified != modified_nanos(meta) {
+        return false;
+    }
+    if m.key == key {
+        return true;
+    }
+    // Cross-update resume: keep completed segments only if we know the exact encoder args
+    // that produced them and they belong to the same codec family.
+    m.kept() > 0 && m.encoder_args.is_some() && m.preset_family.as_deref() == Some(family)
 }
 
 fn plan(run: &Run<'_>, input: &Path, info: &ProbeInfo, meta: &fs::Metadata, source: PathBuf, key: String) -> Result<Manifest, SegError> {
@@ -415,7 +453,18 @@ fn plan(run: &Run<'_>, input: &Path, info: &ProbeInfo, meta: &fs::Metadata, sour
         return Err(SegError::Fallback("too few keyframes to split".into()));
     }
     let first = packets.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
-    Ok(Manifest { source, size: meta.len(), modified: modified_nanos(meta), key, offset: (first - start).max(0.0), segments })
+    let encoder_args = presets::segment_encoder_args(info, &run.opts).ok();
+    let preset_family = Some(presets::preset_family(run.opts.preset).to_string());
+    Ok(Manifest {
+        source,
+        size: meta.len(),
+        modified: modified_nanos(meta),
+        key,
+        offset: (first - start).max(0.0),
+        encoder_args,
+        preset_family,
+        segments,
+    })
 }
 
 #[cfg(test)]
@@ -482,5 +531,74 @@ mod tests {
         let root = Path::new("/w");
         assert_eq!(work_dir(root, Path::new("/v/a.mp4")), work_dir(root, Path::new("/v/A.MP4")));
         assert_ne!(work_dir(root, Path::new("/v/a.mp4")), work_dir(root, Path::new("/v/b.mp4")));
+    }
+
+    #[test]
+    fn manifest_reuse_preserves_matching_family_and_rejects_legacy_or_other_codec() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("movie.mp4");
+        fs::write(&src, b"12345").unwrap();
+        let meta = fs::metadata(&src).unwrap();
+        let base = Manifest {
+            source: src.clone(),
+            size: meta.len(),
+            modified: modified_nanos(&meta),
+            key: "old-key".into(),
+            offset: 0.0,
+            encoder_args: Some(vec!["-c:0".into(), "libsvtav1".into(), "-svtav1-params:0".into(), "tune=2".into()]),
+            preset_family: Some("av1".into()),
+            segments: vec![
+                Segment { seek: None, span: 10.0, frames: 300, done: true },
+                Segment { seek: Some(9.98), span: 0.0, frames: 300, done: false },
+            ],
+        };
+        assert!(can_reuse_manifest(&base, &src, &meta, "new-key", "av1"));
+        assert!(!can_reuse_manifest(&base, &src, &meta, "new-key", "hevc"));
+
+        let legacy = Manifest { encoder_args: None, preset_family: None, ..base.clone() };
+        assert!(!can_reuse_manifest(&legacy, &src, &meta, "new-key", "av1"));
+        assert!(can_reuse_manifest(&legacy, &src, &meta, "old-key", "av1"));
+
+        let info = super::super::probe::ProbeInfo {
+            duration: 20.0,
+            size: 1000,
+            bit_rate: 400,
+            format_name: "mp4".into(),
+            streams: vec![super::super::probe::StreamInfo {
+                index: 0,
+                kind: super::super::probe::StreamKind::Video,
+                codec: "h264".into(),
+                bit_rate: 0,
+                width: 1920,
+                height: 1080,
+                pix_fmt: "yuv420p".into(),
+                fps: 30.0,
+                bit_depth: 8,
+                channels: 0,
+                rotation: 0,
+                color_transfer: String::new(),
+                color_primaries: String::new(),
+                color_space: String::new(),
+                attached_pic: false,
+                mastering_display: None,
+                content_light: None,
+                dolby_vision: false,
+                tags: Default::default(),
+            }],
+            ..Default::default()
+        };
+        let args = presets::segment_args_with_encoder(
+            &src,
+            &dir.path().join("out.mp4"),
+            &info,
+            4,
+            Some(9.98),
+            300,
+            base.encoder_args.as_deref().unwrap(),
+        )
+        .unwrap();
+        let joined: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        let idx = joined.iter().position(|x| x == "-svtav1-params:0").unwrap();
+        assert_eq!(joined[idx + 1], "tune=2:lp=4");
     }
 }

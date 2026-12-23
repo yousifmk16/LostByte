@@ -10,8 +10,10 @@ pub const JPEG_CHOICES: [&str; 4] =
 pub const JPEG_PILLS: [&str; 4] = ["Balanced", "Gentle", "Smaller", "Lossless"];
 pub const PNG_CHOICES: [&str; 3] = ["Lossless · balanced", "Lossless · fast", "Lossless · smallest (slow)"];
 pub const PNG_PILLS: [&str; 3] = ["Balanced", "Fast", "Smallest"];
-pub const MIN_SAVING_PILLS: [&str; 4] = ["5%", "10%", "20%", "30%"];
-const MIN_SAVING: [f64; 4] = [0.05, 0.10, 0.20, 0.30];
+pub const OPTIONS_SCHEMA: u32 = 2;
+pub const MIN_SAVING_PILLS: [&str; 5] = ["Any", "5%", "10%", "20%", "30%"];
+pub const MIN_SAVING_PCT: [u32; 5] = [0, 5, 10, 20, 30];
+const MIN_SAVING: [f64; 5] = [0.0, 0.05, 0.10, 0.20, 0.30];
 pub const VMAF_PILLS: [&str; 4] = ["Off", "93+", "90+", "85+"];
 const VMAF_MIN: [Option<f64>; 4] = [None, Some(93.0), Some(90.0), Some(85.0)];
 pub const AUDIO_BITRATE_PILLS: [&str; 3] = ["96k", "128k", "192k"];
@@ -42,14 +44,14 @@ impl Default for Options {
         Options {
             jpeg: 0,
             png: 0,
-            min_saving: 1,
+            min_saving: 2,
             tight_disk: false,
             exclude: Vec::new(),
             vmaf: 0,
             video_mode: DEFAULT_VIDEO_MODE,
-            expert_crf: 28,
-            expert_speed: 4,
-            expert_audio: 1,
+            expert_crf: 33,
+            expert_speed: 6,
+            expert_audio: 0,
         }
     }
 }
@@ -88,6 +90,10 @@ impl Options {
         at(&MIN_SAVING, self.min_saving)
     }
 
+    pub fn min_saving_pct(&self) -> u32 {
+        at(&MIN_SAVING_PCT, self.min_saving)
+    }
+
     pub fn vmaf_min(&self) -> Option<f64> {
         at(&VMAF_MIN, self.vmaf)
     }
@@ -116,10 +122,12 @@ impl Options {
     pub fn to_text(&self) -> String {
         let list = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("|");
         format!(
-            "jpeg={}\npng={}\nmin_saving={}\ntight_disk={}\nexclude={}\nvmaf={}\nvideo_mode={}\nexpert_crf={}\nexpert_speed={}\nexpert_audio={}\n",
+            "schema={}\njpeg={}\npng={}\nmin_saving={}\nmin_saving_pct={}\ntight_disk={}\nexclude={}\nvmaf={}\nvideo_mode={}\nexpert_crf={}\nexpert_speed={}\nexpert_audio={}\n",
+            OPTIONS_SCHEMA,
             self.jpeg,
             self.png,
             self.min_saving,
+            self.min_saving_pct(),
             u8::from(self.tight_disk),
             list(&self.exclude),
             self.vmaf,
@@ -132,14 +140,19 @@ impl Options {
 
     pub fn from_text(text: &str) -> Options {
         let mut o = Options::default();
+        let mut schema: Option<u32> = None;
+        let mut min_saving_pct: Option<u32> = None;
+        let mut min_saving_raw: Option<usize> = None;
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             let (k, v) = (k.trim(), v.trim());
             let n = |max: usize| v.parse::<usize>().ok().filter(|n| *n < max);
             match k {
+                "schema" => schema = v.parse::<u32>().ok(),
                 "jpeg" => o.jpeg = n(JPEG_CHOICES.len()).unwrap_or(o.jpeg),
                 "png" => o.png = n(PNG_CHOICES.len()).unwrap_or(o.png),
-                "min_saving" => o.min_saving = n(MIN_SAVING.len()).unwrap_or(o.min_saving),
+                "min_saving" => min_saving_raw = v.parse::<usize>().ok(),
+                "min_saving_pct" => min_saving_pct = v.parse::<u32>().ok(),
                 "tight_disk" => o.tight_disk = v == "1",
                 "exclude" => o.exclude = parse_folders(v),
                 // Lines of removed options (wof, wof_age, keep_rule, ...) are ignored.
@@ -163,6 +176,7 @@ impl Options {
                 _ => {}
             }
         }
+        o.min_saving = resolve_min_saving(schema, min_saving_pct, min_saving_raw, o.min_saving);
         o
     }
 
@@ -177,6 +191,39 @@ impl Options {
         let tmp = path.with_extension("txt.tmp");
         std::fs::write(&tmp, self.to_text())?;
         std::fs::rename(&tmp, path)
+    }
+}
+
+pub fn min_saving_index_from_pct(pct: u32) -> usize {
+    if let Some(idx) = MIN_SAVING_PCT.iter().position(|&p| p == pct) {
+        return idx;
+    }
+    MIN_SAVING_PCT
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &p)| p.abs_diff(pct))
+        .map_or(2, |(i, _)| i)
+}
+
+/// Maps v0.1.0 `min_saving` pill indices (`0..=3` = 5%, 10%, 20%, 30%) to v0.1.1+ indices (`1..=4`).
+pub fn migrate_legacy_min_saving(old_index: usize) -> usize {
+    (old_index + 1).min(MIN_SAVING.len() - 1)
+}
+
+pub fn resolve_min_saving(schema: Option<u32>, min_saving_pct: Option<u32>, min_saving_raw: Option<usize>, default: usize) -> usize {
+    if let Some(pct) = min_saving_pct {
+        min_saving_index_from_pct(pct)
+    } else if schema.is_none()
+        && let Some(old) = min_saving_raw
+        && old <= 3
+    {
+        migrate_legacy_min_saving(old)
+    } else if let Some(idx) = min_saving_raw
+        && idx < MIN_SAVING.len()
+    {
+        idx
+    } else {
+        default
     }
 }
 
@@ -294,6 +341,8 @@ mod tests {
 
     #[test]
     fn choices_map_to_engine_settings() {
+        let o = Options { jpeg: 0, png: 0, min_saving: 0, ..Options::default() };
+        assert!((o.min_saving() - 0.0).abs() < 1e-9);
         let mut o = Options::default();
         assert_eq!(o.jpeg_shrinker().target_quality, 82);
         assert!((o.min_saving() - 0.10).abs() < 1e-9);
@@ -324,5 +373,17 @@ mod tests {
         assert!(!path.with_extension("txt.tmp").exists());
         assert_eq!(Options::load(&dir.join("missing.txt")), Options::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn migrates_v010_min_saving_indices_and_reads_schema_2_pct() {
+        assert_eq!(Options::from_text("min_saving=0\n").min_saving, 1); // 5%
+        assert_eq!(Options::from_text("min_saving=1\n").min_saving, 2); // 10%
+        assert_eq!(Options::from_text("min_saving=2\n").min_saving, 3); // 20%
+        assert_eq!(Options::from_text("min_saving=3\n").min_saving, 4); // 30%
+        assert_eq!(Options::from_text("schema=2\nmin_saving_pct=0\n").min_saving, 0); // Any
+        assert_eq!(Options::from_text("schema=2\nmin_saving=0\n").min_saving, 0);
+        assert_eq!(Options::from_text("schema=2\nmin_saving_pct=10\n").min_saving, 2);
+        assert_eq!(Options::from_text("schema=2\nmin_saving_pct=12\n").min_saving, 2); // nearest
     }
 }

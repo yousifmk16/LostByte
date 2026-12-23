@@ -165,11 +165,32 @@ fn shrinker_failure_cleans_partial_output() {
 
 #[test]
 fn below_threshold_is_skipped() {
-    let env = env();
-    let out = run(&Fake::lossless(0.95), &env.file, &env.opts, &env.journal);
+    let mut env = env();
+    // Lossy respects min_saving threshold.
+    let lossy = Fake { lossy: true, ..Fake::lossless(0.95) };
+    let out = run(&lossy, &env.file, &env.opts, &env.journal);
     assert!(matches!(out.status, Status::Skipped(ref s) if s.contains("threshold")), "{out:?}");
     assert_eq!(fs::read(&env.file).unwrap(), ORIGINAL);
     assert!(env.stray_files().is_empty());
+
+    // With keep_any_lossless = false, lossless also respects min_saving.
+    env.opts.keep_any_lossless = false;
+    let out = run(&Fake::lossless(0.95), &env.file, &env.opts, &env.journal);
+    assert!(matches!(out.status, Status::Skipped(ref s) if s.contains("threshold")), "{out:?}");
+
+    // With keep_any_lossless = true (default), lossless keeps any strictly smaller output.
+    env.opts.keep_any_lossless = true;
+    let out = run(&Fake::lossless(0.95), &env.file, &env.opts, &env.journal);
+    assert!(matches!(out.status, Status::Replaced { lossy: false, .. }), "{out:?}");
+}
+
+#[test]
+fn zero_threshold_keeps_any_smaller_lossy_output() {
+    let mut env = env();
+    env.opts.min_saving = 0.0;
+    let lossy = Fake { lossy: true, ..Fake::lossless(0.98) };
+    let out = run(&lossy, &env.file, &env.opts, &env.journal);
+    assert!(matches!(out.status, Status::Replaced { lossy: true, .. }), "{out:?}");
 }
 
 #[test]

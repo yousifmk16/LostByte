@@ -228,6 +228,10 @@ struct Ctl {
     drop_hover: bool,
     /// Feedback shown when dropped items have no shrinkable files or a run is active.
     drop_note: String,
+    /// True when another LostByte instance currently holds `run.lock`.
+    external_locked: bool,
+    /// One-shot flag set when relaunched by the updater with `--auto-resume`.
+    auto_resume: bool,
 }
 
 thread_local! {
@@ -395,6 +399,16 @@ pub fn connect(ui: &AppWindow) {
         })
     });
     s.on_resume_saved(resume_saved);
+    s.on_recheck_external(|| {
+        let locked = lostbyte_shrink::queue::is_run_locked(&journal_path());
+        let saved = if locked { None } else { check_saved_run() };
+        with_ui(|ui| {
+            set_external_locked(&ui, locked);
+            if !locked {
+                show_saved(&ui, saved, false);
+            }
+        });
+    });
     s.on_discard_saved(|| {
         update(|c| {
             if c.running() {
@@ -1113,10 +1127,11 @@ fn start_run() {
         let expert_on = crate::settings::current().shrink_expert;
         let expert = opts.expert_video(expert_on);
         // Each run starts at the Settings default; the strip's slider changes it live.
-        let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
+        let cpu_pct = crate::settings::current().cpu_percent;
+        let cpu = CpuLimit::new(cpu_pct);
         let settings = jobs::run_settings(&opts, c.video_mode, expert_on, c.root.as_deref());
         let handle = Queue::start(
-            jobs::planned(&jobs, video_preset, expert, &opts),
+            jobs::planned(&jobs, video_preset, expert, &opts, cpu_pct),
             jobs::options(&opts, cpu, Some(settings)),
         );
         launch(c, jobs, video_preset, handle)
@@ -1160,10 +1175,11 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
             return Err(format!("None of these files can be shrunk with {}.", mode.label()));
         }
         let n = jobs.len();
-        let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
+        let cpu_pct = crate::settings::current().cpu_percent;
+        let cpu = CpuLimit::new(cpu_pct);
         let settings = jobs::run_settings(&opts, c.video_mode, expert_on, root.as_deref());
         let handle = Queue::start(
-            jobs::planned(&jobs, video_preset, expert, &opts),
+            jobs::planned(&jobs, video_preset, expert, &opts, cpu_pct),
             jobs::options(&opts, cpu, Some(settings)),
         );
         match launch(c, jobs, video_preset, handle) {
@@ -1204,8 +1220,9 @@ fn resume_saved() {
         let video_preset = plan::video_preset(video_mode);
         let expert = opts.expert_video(expert_on);
         let page_jobs = jobs::saved_jobs(&run, root.as_deref());
-        let planned = jobs::planned(&page_jobs, video_preset, expert, &opts);
-        let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
+        let cpu_pct = crate::settings::current().cpu_percent;
+        let planned = jobs::planned(&page_jobs, video_preset, expert, &opts, cpu_pct);
+        let cpu = CpuLimit::new(cpu_pct);
         let handle = Queue::resume(run, planned, jobs::options(&opts, cpu, None));
         let out = launch(c, page_jobs, video_preset, handle);
         if out.is_some() {
@@ -1360,6 +1377,9 @@ fn start_error_text(e: &StartError) -> String {
         }
         StartError::Thread(err) => format!("Could not start shrinking: {err}"),
         StartError::SavedRun(err) => format!("Could not keep the run on disk, so nothing was changed: {err}"),
+        StartError::AlreadyRunning => {
+            "Another LostByte instance is currently shrinking files. Wait for it to finish or click 'Stop and save' there first.".into()
+        }
     }
 }
 
@@ -1748,7 +1768,10 @@ fn on_event(serial: u64, e: QueueEvent) {
         }
     });
     if finished {
-        with_ui(|ui| crate::history_view::refresh(&ui));
+        with_ui(|ui| {
+            crate::history_view::refresh(&ui);
+            crate::updater::on_shrink_run_finished(&ui);
+        });
     }
 }
 
@@ -2113,7 +2136,8 @@ fn render(ui: &AppWindow, c: &Ctl) {
         }
         .into(),
     );
-    s.set_can_start(!running && t.files > 0);
+    s.set_external_run_active(c.external_locked);
+    s.set_can_start(!running && !c.external_locked && t.files > 0);
     s.set_auto_mode(c.auto.mode as i32);
     s.set_auto_files(c.auto.files as i32);
     s.set_auto_hours(c.auto.hours as i32);
@@ -2359,19 +2383,27 @@ fn video_meta(i: &plan::Item) -> String {
     }
 }
 
-/// "about 3 h 40 min", "about 12 min", "under a minute".
+/// "about 2 d 4 h", "about 3 h 40 min", "about 12 min", "under a minute".
 fn duration_text(seconds: f64) -> String {
     let mins = (seconds / 60.0).round() as u64;
     if mins < 1 {
         "under a minute".into()
     } else if mins < 60 {
         format!("about {mins} min")
-    } else {
+    } else if mins < 24 * 60 {
         let (h, m) = (mins / 60, mins % 60);
         if m == 0 {
             format!("about {h} h")
         } else {
             format!("about {h} h {m} min")
+        }
+    } else {
+        let total_h = (mins + 30) / 60;
+        let (d, h) = (total_h / 24, total_h % 24);
+        if h == 0 {
+            format!("about {d} d")
+        } else {
+            format!("about {d} d {h} h")
         }
     }
 }
@@ -2582,19 +2614,63 @@ pub fn check_saved_run() -> Option<SavedSummary> {
     load_saved_run(&journal_path()).ok().flatten().map(|r| SavedSummary::of(&r))
 }
 
+/// Returns `true` when this instance is actively running a shrink queue.
+pub fn is_running() -> bool {
+    with_ctl(|c| c.running())
+}
+
+/// Gracefully stops the active shrink run so the updater can install and relaunch with `--auto-resume`.
+/// Returns `true` if a running queue was asked to stop.
+pub fn stop_for_update() -> bool {
+    let asked = with_ctl(|c| {
+        if let Some(run) = c.run.as_mut().filter(|r| r.ended.is_none()) {
+            run.handle.stop();
+            run.stopping = true;
+            true
+        } else {
+            false
+        }
+    });
+    if asked {
+        with_ui(|ui| refresh(&ui));
+    }
+    asked
+}
+
+/// Configures one-shot automatic resume of a saved run on startup (`--auto-resume`).
+pub fn set_auto_resume(enabled: bool) {
+    with_ctl(|c| c.auto_resume = enabled);
+}
+
+/// Updates whether another LostByte instance currently holds `run.lock`.
+pub fn set_external_locked(ui: &AppWindow, locked: bool) {
+    with_ctl(|c| c.external_locked = locked);
+    refresh(ui);
+}
+
 /// Shows the result of [`check_saved_run`]: the resume offer on the Shrink page. At startup
 /// the app opens on Shrink then, unless it was asked for another page.
 pub fn show_saved(ui: &AppWindow, saved: Option<SavedSummary>, at_startup: bool) {
     let offer = saved.is_some();
-    with_ctl(|c| {
+    let should_auto_resume = with_ctl(|c| {
         if !c.running() {
             c.saved = saved;
         }
+        let go = at_startup && c.auto_resume && offer && !c.external_locked && !c.running();
+        if at_startup {
+            c.auto_resume = false;
+        }
+        go
     });
     if offer && at_startup && ui.get_page() == 0 && std::env::var_os("LOSTBYTE_PAGE").is_none() {
         ui.set_page(1);
     }
-    refresh(ui);
+    if should_auto_resume {
+        ui.set_page(1);
+        resume_saved();
+    } else {
+        refresh(ui);
+    }
 }
 
 fn file_name(p: &Path) -> String {
@@ -2625,6 +2701,8 @@ mod tests {
             "about 3 h 40 min"
         );
         assert_eq!(duration_text(7200.0), "about 2 h");
+        assert_eq!(duration_text(48.0 * 3600.0), "about 2 d");
+        assert_eq!(duration_text(52.0 * 3600.0 + 10.0 * 60.0), "about 2 d 4 h");
     }
 
     #[test]

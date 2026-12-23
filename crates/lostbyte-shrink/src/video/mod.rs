@@ -61,7 +61,7 @@ impl Default for VideoConfig {
             allow_lossy_features: false,
             full_decode_check: false,
             probe_for_estimate: true,
-            stall_timeout: Duration::from_secs(180),
+            stall_timeout: Duration::from_secs(300),
             vmaf_min: None,
             threads: 0,
             segment_seconds: DEFAULT_SEGMENT_SECONDS,
@@ -70,7 +70,7 @@ impl Default for VideoConfig {
 }
 
 /// Default segment length: a stop loses at most this much encoding.
-pub const DEFAULT_SEGMENT_SECONDS: f64 = 240.0;
+pub const DEFAULT_SEGMENT_SECONDS: f64 = 300.0;
 
 /// Room a segmented encode wants on the work folder's drive beyond half the input's size.
 const WORK_MARGIN: u64 = 256 * 1024 * 1024;
@@ -290,12 +290,33 @@ impl VideoShrinker {
         let out_len = std::fs::metadata(output).map(|m| m.len()).unwrap_or(u64::MAX);
         if out_len >= in_len {
             let _ = std::fs::remove_file(output);
-            return Err(Skip::NotWorthIt(format!("re-encode was not smaller ({out_len} vs {in_len} bytes)")));
+            return Err(Skip::NotWorthIt(format!(
+                "re-encode was not smaller ({} vs {})",
+                Self::fmt_bytes(out_len),
+                Self::fmt_bytes(in_len)
+            )));
         }
         Ok(Candidate { output: output.to_path_buf(), lossy: true, target_extension })
     }
 
-    /// Checks `candidate` against `original`; see [`verify_probes`]. With `full_decode` the
+    /// Compact human-readable byte size for skip/error messages.
+pub fn fmt_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * KB;
+    const GB: f64 = 1024.0 * MB;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Checks `candidate` against `original`; see [`verify_probes`]. With `full_decode` the
     /// whole candidate is also decoded and must produce no errors.
     pub fn verify_files(&self, original: &Path, candidate: &Path, full_decode: bool) -> Result<(), String> {
         self.verify_files_cancel(original, candidate, full_decode, &AtomicBool::new(false))

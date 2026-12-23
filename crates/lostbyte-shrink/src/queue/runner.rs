@@ -40,6 +40,8 @@ pub struct QueueOptions {
     pub tight_disk: bool,
     /// Skip results that save less than this fraction (0.10 = 10%).
     pub min_saving: f64,
+    /// When true (default), lossless results keep any strictly smaller output regardless of `min_saving`.
+    pub keep_any_lossless: bool,
     /// Bytes to keep free beyond what a job needs.
     pub free_space_margin: u64,
     /// The crash journal; shared with `confirm`/`undo` through `open_journal`.
@@ -62,6 +64,7 @@ impl QueueOptions {
             cpu: CpuLimit::default(),
             tight_disk: false,
             min_saving: p.min_saving,
+            keep_any_lossless: p.keep_any_lossless,
             free_space_margin: p.free_space_margin,
             journal_path: journal_path.into(),
             recycler: Arc::new(TrashRecycler),
@@ -82,6 +85,8 @@ pub enum StartError {
     Thread(io::Error),
     /// The saved run could not be written, or does not match the jobs given to resume it.
     SavedRun(io::Error),
+    /// Another LostByte instance is already running a shrink queue on this journal.
+    AlreadyRunning,
 }
 
 impl fmt::Display for StartError {
@@ -95,6 +100,7 @@ impl fmt::Display for StartError {
             StartError::Journal(e) => write!(f, "cannot open the journal: {e}"),
             StartError::Thread(e) => write!(f, "cannot start a worker thread: {e}"),
             StartError::SavedRun(e) => write!(f, "cannot keep the run's queue on disk: {e}"),
+            StartError::AlreadyRunning => write!(f, "another LostByte instance is already shrinking files"),
         }
     }
 }
@@ -127,9 +133,12 @@ struct State {
     starts_left: Option<usize>,
     finished: bool,
     live_workers: usize,
-    started: Instant,
     paused_since: Option<Instant>,
-    paused_total: Duration,
+    /// Sleep-safe active elapsed seconds (excludes pauses and sleep jumps >= 15 s).
+    active_elapsed_secs: f64,
+    /// Per-pool active busy seconds (only advances while that pool actually has running jobs).
+    pool_active_secs: [f64; 2],
+    last_clock: Instant,
     /// Input bytes of finished jobs per pool, for the ETA.
     done_bytes: [u64; 2],
     /// Jobs running now, per pool.
@@ -139,21 +148,37 @@ struct State {
 }
 
 impl State {
-    fn active_elapsed(&self) -> Duration {
-        let now = self.paused_since.unwrap_or_else(Instant::now);
-        now.saturating_duration_since(self.started).saturating_sub(self.paused_total)
+    fn advance_clock(&mut self, now: Instant, cpu_paused: bool) {
+        let dt = now.saturating_duration_since(self.last_clock).as_secs_f64();
+        self.last_clock = now;
+        let held = self.paused || cpu_paused || self.finished;
+        if !held && dt > 0.0 && dt < 15.0 {
+            self.active_elapsed_secs += dt;
+            for pool in [POOL_GENERAL, POOL_VIDEO] {
+                if self.running[pool] > 0 {
+                    self.pool_active_secs[pool] += dt;
+                }
+            }
+        }
     }
 
     fn totals(&self) -> Totals {
-        let mut t = Totals { files_total: self.jobs.len(), elapsed: self.active_elapsed(), ..Totals::default() };
+        let mut t = Totals {
+            files_total: self.jobs.len(),
+            elapsed: Duration::from_secs_f64(self.active_elapsed_secs),
+            ..Totals::default()
+        };
         let mut remaining = [0f64; 2];
+        let mut in_progress = [0f64; 2];
         for j in &self.jobs {
             t.bytes_estimated += j.status.estimated_saving;
             match &j.status.state {
                 JobState::Pending => remaining[j.pool] += j.status.size as f64,
                 // Past the shrink step only the quick checks and the swap are left.
                 JobState::Running { stage: Stage::Shrinking, fraction, .. } => {
-                    remaining[j.pool] += j.status.size as f64 * (1.0 - f64::from(fraction.unwrap_or(0.0)));
+                    let f = f64::from(fraction.unwrap_or(0.0)).clamp(0.0, 1.0);
+                    remaining[j.pool] += j.status.size as f64 * (1.0 - f);
+                    in_progress[j.pool] += j.status.size as f64 * f;
                 }
                 JobState::Running { .. } => {}
                 JobState::Done { saved, .. } => {
@@ -168,15 +193,15 @@ impl State {
         }
         t.files_finished = t.files_done + t.files_skipped + t.files_failed + t.files_cancelled;
         if !self.finished && !self.cancelled && !self.stopping {
-            let secs = t.elapsed.as_secs_f64();
             let mut eta = Some(0f64);
             for pool in [POOL_GENERAL, POOL_VIDEO] {
                 if remaining[pool] <= 0.0 {
                     continue;
                 }
-                let done = self.done_bytes[pool] as f64;
+                let done = self.done_bytes[pool] as f64 + in_progress[pool];
+                let pool_secs = self.pool_active_secs[pool];
                 eta = match eta {
-                    Some(e) if done > 0.0 && secs > 0.0 => Some(e.max(remaining[pool] / (done / secs))),
+                    Some(e) if done > 0.0 && pool_secs >= 0.5 => Some(e.max(remaining[pool] / (done / pool_secs))),
                     _ => None,
                 };
             }
@@ -249,6 +274,8 @@ struct Shared {
     pool: Mutex<Option<(usize, Arc<rayon::ThreadPool>)>>,
     /// The saved run, when the queue keeps one.
     saving: Mutex<Option<Saving>>,
+    /// Exclusive OS lock held until `finish_queue` settles the saved run.
+    run_lock: Mutex<Option<saved::RunLock>>,
     /// Where videos keep their segments between sessions (with a saved run only).
     work_root: Option<PathBuf>,
 }
@@ -258,13 +285,12 @@ impl Shared {
         if st.finished {
             return;
         }
+        st.advance_clock(Instant::now(), self.cpu.is_paused());
         let held = st.paused || self.cpu.is_paused();
         if held && st.paused_since.is_none() {
             st.paused_since = Some(Instant::now());
-        } else if !held
-            && let Some(t) = st.paused_since.take()
-        {
-            st.paused_total += t.elapsed();
+        } else if !held {
+            st.paused_since = None;
         }
     }
 
@@ -355,6 +381,9 @@ impl Queue {
     }
 
     fn launch(jobs: Vec<PlannedJob>, opts: QueueOptions, mut saved: Option<SavedRun>) -> Result<QueueHandle, StartError> {
+        let run_lock = saved::RunLock::try_acquire(&opts.journal_path)
+            .map_err(StartError::SavedRun)?
+            .ok_or(StartError::AlreadyRunning)?;
         let prior: Vec<JobState> = match &saved {
             Some(run) => run.jobs.iter().map(|j| j.state.to_job()).collect(),
             None => vec![JobState::Pending; jobs.len()],
@@ -428,9 +457,10 @@ impl Queue {
                 starts_left: None,
                 finished: false,
                 live_workers: total_workers,
-                started: Instant::now(),
                 paused_since: None,
-                paused_total: Duration::ZERO,
+                active_elapsed_secs: 0.0,
+                pool_active_secs: [0.0, 0.0],
+                last_clock: Instant::now(),
                 done_bytes: [0, 0],
                 running: [0, 0],
                 resting: 0,
@@ -442,6 +472,7 @@ impl Queue {
             cpu,
             pool: Mutex::new(None),
             saving: Mutex::new(saving),
+            run_lock: Mutex::new(Some(run_lock)),
             work_root,
         });
         if total_workers == 0 {
@@ -721,6 +752,7 @@ fn worker(shared: &Arc<Shared>, pool: usize) {
                     continue;
                 }
                 let Some(id) = st.pending[pool].pop_front() else { break None };
+                st.advance_clock(Instant::now(), shared.cpu.is_paused());
                 st.running[pool] += 1;
                 if let Some(n) = st.starts_left.as_mut() {
                     *n = n.saturating_sub(1);
@@ -734,10 +766,14 @@ fn worker(shared: &Arc<Shared>, pool: usize) {
         shared.emit(QueueEvent::JobStarted { id });
 
         let began = Instant::now();
-        let state = run_job(shared, id, &path, &action, &cancel, &stop);
+        let state = {
+            let _awake = cpu::KeepAwake::new();
+            run_job(shared, id, &path, &action, &cancel, &stop)
+        };
         let worked = began.elapsed();
 
         let mut st = shared.lock();
+        st.advance_clock(Instant::now(), shared.cpu.is_paused());
         st.running[pool] -= 1;
         // Rest only when another file waits; the slot stays taken meanwhile.
         let resting = pool == POOL_GENERAL && !st.pending[POOL_GENERAL].is_empty() && !st.stopping && !st.cancelled;
@@ -809,13 +845,15 @@ fn finish_queue(shared: &Shared) {
         }
     }
     let mut st = shared.lock();
+    st.advance_clock(Instant::now(), shared.cpu.is_paused());
     st.finished = true;
-    if let Some(t) = st.paused_since.take() {
-        st.paused_total += t.elapsed();
-    }
+    st.paused_since = None;
     st.paused = false;
     let totals = st.totals();
     drop(st);
+    // Release the OS run lock after saved-run.json is written/removed and before notifying
+    // subscribers, so UI handlers calling load_saved_run() on QueueFinished succeed immediately.
+    *shared.run_lock.lock().unwrap_or_else(|e| e.into_inner()) = None;
     shared.changed.notify_all();
     shared.emit(QueueEvent::QueueFinished { totals, stopped });
     shared.subscribers.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -878,6 +916,7 @@ fn run_job(shared: &Arc<Shared>, id: JobId, path: &Path, action: &Action, cancel
                 let speed = p.speed.filter(|s| s.is_finite() && *s > 0.0).map(|s| s as f32);
                 let eta = video_eta(p, began.elapsed());
                 let mut st = shared.lock();
+                st.advance_clock(Instant::now(), shared.cpu.is_paused());
                 if !matches!(st.jobs[id].status.state, JobState::Running { stage: Stage::Shrinking, .. }) {
                     return;
                 }
@@ -981,6 +1020,7 @@ pub(super) fn video_eta(p: &Progress, elapsed: Duration) -> Option<Duration> {
 fn pipeline_options(opts: QueueOptions) -> pipeline::Options {
     pipeline::Options {
         min_saving: opts.min_saving,
+        keep_any_lossless: opts.keep_any_lossless,
         tight_disk: opts.tight_disk,
         free_space_margin: opts.free_space_margin,
         recycler: opts.recycler,
@@ -1024,5 +1064,42 @@ fn lower_thread_priority() {
         unsafe {
             SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN);
         }
+    }
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn clock_ignores_sleep_jump_and_idle_video_pool() {
+        let t0 = Instant::now();
+        let mut st = State {
+            jobs: Vec::new(),
+            pending: [VecDeque::new(), VecDeque::new()],
+            paused: false,
+            cancelled: false,
+            stopping: false,
+            starts_left: None,
+            finished: false,
+            live_workers: 1,
+            paused_since: None,
+            active_elapsed_secs: 0.0,
+            pool_active_secs: [0.0, 0.0],
+            last_clock: t0,
+            done_bytes: [0, 0],
+            running: [1, 0], // Only POOL_GENERAL is busy; POOL_VIDEO is waiting.
+            resting: 0,
+        };
+        st.advance_clock(t0 + Duration::from_secs(2), false);
+        assert!((st.active_elapsed_secs - 2.0).abs() < 1e-6);
+        assert!((st.pool_active_secs[POOL_GENERAL] - 2.0).abs() < 1e-6);
+        assert_eq!(st.pool_active_secs[POOL_VIDEO], 0.0);
+
+        // Simulated 60s sleep jump must NOT inflate active elapsed or pool busy time.
+        st.advance_clock(t0 + Duration::from_secs(62), false);
+        assert!((st.active_elapsed_secs - 2.0).abs() < 1e-6);
+        assert!((st.pool_active_secs[POOL_GENERAL] - 2.0).abs() < 1e-6);
+        assert_eq!(st.pool_active_secs[POOL_VIDEO], 0.0);
     }
 }

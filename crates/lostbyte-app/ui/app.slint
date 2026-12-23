@@ -6,13 +6,13 @@ import { TempFilesState, TempFilesPage, ConfirmDialog } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, FileMenuBody } from "lists.slint";
-import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle } from "settings.slint";
+import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
 import "fonts/IBMPlexSans.ttf";
 import "fonts/Figtree.ttf";
-export { ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, PaletteInfo, AccentInfo }
+export { ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo }
 
 export struct TreeRow {
     depth: int,
@@ -1197,6 +1197,74 @@ export component AppWindow inherits Window {
                         label: "Close";
                         glyph: "\u{E8BB}";
                         clicked => { root.window-close(); }
+                    }
+                }
+            }
+            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
+        }
+
+        // ---------------- non-disruptive update banner
+        if UpdateState.banner-visible: Rectangle {
+            background: Theme.c.surface;
+            height: 44px;
+            HorizontalLayout {
+                padding-left: 16px;
+                padding-right: 12px;
+                spacing: 10px;
+                VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 7px;
+                        height: 7px;
+                        border-radius: 4px;
+                        background: UpdateState.staged ? Theme.ok : Theme.accent;
+                    }
+                }
+                HorizontalLayout {
+                    horizontal-stretch: 1;
+                    spacing: 8px;
+                    Text {
+                        text: UpdateState.banner-text;
+                        font-weight: 600;
+                        font-size: Theme.font-small;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    if UpdateState.banner-detail != "": Text {
+                        text: UpdateState.banner-detail;
+                        font-size: Theme.font-small;
+                        color: Theme.text-muted;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                }
+                if UpdateState.can-stop-resume: ThemedButton {
+                    text: "Stop, update & resume";
+                    clicked => { UpdateState.stop-and-update(); }
+                }
+                if !UpdateState.busy: ThemedButton {
+                    text: UpdateState.action-label;
+                    primary: !UpdateState.can-stop-resume;
+                    clicked => { UpdateState.primary-action(); }
+                }
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 6px;
+                    background: upd-x.has-hover ? Theme.hover : transparent;
+                    accessible-role: button;
+                    accessible-label: "Dismiss update notice";
+                    upd-x := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { UpdateState.dismiss(); }
+                    }
+                    Text {
+                        text: "×";
+                        color: Theme.text-muted;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        font-size: 16px;
                     }
                 }
             }

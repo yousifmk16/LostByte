@@ -44,7 +44,8 @@ pub use crate::cpu::CpuLimit;
 pub use registry::{Action, Lossy, PlannedJob, Registry};
 pub use runner::{Queue, QueueHandle, QueueOptions, StartError};
 pub use saved::{
-    LoggedSession, RUN_LOG, RunSession, SAVED_RUN, SavedJob, SavedRun, SavedState, SessionEnd, WORK_DIR, discard_saved_run,
-    load_saved_run, log_session, run_log, run_log_path, saved_run_path, work_root,
+    LoggedSession, RUN_LOCK, RUN_LOG, RunLock, RunSession, SAVED_RUN, SavedJob, SavedRun, SavedState, SessionEnd,
+    WORK_DIR, discard_saved_run, is_run_locked, load_saved_run, log_session, run_lock_path, run_log, run_log_path,
+    saved_run_path, work_root,
 };
 pub use status::{JobId, JobState, JobStatus, QueueEvent, QueueStatus, Stage, Totals};

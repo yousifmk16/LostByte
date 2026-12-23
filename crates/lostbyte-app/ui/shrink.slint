@@ -187,6 +187,10 @@ export global ShrinkState {
     callback resume-saved();
     callback discard-saved();
 
+    // Another LostByte instance currently holds the active-run OS lock (`run.lock`).
+    in property <bool> external-run-active;
+    callback recheck-external();
+
     // "Stop on its own": 0 off, 1 after N more files, 2 at a time of day, 3 after X hours.
     in property <[string]> auto-choices;
     in property <int> auto-mode;
@@ -206,9 +210,9 @@ export global ShrinkState {
     in property <[string]> vmaf-choices;
     in property <int> vmaf-index;
     in property <[string]> audio-choices;
-    in property <int> expert-crf: 28;
-    in property <int> expert-speed: 4;
-    in property <int> expert-audio: 1;
+    in property <int> expert-crf: 33;
+    in property <int> expert-speed: 6;
+    in property <int> expert-audio: 0;
     in property <bool> tight-disk;
     in property <string> exclude-text;
     in property <bool> options-locked;
@@ -919,9 +923,15 @@ component RightOptionsCard inherits Card {
                 options: ShrinkState.min-saving-choices;
                 selected: ShrinkState.min-saving-index;
                 label: "Minimum saving";
-                seg-width: 60px;
+                seg-width: 52px;
                 enabled: !ShrinkState.options-locked;
                 chosen(i) => { ShrinkState.option-chosen(0, i); }
+            }
+            Text {
+                text: "Applies to lossy videos & photos · lossless always kept";
+                font-size: Theme.font-small - 1px;
+                color: Theme.text-muted;
+                wrap: word-wrap;
             }
         }
 
@@ -1823,7 +1833,39 @@ export component ShrinkPage inherits Rectangle {
             width: max(0px, root.width - 48px);
             spacing: 16px;
 
-            if ShrinkState.resume-text != "" && !ShrinkState.show-strip: Enter { height: rc.preferred-height; rc := ResumeCard { } }
+            if ShrinkState.external-run-active: Rectangle {
+                background: Theme.warn.with-alpha(0.10);
+                border-width: 1px;
+                border-color: Theme.warn.with-alpha(0.45);
+                border-radius: Theme.radius;
+                HorizontalLayout {
+                    padding: 14px;
+                    spacing: 12px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 2px;
+                        Text {
+                            text: "Another LostByte instance is currently shrinking files";
+                            font-weight: 700;
+                            color: Theme.text;
+                        }
+                        Text {
+                            text: "Your in-progress run is protected and will not be interrupted. Let it finish or click 'Stop and save' there first.";
+                            font-size: Theme.font-small;
+                            color: Theme.text-muted;
+                            wrap: word-wrap;
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            text: "Check again";
+                            clicked => { ShrinkState.recheck-external(); }
+                        }
+                    }
+                }
+            }
+            if ShrinkState.resume-text != "" && !ShrinkState.show-strip && !ShrinkState.external-run-active: Enter { height: rc.preferred-height; rc := ResumeCard { } }
             if ShrinkState.show-strip: ProgressView { vertical-stretch: 1; }
             if ShrinkState.phase == 0 && !ShrinkState.show-strip: Enter {
                 vertical-stretch: 1;

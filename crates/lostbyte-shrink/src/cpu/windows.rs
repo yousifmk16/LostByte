@@ -209,3 +209,40 @@ fn thread_ids(pid: u32) -> Vec<u32> {
     }
     ids
 }
+
+/// Prevents Windows from entering idle system sleep while held on a worker thread.
+/// Explicitly `!Send` so `Drop` always clears the state on the same thread that set it.
+pub struct KeepAwake(std::marker::PhantomData<*const ()>);
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn SetThreadExecutionState(es_flags: u32) -> u32;
+}
+
+const ES_CONTINUOUS: u32 = 0x8000_0000;
+const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+
+impl KeepAwake {
+    pub fn new() -> Self {
+        // SAFETY: plain Win32 call with documented execution-state flags; no pointers.
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
+        }
+        Self(std::marker::PhantomData)
+    }
+}
+
+impl Default for KeepAwake {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for KeepAwake {
+    fn drop(&mut self) {
+        // SAFETY: clears ES_SYSTEM_REQUIRED on the same thread that set it.
+        unsafe {
+            let _ = SetThreadExecutionState(ES_CONTINUOUS);
+        }
+    }
+}

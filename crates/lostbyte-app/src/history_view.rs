@@ -103,7 +103,10 @@ pub fn connect(ui: &AppWindow) {
     let generation = next_generation();
     background("history-recover", move || {
         let path = journal_path();
-        let notice = if path.exists() {
+        let locked = lostbyte_shrink::queue::is_run_locked(&path);
+        let notice = if locked {
+            Some("Another LostByte instance is currently shrinking files. Leave it running or click 'Stop and save' there first.".to_string())
+        } else if path.exists() {
             match recover_on_startup(&path, &*recycler()) {
                 Ok(report) => model::recovery_notice(&report),
                 Err(e) => Some(format!(
@@ -114,13 +117,19 @@ pub fn connect(ui: &AppWindow) {
             None
         };
         // After recovery, so a run the app never ended is settled against a clean journal.
-        let saved = crate::shrink_view::check_saved_run();
+        // Never settle or touch saved-run.json while another instance holds run.lock.
+        let saved = if locked {
+            None
+        } else {
+            crate::shrink_view::check_saved_run()
+        };
         let loaded = load(&path);
         let _ = slint::invoke_from_event_loop(move || {
             with_ui(|ui| {
                 if let Some(n) = notice {
                     ui.global::<HistoryState>().set_notice(n.into());
                 }
+                crate::shrink_view::set_external_locked(&ui, locked);
                 crate::shrink_view::show_saved(&ui, saved, true);
             });
             show(generation, loaded);

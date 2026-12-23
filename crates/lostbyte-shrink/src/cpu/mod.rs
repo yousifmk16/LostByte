@@ -180,11 +180,11 @@ impl CpuLimit {
     }
 
     /// Stall timeouts for child processes are stretched by this much: a process held to a
-    /// sliver of the CPU reports progress far less often. 1 at 100%, up to 20.
+    /// sliver of the CPU reports progress far less often. 1 at 100%, rounds up (e.g. 2 at 80%), up to 20.
     pub fn slowdown(&self) -> u32 {
         match self.percent() {
             0 => 20,
-            p => (100 / u32::from(p)).clamp(1, 20),
+            p => 100u32.div_ceil(u32::from(p)).clamp(1, 20),
         }
     }
 
@@ -232,6 +232,33 @@ impl CpuLimit {
             c.list.push(Tracked { key });
         }
         Adopted { limit: self.clone(), key }
+    }
+}
+
+/// Guard that keeps the system awake while a shrink worker is actively processing a file.
+pub struct KeepAwake {
+    #[cfg(windows)]
+    _inner: windows::KeepAwake,
+    #[cfg(not(windows))]
+    _inner: std::marker::PhantomData<*const ()>,
+}
+
+impl KeepAwake {
+    pub fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self { _inner: windows::KeepAwake::new() }
+        }
+        #[cfg(not(windows))]
+        {
+            Self { _inner: std::marker::PhantomData }
+        }
+    }
+}
+
+impl Default for KeepAwake {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

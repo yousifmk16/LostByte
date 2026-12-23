@@ -35,6 +35,8 @@ use crate::{Shrinker, Skip, temp_output_for};
 pub struct Options {
     /// Minimum saving as a fraction of the original size (0.10 = 10%). Smaller wins are skipped.
     pub min_saving: f64,
+    /// When true (default), lossless results keep any strictly smaller output regardless of `min_saving`.
+    pub keep_any_lossless: bool,
     /// Nearly-full-disk mode: lossless results delete the original outright instead of
     /// recycling it (the Recycle Bin lives on the same volume, so recycling frees nothing),
     /// and the free-space check asks only for the estimated output size. Lossy results are
@@ -53,6 +55,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             min_saving: 0.10,
+            keep_any_lossless: true,
             tight_disk: false,
             free_space_margin: 64 * 1024 * 1024,
             recycler: Arc::new(TrashRecycler),
@@ -292,14 +295,18 @@ pub fn run_staged(
         Ok(_) => return fail(out, Status::Failed("shrinker produced an empty output".into())),
         Err(e) => return fail(out, Status::Failed(format!("shrinker output missing: {e}"))),
     };
+    if after >= before {
+        return fail(out, Status::Skipped("output was not smaller than the original".into()));
+    }
     let saving = if before == 0 { 0.0 } else { 1.0 - after as f64 / before as f64 };
-    if saving < opts.min_saving {
+    let threshold = if !candidate.lossy && opts.keep_any_lossless { 0.0 } else { opts.min_saving };
+    if threshold > 0.0 && saving < threshold {
         return fail(
             out,
             Status::Skipped(format!(
                 "saving {:.1}% is below the {:.0}% threshold",
                 saving * 100.0,
-                opts.min_saving * 100.0
+                threshold * 100.0
             )),
         );
     }

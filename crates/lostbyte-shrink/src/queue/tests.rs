@@ -438,7 +438,9 @@ fn skip_and_fail_reasons() {
     let paths = [env.file("1.a", 5000), env.file("2.b", 5000), env.file("3.c", 5000), env.file("4.dat", 5000)];
     let jobs = reg.plan(&paths);
     assert_eq!(jobs.len(), 3, "no shrinker takes 4.dat");
-    let q = Queue::start(jobs, env.options()).unwrap();
+    let mut qopts = env.options();
+    qopts.keep_any_lossless = false;
+    let q = Queue::start(jobs, qopts).unwrap();
     let s = q.wait_timeout(WAIT).unwrap();
     let reason = |i: usize| match &s.jobs[i].state {
         JobState::Skipped { reason } => reason.clone(),
@@ -736,7 +738,9 @@ fn video_job_reports_progress_and_finishes() {
     assert_eq!(jobs.len(), 1);
     assert!(jobs[0].action.is_video() && jobs[0].lossy);
     let before = fs::metadata(&clip).unwrap().len();
-    let q = Queue::start(jobs, env.options()).unwrap();
+    let mut qopts = env.options();
+    qopts.keep_any_lossless = false;
+    let q = Queue::start(jobs, qopts).unwrap();
     let rx = q.subscribe();
     let s = q.wait_timeout(Duration::from_secs(300)).unwrap();
     let events = drain(&rx);
@@ -758,7 +762,9 @@ fn video_cancel_kills_running_encode() {
     };
     let before = fs::read(&clip).unwrap();
     let jobs = Registry::with_defaults(VideoConfig::default()).plan(&[&clip]);
-    let q = Queue::start(jobs, env.options()).unwrap();
+    let mut qopts = env.options();
+    qopts.keep_any_lossless = false;
+    let q = Queue::start(jobs, qopts).unwrap();
     let rx = q.subscribe();
     loop {
         match rx.recv_timeout(WAIT).unwrap() {

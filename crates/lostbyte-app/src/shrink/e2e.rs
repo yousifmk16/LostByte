@@ -83,7 +83,7 @@ fn demo_folder_end_to_end() {
     qopts.recycler = bin.clone();
     let run = |qopts: lostbyte_shrink::queue::QueueOptions| {
         let t = Instant::now();
-        let q = Queue::start(jobs::planned(&jobs_list, Preset::KeepQuality, None, &opts), qopts).unwrap();
+        let q = Queue::start(jobs::planned(&jobs_list, Preset::KeepQuality, None, &opts, 100), qopts).unwrap();
         q.pause();
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(q.snapshot().paused);

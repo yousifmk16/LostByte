@@ -27,9 +27,17 @@ fn slots_and_rest_follow_the_percent() {
 #[test]
 fn slowdown_stretches_stall_timeouts() {
     assert_eq!(CpuLimit::new(100).slowdown(), 1);
+    assert_eq!(CpuLimit::new(80).slowdown(), 2);
+    assert_eq!(CpuLimit::new(60).slowdown(), 2);
     assert_eq!(CpuLimit::new(50).slowdown(), 2);
     assert_eq!(CpuLimit::new(1).slowdown(), 20);
     assert_eq!(CpuLimit::new(0).slowdown(), 20);
+}
+
+#[test]
+fn keep_awake_guard_constructs_and_drops() {
+    let guard = KeepAwake::new();
+    drop(guard);
 }
 
 #[test]

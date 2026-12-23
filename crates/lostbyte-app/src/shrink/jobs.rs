@@ -111,9 +111,11 @@ pub fn run_settings(
     root: Option<&Path>,
 ) -> serde_json::Value {
     serde_json::json!({
+        "schema": super::options::OPTIONS_SCHEMA,
         "jpeg": opts.jpeg,
         "png": opts.png,
         "min_saving": opts.min_saving,
+        "min_saving_pct": opts.min_saving_pct(),
         "tight_disk": opts.tight_disk,
         "vmaf": opts.vmaf,
         "video_mode": video_mode,
@@ -131,7 +133,10 @@ pub fn settings_of(v: &serde_json::Value, base: &Options) -> (Options, usize, bo
     let n = |key: &str, d: usize| v.get(key).and_then(serde_json::Value::as_u64).map_or(d, |x| x as usize);
     o.jpeg = n("jpeg", o.jpeg);
     o.png = n("png", o.png);
-    o.min_saving = n("min_saving", o.min_saving);
+    let schema = v.get("schema").and_then(serde_json::Value::as_u64).map(|x| x as u32);
+    let min_saving_pct = v.get("min_saving_pct").and_then(serde_json::Value::as_u64).map(|x| x as u32);
+    let min_saving_raw = v.get("min_saving").and_then(serde_json::Value::as_u64).map(|x| x as usize);
+    o.min_saving = super::options::resolve_min_saving(schema, min_saving_pct, min_saving_raw, o.min_saving);
     o.vmaf = n("vmaf", o.vmaf);
     o.tight_disk = v.get("tight_disk").and_then(serde_json::Value::as_bool).unwrap_or(o.tight_disk);
     let video_mode = if let Some(m) = v.get("video_mode").and_then(serde_json::Value::as_u64) {
@@ -194,12 +199,17 @@ fn demo_segment_seconds() -> Option<f64> {
 
 /// The plan's jobs as queue jobs, in the same order (queue job id = index in `jobs`).
 /// The action follows the page's group, not the file extension.
-/// FFmpeg gets no thread cap: the queue's live CPU limit holds it to its share instead
-/// (a Windows Job Object), which can change while it encodes.
-pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &Options) -> Vec<PlannedJob> {
+/// Under a partial CPU limit (`1..=99`), gives SVT-AV1 a matching thread budget so it does not
+/// spawn unbounded threads fighting the Windows Job Object cap.
+pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &Options, cpu_percent: u8) -> Vec<PlannedJob> {
     let png: Arc<dyn Shrinker> = Arc::new(opts.png_shrinker());
     let jpeg: Arc<dyn Shrinker> = Arc::new(opts.jpeg_shrinker());
     let pdf: Arc<dyn Shrinker> = Arc::new(PdfShrinker::lossless());
+    let threads = if (1..100).contains(&cpu_percent) {
+        CpuLimit::new(cpu_percent).slots()
+    } else {
+        0
+    };
     let video = Arc::new(VideoShrinker::new(VideoConfig {
         preset: video,
         expert,
@@ -207,6 +217,7 @@ pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &
         allow_lossy_features: true,
         probe_for_estimate: false,
         vmaf_min: opts.vmaf_min(),
+        threads,
         segment_seconds: demo_segment_seconds().unwrap_or(lostbyte_shrink::video::DEFAULT_SEGMENT_SECONDS),
         ..VideoConfig::default()
     }));
@@ -358,14 +369,14 @@ pub(crate) mod tests {
             job(Kind::Pdf, "b.pdf".into(), 100),
             job(Kind::Jpeg, "c.jpg".into(), 100),
         ];
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
+        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100);
         assert_eq!(p.len(), 3);
         assert!(p[1].label.to_lowercase().contains("pdf"), "{}", p[1].label);
         assert!(p[2].lossy, "ratio 0.5 is a re-encode");
         assert!(!p[0].lossy && !p[1].lossy);
         assert_eq!(p[0].estimated_saving, 50);
         let lossless = Options { jpeg: 3, ..Options::default() };
-        let p = planned(&jobs, Preset::KeepQuality, None, &lossless);
+        let p = planned(&jobs, Preset::KeepQuality, None, &lossless, 100);
         assert!(!p[2].lossy, "lossless only never re-encodes");
     }
 
@@ -390,7 +401,7 @@ pub(crate) mod tests {
             ..Options::default()
         };
         let settings = run_settings(&opts, 3, true, Some(&root));
-        let planned_jobs = planned(&jobs, Preset::HevcSlow, opts.expert_video(true), &opts);
+        let planned_jobs = planned(&jobs, Preset::HevcSlow, opts.expert_video(true), &opts, 100);
         assert_eq!(planned_jobs[0].tag, "video");
         let saved = SavedRun::new(&planned_jobs, settings);
         let text = serde_json::to_string(&saved).unwrap();
@@ -429,7 +440,7 @@ pub(crate) mod tests {
         jobs[2].mode = Some(Mode::Encode);
         jobs[3].mode = Some(Mode::Both);
         jobs[4].mode = Some(Mode::Both);
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
+        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100);
         assert!(p[0].lossy && !p[1].lossy);
         assert_eq!(p[2].label, "pdf (images)");
         assert!(p[2].lossy && !p[3].lossy && p[4].lossy && p[4].action.is_video());
@@ -446,7 +457,7 @@ pub(crate) mod tests {
 
     #[test]
     fn queue_options_follow_the_page_options() {
-        let o = options(&Options { min_saving: 3, tight_disk: true, ..Options::default() }, CpuLimit::default(), None);
+        let o = options(&Options { min_saving: 4, tight_disk: true, ..Options::default() }, CpuLimit::default(), None);
         assert!((o.min_saving - 0.30).abs() < 1e-9 && o.tight_disk);
         assert_eq!(o.free_space_margin, FREE_MARGIN);
         assert_eq!(o.cpu.percent(), 100);
@@ -459,7 +470,7 @@ pub(crate) mod tests {
         cpu.set(5);
         assert_eq!(o.cpu.percent(), 5, "the queue shares the page's limit");
         let jobs = vec![job(Kind::Video, "a.mp4".into(), 100)];
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
+        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100);
         let Action::Video(v) = &p[0].action else {
             panic!("video job expected");
         };
@@ -480,7 +491,7 @@ pub(crate) mod tests {
             job(Kind::Png, bad.clone(), 100_000),
         ];
         let q = Queue::start(
-            planned(&jobs, Preset::KeepQuality, None, &Options::default()),
+            planned(&jobs, Preset::KeepQuality, None, &Options::default(), 100),
             test_options(&dir),
         )
         .unwrap();
@@ -501,5 +512,18 @@ pub(crate) mod tests {
             "untouched"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_of_migrates_legacy_min_saving_and_reads_schema_2() {
+        let base = Options::default();
+        let v010 = serde_json::json!({ "min_saving": 1, "video_preset": 0 });
+        let (o, mode, _, _) = settings_of(&v010, &base);
+        assert_eq!(o.min_saving, 2); // 10%
+        assert_eq!(mode, 1);
+
+        let v011 = serde_json::json!({ "schema": 2, "min_saving": 0, "min_saving_pct": 0 });
+        let (o2, _, _, _) = settings_of(&v011, &base);
+        assert_eq!(o2.min_saving, 0); // Any
     }
 }
