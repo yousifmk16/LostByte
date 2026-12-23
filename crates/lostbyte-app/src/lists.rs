@@ -185,6 +185,26 @@ pub fn refreshed(id: i32) {
     change(id, |s, keys| s.retain(keys));
 }
 
+/// After the items got new keys (`to`: the new key of one that is still there). When nothing
+/// that was selected is left, `next` is selected instead.
+pub fn rekey(id: i32, to: impl Fn(u64) -> Option<u64>, next: Option<u64>) {
+    change(id, |s, keys| {
+        let had = !s.is_empty();
+        s.rekey(keys, |&k| to(k));
+        if had
+            && s.is_empty()
+            && let Some(row) = next.and_then(|n| keys.iter().position(|&k| k == n))
+        {
+            s.click(keys, row);
+        }
+    });
+}
+
+/// Key of the row the keyboard is on.
+pub fn focused(id: i32) -> Option<u64> {
+    sel_of(id).focus().copied()
+}
+
 pub fn clear(id: i32) {
     change(id, |s, _| s.clear());
 }

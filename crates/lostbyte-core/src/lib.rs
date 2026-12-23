@@ -7,6 +7,7 @@ pub mod scan;
 pub mod tree;
 pub mod treemap;
 pub mod cache;
+pub mod deleted;
 pub mod classify;
 pub mod export;
 pub mod filter;

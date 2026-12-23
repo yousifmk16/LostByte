@@ -2718,6 +2718,7 @@ dependencies = [
  "miniz_oxide 0.8.9",
  "ntfs-reader",
  "rayon",
+ "tempfile",
  "windows-sys 0.61.2",
 ]
 

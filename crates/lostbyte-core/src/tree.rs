@@ -8,6 +8,7 @@
 //!   4-slot thread-local LRU cache (~128 KiB/thread) for fast sequential reads.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::ops::{Deref, Range};
 use std::path::PathBuf;
@@ -389,6 +390,7 @@ impl NameArena {
 }
 
 /// Flattened input for [`Tree::build_flat`] so cache decode skips allocating millions of `Box<str>`.
+#[derive(Default)]
 pub struct FlatEntries {
     pub parents: Vec<NodeId>,
     pub sizes: Vec<u64>,
@@ -473,10 +475,15 @@ impl Tree {
     }
 
     /// Builds a compact [`Tree`] directly from flat arrays (zero per-entry `Box<str>` allocations).
-    pub fn build_flat(mut flat: FlatEntries, root: NodeId) -> Tree {
+    pub fn build_flat(flat: FlatEntries, root: NodeId) -> Tree {
+        Self::build_flat_in_order(flat, root).0
+    }
+
+    /// [`Tree::build_flat`], with the entry each node came from: `order[node_id]`.
+    fn build_flat_in_order(mut flat: FlatEntries, root: NodeId) -> (Tree, Vec<NodeId>) {
         let n = flat.parents.len();
         if n == 0 || (root as usize) >= n {
-            return Tree::default();
+            return (Tree::default(), Vec::new());
         }
         let is_dir = |i: usize| (flat.flags[i] & 1) != 0;
         let is_hidden = |i: usize| (flat.flags[i] & 2) != 0;
@@ -638,7 +645,6 @@ impl Tree {
             }
         }
 
-        drop(bfs);
         drop(temp_children);
         drop(counts);
         drop(starts);
@@ -651,7 +657,51 @@ impl Tree {
         big_sizes.shrink_to_fit();
         let names = NameArena::from_raw(&out_names);
         drop(out_names);
-        Tree { nodes, dirs, big_sizes, names, root: 0, orphans, virtual_root: false }
+        (Tree { nodes, dirs, big_sizes, names, root: 0, orphans, virtual_root: false }, bfs)
+    }
+
+    /// This tree without the nodes in `gone` and what is in them, the sizes above them brought
+    /// up to date. Also tells where the nodes went: `map[old_id]` is the new id, [`NO_PARENT`]
+    /// for one that is not there any more. The root always stays.
+    pub fn without(&self, gone: &HashSet<NodeId>) -> (Tree, Vec<NodeId>) {
+        let n = self.nodes.len();
+        let mut map = vec![NO_PARENT; n];
+        let mut flat = FlatEntries::default();
+        let mut kept: Vec<NodeId> = Vec::with_capacity(n);
+        let raw = self.names.decompress_all();
+        for id in 0..n as NodeId {
+            let i = id as usize;
+            let node = self.node(id);
+            // A folder comes before what is in it, so its new place is known by now.
+            let parent = if id == self.root { NO_PARENT } else { map.get(node.parent as usize).copied().unwrap_or(NO_PARENT) };
+            if id != self.root && (parent == NO_PARENT || gone.contains(&id)) {
+                continue;
+            }
+            map[i] = kept.len() as NodeId;
+            kept.push(id);
+            let (s, e) = self.name_bounds(id);
+            flat.name_offs.push(flat.names.len() as u32);
+            flat.names.extend_from_slice(&raw[s..e]);
+            flat.parents.push(parent);
+            flat.sizes.push(if node.is_dir { 0 } else { node.size });
+            flat.modified.push(node.modified);
+            flat.flags.push(u8::from(node.is_dir) | (u8::from(node.hidden) << 1));
+        }
+        flat.name_offs.push(flat.names.len() as u32);
+        drop(raw);
+        let (mut tree, order) = Self::build_flat_in_order(flat, 0);
+        tree.virtual_root = self.virtual_root;
+        tree.orphans = self.orphans;
+        map.fill(NO_PARENT);
+        for (new, &entry) in order.iter().enumerate() {
+            map[kept[entry as usize] as usize] = new as NodeId;
+        }
+        (tree, map)
+    }
+
+    /// The root only holds several scanned places together.
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_root
     }
 
     /// One tree holding several scanned trees under a root named `label` (for example several

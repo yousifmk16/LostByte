@@ -99,6 +99,15 @@ impl Op {
         }
     }
 
+    /// Where it deletes: the items, or the folders it empties.
+    pub fn paths(&self) -> Vec<PathBuf> {
+        match self {
+            Op::Trash { path, .. } => vec![path.clone()],
+            Op::TrashMany { items, .. } => items.iter().map(|(p, _)| p.clone()).collect(),
+            Op::CleanTemp { places, builds, .. } => places.iter().map(|(_, p)| p).chain(builds).cloned().collect(),
+        }
+    }
+
     /// Whether the run can be stopped part way, and what the button says.
     pub fn cancel_text(&self) -> Option<&'static str> {
         match self {
@@ -122,7 +131,7 @@ pub struct Done {
     pub ok: bool,
     /// One sentence for the strip and the notice.
     pub message: String,
-    /// Items moved to the Recycle Bin (the scan on Analyze no longer matches the disk).
+    /// Items moved to the Recycle Bin and build folders deleted.
     pub gone: Vec<PathBuf>,
 }
 
@@ -130,7 +139,13 @@ pub struct Done {
 pub fn start(op: Op, control: Arc<Control>, finish: impl FnOnce(Done) + Send + 'static) {
     std::thread::Builder::new()
         .name("temp-files-op".into())
-        .spawn(move || finish(run(op, &control)))
+        .spawn(move || {
+            let paths = op.paths();
+            let done = run(op, &control);
+            // Saved scans still list what is gone now.
+            let _ = lostbyte_core::deleted::note(&lostbyte_core::cache::default_dir(), &paths, lostbyte_core::cache::now());
+            finish(done);
+        })
         .expect("spawn temporary files thread");
 }
 
