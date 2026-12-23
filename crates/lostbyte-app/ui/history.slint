@@ -5,7 +5,7 @@
 import { ListView, ComboBox, LineEdit } from "std-widgets.slint";
 import { Theme, ThemedButton, Card, Enter } from "theme.slint";
 import { LinkButton, Tag, RowButton, Divider, ColumnHeader, PageHeader, InfoLine, Banner, EmptyHero, SkeletonRows, Icons24, Disclosure } from "widgets.slint";
-import { RowFill, RowTouch, ListKeys } from "lists.slint";
+import { RowFill, RowTouch, ListKeys, ListScroll } from "lists.slint";
 
 // One change from the journal.
 export struct HistoryRow {
@@ -86,6 +86,7 @@ global Cols {
     out property <length> state: 210px;
     out property <length> action: 84px;
     out property <length> gap: 16px;
+    out property <length> row: Theme.row-height + 26px;
 }
 
 component ChangeRow inherits Rectangle {
@@ -93,7 +94,7 @@ component ChangeRow inherits Rectangle {
     in property <bool> first;
     in property <int> index;
     callback focus-list();
-    height: Theme.row-height + 26px;
+    height: Cols.row;
     accessible-role: list-item;
     accessible-label: item.name + ", " + item.action + ", " + item.sizes + ", " + item.date + ", " + item.state + ", " + item.state-detail;
 
@@ -110,7 +111,6 @@ component ChangeRow inherits Rectangle {
     touch := RowTouch {
         list: 3;
         index: root.index;
-        row-height: root.height;
         focus-list => { root.focus-list(); }
     }
     HorizontalLayout {
@@ -439,8 +439,21 @@ export component HistoryPage inherits Rectangle {
                         }
                         Divider { y: parent.height - 1px; width: parent.width; }
                     }
-                    history-keys := ListKeys { list: 3; }
-                    ListView {
+                    history-keys := ListKeys {
+                        list: 3;
+                        view-height: history-list.visible-height;
+                        row-height: Cols.row;
+                    }
+                    ListScroll {
+                        list: 3;
+                        row-height: Cols.row;
+                        rows-y: history-list.absolute-position.y + history-list.content-y;
+                        view-y: history-list.absolute-position.y;
+                        view-height: history-list.visible-height;
+                        content-height: history-list.content-height;
+                        content-y <=> history-list.content-y;
+                    }
+                    history-list := ListView {
                         vertical-stretch: 1;
                         for r[i] in HistoryState.rows: ChangeRow {
                             item: r;

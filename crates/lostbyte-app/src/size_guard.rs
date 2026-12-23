@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::path::PathBuf;
 
 use slint::winit_030::winit::dpi::PhysicalSize;
-use slint::winit_030::winit::event::WindowEvent;
+use slint::winit_030::winit::event::{ElementState, MouseButton, WindowEvent};
 use slint::winit_030::{EventResult, WinitWindowAccessor};
 
 const MAX_SIDE: u32 = i16::MAX as u32;
@@ -51,6 +51,14 @@ pub fn install(window: &slint::Window, mut on_drop: impl FnMut(DropEvent) + 'sta
         }
         WindowEvent::DroppedFile(path) => {
             on_drop(DropEvent::Drop(path.clone()));
+            EventResult::Propagate
+        }
+        WindowEvent::CursorMoved { position, .. } => {
+            crate::lists::pointer_moved((position.y / f64::from(w.scale_factor().max(0.1))) as f32);
+            EventResult::Propagate
+        }
+        WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } | WindowEvent::Focused(false) => {
+            crate::lists::pointer_released();
             EventResult::Propagate
         }
         _ => EventResult::Propagate,

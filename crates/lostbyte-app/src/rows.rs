@@ -112,6 +112,19 @@ impl FlatRows {
         }
     }
 
+    /// What ← (or → with `right`) does on row `index`: whether the row opens or closes, and the
+    /// row to go to. As in Explorer, ← closes an open folder and otherwise goes to the folder
+    /// the row is in; → opens a closed folder and otherwise goes to its first row.
+    pub fn sideways(&self, tree: &Tree, index: usize, right: bool) -> Option<(bool, usize)> {
+        let row = self.rows.get(index)?;
+        Some(match (right, row.expanded) {
+            (false, true) => (true, index),
+            (false, false) => (false, self.rows[..index].iter().rposition(|r| r.depth < row.depth).unwrap_or(index)),
+            (true, true) => (false, index + 1),
+            (true, false) => (tree.shown_children(row.id, self.show_hidden).next().is_some(), index),
+        })
+    }
+
     /// Opens every folder on the way to `id` so it becomes visible.
     /// Returns the changes made (in order) and the row index of `id`.
     pub fn reveal(&mut self, tree: &Tree, id: NodeId) -> (Vec<Change>, Option<usize>) {
@@ -276,6 +289,17 @@ impl TreeModel {
         self.notify.row_changed(index);
         self.apply(change);
         self.report();
+    }
+
+    /// ← or → on the row at `index`: opens or closes it when that is what the key does, and
+    /// returns the row to go to.
+    pub fn sideways(&self, index: usize, right: bool) -> Option<usize> {
+        let tree = self.tree.borrow().clone()?;
+        let (toggles, to) = self.flat.borrow().sideways(&tree, index, right)?;
+        if toggles {
+            self.toggle(index);
+        }
+        Some(to)
     }
 
     /// Opens the folders down to `id` and returns its row.
@@ -533,6 +557,29 @@ pub(crate) mod tests {
             .iter()
             .map(|r| format!("{}{}", " ".repeat(r.depth as usize), t.name(r.id)))
             .collect()
+    }
+
+    #[test]
+    fn left_and_right_go_in_and_out_of_folders() {
+        let t = sample();
+        let m = TreeModel::default();
+        m.set_tree(Some(Arc::new(t)), Rc::default(), Arc::default());
+        let open = |i: usize| m.entry(i).unwrap().expanded;
+        // root, big, top.bin, small
+        assert_eq!(m.sideways(1, true), Some(1), "opens the folder and stays on it");
+        assert!(open(1) && m.row_count() == 7);
+        assert_eq!(m.sideways(1, true), Some(2), "on an open folder: its first row");
+        assert_eq!(m.sideways(2, true), Some(2), "nothing to open on a file");
+        // big, b.mp4, c.jpg, deep
+        assert_eq!(m.sideways(4, false), Some(1), "from a closed folder to the one it is in");
+        assert!(open(1), "going to a folder leaves it open");
+        assert_eq!(m.sideways(1, false), Some(1), "closes the open folder");
+        assert!(!open(1) && m.row_count() == 4);
+        assert_eq!(m.sideways(1, false), Some(0));
+        assert_eq!(m.sideways(0, false), Some(0));
+        assert!(m.row_count() == 1, "the top closes too");
+        assert_eq!(m.sideways(0, false), Some(0), "nothing above the top");
+        assert_eq!(m.sideways(9, false), None);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 
 use crate::selection::Selection;
 use crate::shrink_view::modes::{self, Mode};
-use crate::{AppWindow, ListSel, MenuEntry};
+use crate::{AppWindow, ListSel, MenuEntry, RowSpan};
 
 pub const TREE: i32 = 0;
 pub const BIGGEST: i32 = 1;
@@ -58,7 +58,19 @@ pub trait FileList {
     fn show(&self, sel: &Selection<u64>);
     /// A plain click (no Ctrl or Shift) or Enter on a row: the list's own action.
     fn clicked(&self, _row: usize) {}
-    fn scroll_to(&self, _row: usize) {}
+    /// ← or → on a row, in a list with folders: opens or closes it, and tells which row to go to.
+    fn sideways(&self, _row: usize, _right: bool) -> Option<usize> {
+        None
+    }
+    /// Top and height of a row in the list, where a plain row is `h` tall.
+    fn row_span(&self, row: usize, h: f32) -> (f32, f32) {
+        (row as f32 * h, h)
+    }
+    /// The row at `y` from the top of the first one; before and past the list it may name a
+    /// row that is not there.
+    fn row_at(&self, y: f32, h: f32) -> i64 {
+        (y / h.max(1.0)).floor() as i64
+    }
     /// ← and → in the preview go through every row, not only the selected ones.
     fn browse_all(&self) -> bool {
         true
@@ -222,9 +234,14 @@ pub fn connect(ui: &AppWindow) {
             l.clicked(row);
         }
     });
-    s.on_dragged(|id, from, to| {
+    s.on_dragged(|id, from, y, h| {
         cancel_menu_estimate();
-        change(id, |s, keys| s.drag(keys, i64::from(from), i64::from(to)));
+        let Some(to) = list(id).map(|l| l.row_at(y, h)) else { return };
+        change(id, |s, keys| s.drag(keys, i64::from(from), to));
+    });
+    s.on_row_span(|id, row, h| {
+        let (top, height) = list(id).map_or((0.0, 0.0), |l| l.row_span(row.max(0) as usize, h));
+        RowSpan { top, height }
     });
     s.on_activated(|id, row| {
         let item = list(id).and_then(|l| l.item(row.max(0) as usize));
@@ -233,6 +250,7 @@ pub fn connect(ui: &AppWindow) {
         }
     });
     s.on_key(key);
+    s.on_page(page);
     s.on_menu(|id, row, x, y| open_menu(id, row.max(0) as usize, x, y));
     s.on_menu_chosen(|what| {
         let Some((id, items)) = with(|l| {
@@ -245,6 +263,32 @@ pub fn connect(ui: &AppWindow) {
         };
         run(id, what.as_str(), &items);
     });
+}
+
+/// The pointer moved to `y` in the window. While rows are being selected by dragging, the list
+/// follows it even after the row the drag started on scrolled away.
+pub fn pointer_moved(y: f32) {
+    let Some(ui) = ui() else { return };
+    let s = ui.global::<ListSel>();
+    if s.get_drag_list() >= 0 {
+        s.set_drag_y(y);
+    }
+}
+
+/// The left button came up, or the window lost the pointer: ends a drag.
+pub fn pointer_released() {
+    if let Some(ui) = ui() {
+        ui.global::<ListSel>().set_drag_list(-1);
+    }
+}
+
+/// Scrolls list `id` until `row` shows.
+fn reveal(id: i32, row: usize) {
+    let Some(ui) = ui() else { return };
+    let s = ui.global::<ListSel>();
+    s.set_reveal_list(id);
+    s.set_reveal_row(row as i32);
+    s.set_reveal_count(s.get_reveal_count().wrapping_add(1));
 }
 
 /// For screenshots: `LOSTBYTE_DEMO_SELECT=1:0,2,3@640,420` selects rows 0, 2 and 3 of list 1
@@ -280,21 +324,54 @@ pub fn demo_from_env() {
     std::mem::forget(timer);
 }
 
+/// How many rows from row `from` on, not counting it, fit in `view`: at least one.
+fn rows_in_view(l: &dyn FileList, from: usize, last: usize, down: bool, view: f32, h: f32) -> i64 {
+    let (mut at, mut used, mut rows) = (from, 0.0, 0);
+    while if down { at < last } else { at > 0 } {
+        at = if down { at + 1 } else { at - 1 };
+        used += l.row_span(at, h).1.max(1.0);
+        // Half a pixel off for rounding.
+        if used > view + 0.5 {
+            break;
+        }
+        rows += 1;
+    }
+    rows.max(1)
+}
+
+/// Page Up and Page Down: as many rows as the list shows at once.
+fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
+    cancel_menu_estimate();
+    let Some(l) = list(id) else { return };
+    let at = change(id, |s, keys| {
+        let rows = s.focus_index(keys).map_or(1, |from| rows_in_view(&*l, from, keys.len() - 1, down, view, h));
+        s.step(keys, if down { rows } else { -rows }, shift)
+    });
+    if let Some(row) = at.flatten() {
+        reveal(id, row);
+    }
+}
+
 fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     cancel_menu_estimate();
     let Some(l) = list(id) else { return false };
     let step = |delta: i64| {
         let at = change(id, |s, keys| s.step(keys, delta, shift)).flatten();
         if let Some(row) = at {
-            l.scroll_to(row);
+            reveal(id, row);
         }
         true
     };
     match name.as_str() {
         "up" => step(-1),
         "down" => step(1),
-        "pageup" => step(-10),
-        "pagedown" => step(10),
+        "left" | "right" if !ctrl && !shift => {
+            let Some(row) = sel_of(id).focus_index(&l.keys()) else { return false };
+            let Some(to) = l.sideways(row, name == "right") else { return false };
+            change(id, |s, keys| s.click(keys, to));
+            reveal(id, to);
+            true
+        }
         "home" => step(i64::MIN / 2),
         "end" => step(i64::MAX / 2),
         "a" if ctrl => {
@@ -416,7 +493,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         line.danger = e.danger;
         lines.push(line);
     }
-    let size: u64 = items.iter().map(|i| i.size).sum();
+    let size = crate::analyze_lists::total_size(&items);
     let title = if items.len() == 1 {
         items[0].path.file_name().map_or_else(|| items[0].path.display().to_string(), |n| n.to_string_lossy().into_owned())
     } else {

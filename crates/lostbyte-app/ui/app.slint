@@ -5,7 +5,7 @@ import { ShrinkState, ShrinkPage, CpuLimit, RunBar } from "shrink.slint";
 import { TempFilesState, TempFilesPage, ConfirmDialog } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
-import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, FileMenuBody } from "lists.slint";
+import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
@@ -86,6 +86,8 @@ export struct Frac {
 
 global Metrics {
     out property <length> row-height: Theme.row-height + 4px;
+    // Biggest files and search results.
+    out property <length> file-row-height: 42px;
     out property <length> col-size: 84px;
     out property <length> col-pct: 150px;
     out property <length> col-files: 70px;
@@ -278,7 +280,6 @@ component TreeRowView inherits Rectangle {
     in property <bool> multi;
     in property <bool> show-files: true;
     in property <bool> show-modified: true;
-    callback clicked();
     callback focus-list();
 
     height: Metrics.row-height;
@@ -291,12 +292,11 @@ component TreeRowView inherits Rectangle {
     accessible-role: list-item;
     accessible-label: item.name + ", " + item.size + (item.expandable ? (item.expanded ? ", open" : ", closed") : "");
     accessible-item-selected: item.selected;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => { ListSel.clicked(0, root.index, false, false); }
 
     touch := RowTouch {
         list: 0;
         index: root.index;
-        row-height: Metrics.row-height;
         focus-list => { root.focus-list(); }
     }
 
@@ -447,18 +447,26 @@ component KindRowView inherits Rectangle {
 
 component FileItemView inherits Rectangle {
     in property <FileItem> item;
+    // The arrow keys are on it (search).
+    in property <bool> current;
     // List number for selection and the right-click menu; -1: plain clicks only (search).
     in property <int> list: -1;
     in property <int> index;
     callback clicked();
     callback focus-list();
-    height: 42px;
+    height: Metrics.file-row-height;
     accessible-role: list-item;
     accessible-label: item.name + ", " + item.size + ", in " + item.folder;
-    accessible-item-selected: item.selected;
-    accessible-action-default => { root.clicked(); }
+    accessible-item-selected: item.selected || root.current;
+    accessible-action-default => {
+        if (root.list < 0) {
+            root.clicked();
+        } else {
+            ListSel.clicked(root.list, root.index, false, false);
+        }
+    }
     RowFill {
-        selected: root.item.selected;
+        selected: root.item.selected || root.current;
         hovered: ta.has-hover;
         pressed: ta.pressed;
     }
@@ -467,7 +475,6 @@ component FileItemView inherits Rectangle {
         list: root.list;
         index: root.index;
         plain: root.list < 0;
-        row-height: root.height;
         plain-clicked => { root.clicked(); }
         focus-list => { root.focus-list(); }
     }
@@ -584,6 +591,8 @@ export component AppWindow inherits Window {
     in property <string> status: "Pick a folder or drive and press Scan.";
     in property <string> volume-text;
     in property <string> scanned-text;
+    // Too narrow for everything in Analyze's top bar.
+    property <bool> tight: root.width < 1280px;
     in property <[CapSeg]> capacity;
 
     in property <[TreeRow]> rows;
@@ -619,6 +628,8 @@ export component AppWindow inherits Window {
     in property <[FileItem]> biggest;
     in property <[FileItem]> search-results;
     in property <string> search-note;
+    // The result the arrow keys are on; Enter picks it.
+    in-out property <int> search-current;
 
     in property <bool> has-tree;
     in property <[PlaceItem]> places;
@@ -771,11 +782,26 @@ export component AppWindow inherits Window {
                     edited(t) => { root.search-edited(t); }
                     accepted => {
                         if (root.search-results.length > 0) {
-                            root.search-chosen(0);
+                            root.search-chosen(root.search-current);
                             search-popup.close();
                         }
                     }
-                    init => { self.focus(); }
+                    // The text box keeps the keyboard, so typing goes on after moving.
+                    key-pressed(e) => {
+                        if (e.text == Key.DownArrow) {
+                            root.search-current = max(0, min(root.search-results.length - 1, root.search-current + 1));
+                            return accept;
+                        }
+                        if (e.text == Key.UpArrow) {
+                            root.search-current = max(0, root.search-current - 1);
+                            return accept;
+                        }
+                        reject
+                    }
+                    init => {
+                        root.search-current = 0;
+                        self.focus();
+                    }
                 }
                 if root.search-note != "": Text {
                     text: root.search-note;
@@ -785,11 +811,27 @@ export component AppWindow inherits Window {
                     height: 34px;
                     vertical-alignment: center;
                 }
-                for f[i] in root.search-results: FileItemView {
-                    item: f;
-                    clicked => {
-                        root.search-chosen(i);
-                        search-popup.close();
+                if root.search-results.length > 0: search-scroll := ScrollView {
+                    property <length> current-y: root.search-current * (Metrics.file-row-height + 8px);
+                    changed current-y => {
+                        if (self.current-y < -self.content-y) {
+                            self.content-y = -self.current-y;
+                        } else if (self.current-y + Metrics.file-row-height > self.visible-height - self.content-y) {
+                            self.content-y = self.visible-height - self.current-y - Metrics.file-row-height;
+                        }
+                    }
+                    // Up to 12 results: more than a small window has room for.
+                    height: min(root.search-results.length * (Metrics.file-row-height + 8px) - 8px, root.height - 250px);
+                    VerticalLayout {
+                        spacing: 8px;
+                        for f[i] in root.search-results: FileItemView {
+                            item: f;
+                            current: i == root.search-current;
+                            clicked => {
+                                root.search-chosen(i);
+                                search-popup.close();
+                            }
+                        }
                     }
                 }
             }
@@ -1334,6 +1376,11 @@ export component AppWindow inherits Window {
                     Card {
                         height: 58px;
                         HorizontalLayout {
+                            // Placed by hand, so that `tight` does not depend on itself.
+                            x: 0px;
+                            y: 0px;
+                            width: parent.width;
+                            height: parent.height;
                             padding-left: 12px;
                             padding-right: 12px;
                             padding-top: 11px;
@@ -1416,8 +1463,9 @@ export component AppWindow inherits Window {
                                         font-weight: 600;
                                         color: Theme.text;
                                         vertical-alignment: center;
+                                        overflow: elide;
                                     }
-                                    Text {
+                                    if !root.tight: Text {
                                         text: root.scanned-text;
                                         font-size: Theme.font-body - 1px;
                                         color: Theme.text-muted;
@@ -1453,7 +1501,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                             search-btn := Rectangle {
-                                width: 230px;
+                                width: root.tight ? 130px : 230px;
                                 border-radius: 9px;
                                 border-width: 1px;
                                 border-color: sb.has-hover && root.has-tree ? Theme.line-strong.mix(Theme.text, 0.8) : Theme.control-border;
@@ -1477,7 +1525,7 @@ export component AppWindow inherits Window {
                                         Glyph { commands: "M16 10.5 A5.5 5.5 0 1 1 5 10.5 A5.5 5.5 0 1 1 16 10.5 Z M14.6 14.6 L20 20"; }
                                     }
                                     Text { text: "Search"; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; horizontal-stretch: 1; }
-                                    VerticalLayout {
+                                    if !root.tight: VerticalLayout {
                                         alignment: center;
                                         Rectangle {
                                             width: kbd.preferred-width + 12px;
@@ -1563,7 +1611,11 @@ export component AppWindow inherits Window {
                                     // The selection: one rectangle that glides to the selected row.
                                     property <length> sel-y: max(0, root.selected-row) * Metrics.row-height;
                                     animate sel-y { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-                                    tree-keys := ListKeys { list: 0; }
+                                    tree-keys := ListKeys {
+                                        list: 0;
+                                        view-height: tree-list.visible-height;
+                                        row-height: Metrics.row-height;
+                                    }
                                     if root.selected-row >= 0 && !root.tree-multi: Rectangle {
                                         x: 0;
                                         y: parent.sel-y + tree-list.content-y;
@@ -1581,6 +1633,15 @@ export component AppWindow inherits Window {
                                             border-radius: 1.5px;
                                             background: Theme.accent;
                                         }
+                                    }
+                                    ListScroll {
+                                        list: 0;
+                                        row-height: Metrics.row-height;
+                                        rows-y: tree-list.absolute-position.y + tree-list.content-y;
+                                        view-y: tree-list.absolute-position.y;
+                                        view-height: tree-list.visible-height;
+                                        content-height: tree-list.content-height;
+                                        content-y <=> tree-list.content-y;
                                     }
                                     tree-list := ListView {
                                         width: parent.width;
@@ -1788,7 +1849,7 @@ export component AppWindow inherits Window {
                                     padding-top: 8px;
                                     for i in 5: Shimmer { height: 12px; radius: 6px; }
                                 }
-                                ListView {
+                                big-list := ListView {
                                     vertical-stretch: 1;
                                     for f[i] in root.biggest: FileItemView {
                                         item: f;
@@ -1798,7 +1859,20 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            big-keys := ListKeys { list: 1; }
+                            big-keys := ListKeys {
+                                list: 1;
+                                view-height: big-list.visible-height;
+                                row-height: Metrics.file-row-height;
+                            }
+                            ListScroll {
+                                list: 1;
+                                row-height: Metrics.file-row-height;
+                                rows-y: big-list.absolute-position.y + big-list.content-y;
+                                view-y: big-list.absolute-position.y;
+                                view-height: big-list.visible-height;
+                                content-height: big-list.content-height;
+                                content-y <=> big-list.content-y;
+                            }
                         }
 
                         SplitHandle {

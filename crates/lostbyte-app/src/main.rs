@@ -11,6 +11,8 @@ mod finder;
 mod folder_picker;
 mod history_view;
 mod lists;
+#[cfg(test)]
+mod list_scroll_tests;
 mod places;
 mod preview;
 mod render;
@@ -437,6 +439,13 @@ fn find(ui: &AppWindow, app: &Shared, id: NodeId) {
     analyze_actions::show_selection(ui, app);
 }
 
+/// Lets the rows of a folder that was just opened slide in.
+fn settle_rows(app: &Shared) {
+    let a = app.borrow();
+    let m = a.model.clone();
+    a.fresh_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || m.settle());
+}
+
 fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     let a = app.clone();
     let last_expert = std::cell::Cell::new(settings::current().shrink_expert);
@@ -579,8 +588,7 @@ fn connect(ui: &AppWindow, app: &Shared) {
         model.select(Some(entry.id));
         if is_dir {
             model.toggle(index as usize);
-            let m = model.clone();
-            a.borrow().fresh_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || m.settle());
+            settle_rows(&a);
             set_focus(&ui, &a, entry.id, false);
         }
         analyze_actions::show_selection(&ui, &a);
@@ -757,6 +765,7 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     };
     let items: Vec<FileItem> = ids.iter().map(|&id| finder::item(&tree, &kinds, id)).collect();
     ui.set_search_results(ModelRc::new(VecModel::from(items)));
+    ui.set_search_current(0);
     ui.set_search_note(note.into());
     app.borrow_mut().found = ids;
 }
