@@ -1550,8 +1550,6 @@ impl Run {
             .collect()
     }
 
-    /// Time left when only videos remain and the queue has no finished video to go by yet:
-    /// the bytes left at the running encode's pace so far.
     fn refresh_row(&self, id: JobId) {
         if id < self.rows.row_count() {
             self.rows.set_row_data(id, self.row(id));
