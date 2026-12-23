@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use lostbyte_core::scan::{Progress, scan};
 use lostbyte_core::tree::NodeId;
+use slint::platform::Key;
 use slint::{ComponentHandle, Model, ModelRc};
 
 use crate::list_scroll_tests::Page;
@@ -163,6 +164,29 @@ fn a_deleted_file_leaves_and_the_page_keeps_its_place() {
     assert_eq!(s.selected(TREE), [next], "and is where the deleted one was");
     let open: Vec<String> = s.rows().into_iter().filter(|r| r.1).map(|r| r.0).collect();
     assert_eq!(open, ["", "one", "two"], "open folders stay open");
+}
+
+#[test]
+fn the_list_has_the_keyboard_again_after_the_dialog() {
+    let s = Scanned::open();
+    s.toggle("one");
+    s.page.click_in(TREE, ON_TREE);
+    let state = s.page.ui.global::<crate::TempFilesState>();
+    let press = |k: Key| {
+        s.page.hold(k.clone());
+        s.page.let_go(k);
+        s.page.wait(200);
+    };
+    press(Key::Home);
+    let top = s.selected(TREE);
+    state.set_confirm_open(true);
+    s.page.wait(500);
+    press(Key::DownArrow);
+    assert_eq!(s.selected(TREE), top, "the dialog has the keyboard");
+    state.set_confirm_open(false);
+    s.page.wait(500);
+    press(Key::DownArrow);
+    assert_ne!(s.selected(TREE), top);
 }
 
 #[test]

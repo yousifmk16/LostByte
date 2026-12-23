@@ -584,7 +584,18 @@ export component AppWindow inherits Window {
     in property <string> app-version: "0.1.1";
     in-out property <int> page: 0;
     callback page-changed(int);
-    changed page => { root.page-changed(root.page); }
+    changed page => {
+        ListSel.keys-list = -1;
+        root.page-changed(root.page);
+    }
+    // Something that has the keyboard covers the page.
+    property <bool> covered: TempFilesState.confirm-open || PreviewState.open;
+    changed covered => {
+        if (!root.covered) {
+            keys.focus();
+            ListSel.keys-back += 1;
+        }
+    }
 
     in-out property <string> path;
     in property <bool> scanning;

@@ -25,6 +25,10 @@ export struct RowSpan {
 }
 
 export global ListSel {
+    // List the keyboard was on last on this page, -1 for none, and a count that goes up to
+    // give it the keyboard back: a dialog that closes leaves no element with it.
+    in-out property <int> keys-list: -1;
+    in-out property <int> keys-back;
     // list, row, Ctrl, Shift
     callback clicked(int, int, bool, bool);
     // A drag selects rows: list, row the drag started on, where the pointer is now, measured
@@ -216,6 +220,11 @@ export component ListKeys inherits FocusScope {
     // Height of the part of the page that shows rows, and of a plain row, for Page Up and Down.
     in property <length> view-height;
     in property <length> row-height;
+    property <int> back: ListSel.keys-back;
+    changed back => {
+        if (ListSel.keys-list == root.list) { self.focus(); }
+    }
+    focus-gained(_) => { ListSel.keys-list = root.list; }
     width: 0px;
     height: 0px;
     function name(t: string) -> string {
