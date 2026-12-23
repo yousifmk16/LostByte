@@ -793,7 +793,7 @@ export component AppWindow inherits Window {
                     vertical-alignment: center;
                 }
                 if root.search-results.length > 0: ScrollView {
-                    // Up to 16 results: more than a small window has room for.
+                    // Up to 12 results: more than a small window has room for.
                     height: min(root.search-results.length * (Metrics.file-row-height + 8px) - 8px, root.height - 250px);
                     VerticalLayout {
                         spacing: 8px;
