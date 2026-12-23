@@ -11,6 +11,8 @@ mod finder;
 mod folder_picker;
 mod history_view;
 mod lists;
+#[cfg(test)]
+mod list_scroll_tests;
 mod places;
 mod preview;
 mod render;

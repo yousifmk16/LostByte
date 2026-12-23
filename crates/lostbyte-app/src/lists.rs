@@ -17,7 +17,7 @@ use slint::{ComponentHandle, ModelRc, VecModel, Weak};
 
 use crate::selection::Selection;
 use crate::shrink_view::modes::{self, Mode};
-use crate::{AppWindow, ListSel, MenuEntry};
+use crate::{AppWindow, ListSel, MenuEntry, RowSpan};
 
 pub const TREE: i32 = 0;
 pub const BIGGEST: i32 = 1;
@@ -58,7 +58,15 @@ pub trait FileList {
     fn show(&self, sel: &Selection<u64>);
     /// A plain click (no Ctrl or Shift) or Enter on a row: the list's own action.
     fn clicked(&self, _row: usize) {}
-    fn scroll_to(&self, _row: usize) {}
+    /// Top and height of a row in the list, where a plain row is `h` tall.
+    fn row_span(&self, row: usize, h: f32) -> (f32, f32) {
+        (row as f32 * h, h)
+    }
+    /// The row at `y` from the top of the first one; before and past the list it may name a
+    /// row that is not there.
+    fn row_at(&self, y: f32, h: f32) -> i64 {
+        (y / h.max(1.0)).floor() as i64
+    }
     /// ← and → in the preview go through every row, not only the selected ones.
     fn browse_all(&self) -> bool {
         true
@@ -222,9 +230,14 @@ pub fn connect(ui: &AppWindow) {
             l.clicked(row);
         }
     });
-    s.on_dragged(|id, from, to| {
+    s.on_dragged(|id, from, y, h| {
         cancel_menu_estimate();
-        change(id, |s, keys| s.drag(keys, i64::from(from), i64::from(to)));
+        let Some(to) = list(id).map(|l| l.row_at(y, h)) else { return };
+        change(id, |s, keys| s.drag(keys, i64::from(from), to));
+    });
+    s.on_row_span(|id, row, h| {
+        let (top, height) = list(id).map_or((0.0, 0.0), |l| l.row_span(row.max(0) as usize, h));
+        RowSpan { top, height }
     });
     s.on_activated(|id, row| {
         let item = list(id).and_then(|l| l.item(row.max(0) as usize));
@@ -245,6 +258,32 @@ pub fn connect(ui: &AppWindow) {
         };
         run(id, what.as_str(), &items);
     });
+}
+
+/// The pointer moved to `y` in the window. While rows are being selected by dragging, the list
+/// follows it even after the row the drag started on scrolled away.
+pub fn pointer_moved(y: f32) {
+    let Some(ui) = ui() else { return };
+    let s = ui.global::<ListSel>();
+    if s.get_drag_list() >= 0 {
+        s.set_drag_y(y);
+    }
+}
+
+/// The left button came up, or the window lost the pointer: ends a drag.
+pub fn pointer_released() {
+    if let Some(ui) = ui() {
+        ui.global::<ListSel>().set_drag_list(-1);
+    }
+}
+
+/// Scrolls list `id` until `row` shows.
+fn reveal(id: i32, row: usize) {
+    let Some(ui) = ui() else { return };
+    let s = ui.global::<ListSel>();
+    s.set_reveal_list(id);
+    s.set_reveal_row(row as i32);
+    s.set_reveal_count(s.get_reveal_count().wrapping_add(1));
 }
 
 /// For screenshots: `LOSTBYTE_DEMO_SELECT=1:0,2,3@640,420` selects rows 0, 2 and 3 of list 1
@@ -286,7 +325,7 @@ fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     let step = |delta: i64| {
         let at = change(id, |s, keys| s.step(keys, delta, shift)).flatten();
         if let Some(row) = at {
-            l.scroll_to(row);
+            reveal(id, row);
         }
         true
     };

@@ -130,12 +130,6 @@ impl FileList for TreeList {
         }
     }
 
-    fn scroll_to(&self, row: usize) {
-        if let Some(ui) = self.ui.upgrade() {
-            ui.invoke_scroll_to_row(row as i32);
-        }
-    }
-
     fn browse_all(&self) -> bool {
         false
     }

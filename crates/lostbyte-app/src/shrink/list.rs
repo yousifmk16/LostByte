@@ -13,6 +13,39 @@ use crate::selection::Selection;
 
 pub struct ShrinkList;
 
+/// Extra height of a row with a warning under its name (`FileRow` in ui/shrink.slint).
+const WARNING_HEIGHT: f32 = 18.0;
+
+/// Height of every row the opened group shows.
+fn heights(h: f32) -> Vec<f32> {
+    let mut out = Vec::new();
+    with_ui(|ui| {
+        let files = ui.global::<ShrinkState>().get_files();
+        out = files.iter().map(|f| if f.warning.is_empty() { h } else { h + WARNING_HEIGHT }).collect();
+    });
+    out
+}
+
+/// Top and height of `row` among rows of these heights.
+fn span(heights: &[f32], row: usize) -> (f32, f32) {
+    (heights.iter().take(row).sum(), heights.get(row).copied().unwrap_or(0.0))
+}
+
+/// The row at `y`: -1 above the first, one past the end below the last.
+fn at(heights: &[f32], y: f32) -> i64 {
+    if y < 0.0 {
+        return -1;
+    }
+    let mut bottom = 0.0;
+    heights
+        .iter()
+        .position(|h| {
+            bottom += h;
+            y < bottom
+        })
+        .unwrap_or(heights.len()) as i64
+}
+
 /// Paths and sizes of the rows the opened group shows, top to bottom.
 fn rows() -> Vec<(PathBuf, u64)> {
     with_ctl(|c| {
@@ -63,6 +96,14 @@ impl FileList for ShrinkList {
             .collect()
     }
 
+    fn row_span(&self, row: usize, h: f32) -> (f32, f32) {
+        span(&heights(h), row)
+    }
+
+    fn row_at(&self, y: f32, h: f32) -> i64 {
+        at(&heights(h), y)
+    }
+
     fn show(&self, sel: &Selection<u64>) {
         let keys = self.keys();
         with_ui(|ui| {
@@ -102,4 +143,16 @@ impl FileList for ShrinkList {
 
 pub fn register() {
     lists::register(lists::SHRINK, std::rc::Rc::new(ShrinkList));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{at, span};
+
+    #[test]
+    fn rows_with_a_warning_are_taller() {
+        let h = [30.0, 48.0, 30.0];
+        assert_eq!(span(&h, 2), (78.0, 30.0));
+        assert_eq!([-5.0, 0.0, 29.0, 30.0, 77.0, 78.0, 500.0].map(|y| at(&h, y)), [-1, 0, 0, 1, 1, 2, 3]);
+    }
 }
