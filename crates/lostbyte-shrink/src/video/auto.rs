@@ -204,14 +204,14 @@ fn settle(
     max_ratio: f64,
     mut measure: impl FnMut(u32) -> Result<(f64, f64), String>,
 ) -> Result<Found, String> {
-    let (mut good, mut bad) = (None::<(u32, f64, f64)>, None::<(u32, f64, f64)>);
+    let (mut good, mut bad) = (None::<(u32, f64, f64)>, None::<(u32, f64)>);
     let mut q = start.clamp(lo, hi);
     for _ in 0..TRIES {
         let (score, ratio) = measure(q)?;
         if score >= target {
             good = Some((q, score, ratio));
         } else {
-            bad = Some((q, score, ratio));
+            bad = Some((q, score));
             if ratio >= max_ratio {
                 return Ok(Found::LittleToGain(ratio));
             }

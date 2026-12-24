@@ -615,76 +615,71 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
             if let Ok(entries) = lostbyte_shrink::queue::open_journal(&journal_path()).and_then(|j| j.entries()) {
                 collected.drop_already_shrunk(&plan::shrunk_sizes(&entries));
             }
-            let saved_mode = opts.video_mode;
-            let video = opts.video(crate::settings::current().shrink_expert);
-            let free = space::free_and_total(&root);
-
-            // Phase 1: show an instant zero-I/O plan immediately (< 30 ms) using cached caps if warm.
-            let initial_caps = capabilities_cached().cloned().unwrap_or_default();
-            let initial_mode = if capabilities_cached().is_some() && !plan::video_mode_available(saved_mode, &initial_caps) {
-                options::DEFAULT_VIDEO_MODE
-            } else {
-                saved_mode
-            };
-            let fast_groups = plan::estimate_fast(
-                &collected,
-                &initial_caps,
-                &opts,
-                VideoSettings { mode: initial_mode, ..video },
-                false,
-            );
-            let _ = slint::invoke_from_event_loop(move || {
-                let fresh = with_ctl(|c| {
-                    if c.generation != generation {
-                        return false;
-                    }
-                    c.land(fast_groups, initial_caps, free);
-                    c.expanded = c.groups.first().filter(|g| !g.items.is_empty()).map(|_| 0);
-                    c.video_mode = initial_mode;
-                    true
-                });
-                if fresh {
-                    with_ui(|ui| {
-                        ui.global::<ShrinkState>().set_phase(3);
-                        refresh(&ui);
-                    });
-                    crate::trim_memory();
-                }
-            });
-
-            // Phase 2: resolve capabilities (disk-cached / parallel GPU probe) and refine estimates in parallel.
-            let caps = capabilities().clone();
-            let groups = plan::estimate(collected, &caps, &opts, video, false, &|_, _| {});
-            let _ = slint::invoke_from_event_loop(move || {
-                let fresh = with_ctl(|c| {
-                    if c.generation != generation {
-                        return false;
-                    }
-                    let mut refined = groups;
-                    merge_selection_state(&c.groups, &mut refined);
-                    c.land(refined, caps, free);
-                    if c.expanded.is_none() {
-                        c.expanded = c.groups.first().filter(|g| !g.items.is_empty()).map(|_| 0);
-                    }
-                    c.video_mode = if plan::video_mode_available(saved_mode, &c.caps) {
-                        saved_mode
-                    } else {
-                        options::DEFAULT_VIDEO_MODE
-                    };
-                    c.reestimate_videos();
-                    true
-                });
-                if fresh {
-                    with_ui(|ui| {
-                        ui.global::<ShrinkState>().set_phase(3);
-                        refresh(&ui);
-                    });
-                    crate::trim_memory();
-                    autostart_for_demo();
-                }
-            });
+            show_plans(collected, &opts, space::free_and_total(&root), generation, false);
         })
         .expect("spawn shrink-plan thread");
+}
+
+/// Shows an instant plan of `collected`, then the better one, unless a newer plan than
+/// `generation` was asked for. Runs on the planning thread. `explicit`: dropped files.
+fn show_plans(collected: plan::Collected, opts: &options::Options, free: Option<(u64, u64)>, generation: u64, explicit: bool) {
+    let video = opts.video(crate::settings::current().shrink_expert);
+    let with_mode = |available: bool| VideoSettings { mode: if available { video.mode } else { options::DEFAULT_VIDEO_MODE }, ..video };
+
+    // Phase 1: a zero-I/O plan (< 30 ms), with the capabilities if they are known already.
+    let cached = capabilities_cached().cloned();
+    let first = with_mode(cached.as_ref().is_none_or(|caps| plan::video_mode_available(video.mode, caps)));
+    let caps = cached.unwrap_or_default();
+    let groups = plan::estimate_fast(&collected, &caps, opts, first, explicit);
+    show_plan(generation, move |c| {
+        c.land(groups, caps, free);
+        c.expanded = first_to_expand(c, explicit);
+        c.video_mode = first.mode;
+    });
+
+    // Phase 2: resolve capabilities (disk-cached / parallel GPU probe) and refine estimates in parallel.
+    let caps = capabilities().clone();
+    let better = with_mode(plan::video_mode_available(video.mode, &caps));
+    let mut groups = plan::estimate(collected, &caps, opts, better, explicit, &|_, _| {});
+    show_plan(generation, move |c| {
+        merge_selection_state(&c.groups, &mut groups);
+        c.land(groups, caps, free);
+        c.expanded = c.expanded.or_else(|| first_to_expand(c, explicit));
+        c.video_mode = better.mode;
+        c.reestimate_videos();
+    });
+    if !explicit {
+        let _ = slint::invoke_from_event_loop(move || {
+            if with_ctl(|c| c.generation == generation) {
+                autostart_for_demo();
+            }
+        });
+    }
+}
+
+/// Changes the page to a new plan with `f`, on the UI thread.
+fn show_plan(generation: u64, f: impl FnOnce(&mut Ctl) + Send + 'static) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let fresh = with_ctl(|c| {
+            let fresh = c.generation == generation;
+            if fresh {
+                f(c);
+            }
+            fresh
+        });
+        if fresh {
+            with_ui(|ui| {
+                ui.global::<ShrinkState>().set_phase(3);
+                refresh(&ui);
+            });
+            crate::trim_memory();
+        }
+    });
+}
+
+/// The group a new plan opens: the videos, or for dropped files the first with any.
+fn first_to_expand(c: &Ctl, explicit: bool) -> Option<usize> {
+    c.groups.iter().take(if explicit { usize::MAX } else { 1 }).position(|g| !g.items.is_empty())
 }
 
 /// Preserves group toggles, manual item checkbox overrides and videos' own settings made on the
@@ -926,77 +921,11 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
                 });
                 return;
             }
-            let saved_mode = opts.video_mode;
-            let video = opts.video(crate::settings::current().shrink_expert);
-            let free_probe = paths
+            let free = paths
                 .first()
                 .and_then(|p| if p.is_dir() { Some(p.as_path()) } else { p.parent() })
                 .and_then(space::free_and_total);
-
-            // Phase 1: show dropped items immediately with zero-I/O estimates.
-            let initial_caps = capabilities_cached().cloned().unwrap_or_default();
-            let initial_mode = if capabilities_cached().is_some() && !plan::video_mode_available(saved_mode, &initial_caps) {
-                options::DEFAULT_VIDEO_MODE
-            } else {
-                saved_mode
-            };
-            let fast_groups = plan::estimate_fast(
-                &collected,
-                &initial_caps,
-                &opts,
-                VideoSettings { mode: initial_mode, ..video },
-                true,
-            );
-            let _ = slint::invoke_from_event_loop(move || {
-                let fresh = with_ctl(|c| {
-                    if c.generation != generation {
-                        return false;
-                    }
-                    c.land(fast_groups, initial_caps, free_probe);
-                    c.expanded = c.groups.iter().position(|g| !g.items.is_empty());
-                    c.video_mode = initial_mode;
-                    true
-                });
-                if fresh {
-                    with_ui(|ui| {
-                        ui.global::<ShrinkState>().set_phase(3);
-                        refresh(&ui);
-                    });
-                    crate::trim_memory();
-                }
-            });
-
-            // Phase 2: resolve capabilities and refine estimates in parallel.
-            let caps = capabilities().clone();
-            let active_mode = if plan::video_mode_available(saved_mode, &caps) {
-                saved_mode
-            } else {
-                options::DEFAULT_VIDEO_MODE
-            };
-            let groups = plan::estimate(collected, &caps, &opts, VideoSettings { mode: active_mode, ..video }, true, &|_, _| {});
-            let _ = slint::invoke_from_event_loop(move || {
-                let fresh = with_ctl(|c| {
-                    if c.generation != generation {
-                        return false;
-                    }
-                    let mut refined = groups;
-                    merge_selection_state(&c.groups, &mut refined);
-                    c.land(refined, caps, free_probe);
-                    if c.expanded.is_none() {
-                        c.expanded = c.groups.iter().position(|g| !g.items.is_empty());
-                    }
-                    c.video_mode = active_mode;
-                    c.reestimate_videos();
-                    true
-                });
-                if fresh {
-                    with_ui(|ui| {
-                        ui.global::<ShrinkState>().set_phase(3);
-                        refresh(&ui);
-                    });
-                    crate::trim_memory();
-                }
-            });
+            show_plans(collected, &opts, free, generation, true);
         })
         .expect("spawn shrink-plan thread");
 }
@@ -1172,19 +1101,20 @@ fn start_run() {
         if jobs.is_empty() {
             return None;
         }
-        let opts = options::current();
-        let expert_on = crate::settings::current().shrink_expert;
-        // Each run starts at the Settings default; the strip's slider changes it live.
-        let cpu_pct = crate::settings::current().cpu_percent;
-        let cpu = CpuLimit::new(cpu_pct);
-        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, c.root.as_deref(), &jobs);
-        let handle = Queue::start(
-            jobs::planned(&jobs, &opts),
-            jobs::options(&opts, cpu, Some(settings)),
-        );
-        launch(c, jobs, handle)
+        start_jobs(c, jobs)
     });
     after_launch(started);
+}
+
+/// Starts a new run of `jobs` with the page's options. Returns what [`launch`] does.
+fn start_jobs(c: &mut Ctl, jobs: Vec<plan::Job>) -> Option<bool> {
+    let opts = options::current();
+    let prefs = crate::settings::current();
+    // Each run starts at the Settings default; the strip's slider changes it live.
+    let cpu = CpuLimit::new(prefs.cpu_percent);
+    let settings = jobs::run_settings(&opts, c.video_mode, prefs.shrink_expert, c.root.as_deref(), &jobs);
+    let handle = Queue::start(jobs::planned(&jobs, &opts), jobs::options(&opts, cpu, Some(settings)));
+    launch(c, jobs, handle)
 }
 
 /// Files picked in a right-click menu, with what to do to them, sent to the same queue as a
@@ -1198,10 +1128,7 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
         if c.saved.is_some() {
             return Err("A stopped shrink run is waiting on the Shrink tab. Resume or discard it first.".to_string());
         }
-        let opts = options::current();
-        let root = c.root.clone();
         let page = c.video();
-        let expert_on = crate::settings::current().shrink_expert;
         let jobs: Vec<plan::Job> = files
             .into_iter()
             .filter(|(p, _)| !lostbyte_shrink::is_protected_path(p))
@@ -1209,7 +1136,8 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
                 let kind = modes::kind_of(&path).filter(|&k| mode.applies(k))?;
                 let ratio = modes::fallback_ratio(kind, mode, plan::video_preset(page.mode));
                 let after = ((size as f64) * ratio).round() as u64;
-                let rel = root
+                let rel = c
+                    .root
                     .as_deref()
                     .and_then(|r| path.strip_prefix(r).ok())
                     .map(|p| p.to_string_lossy().into_owned())
@@ -1226,14 +1154,7 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
             return Err(format!("None of these files can be shrunk with {}.", mode.label()));
         }
         let n = jobs.len();
-        let cpu_pct = crate::settings::current().cpu_percent;
-        let cpu = CpuLimit::new(cpu_pct);
-        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, root.as_deref(), &jobs);
-        let handle = Queue::start(
-            jobs::planned(&jobs, &opts),
-            jobs::options(&opts, cpu, Some(settings)),
-        );
-        match launch(c, jobs, handle) {
+        match start_jobs(c, jobs) {
             Some(ended) => Ok((n, Some(ended))),
             None => Err(std::mem::take(&mut c.start_error)),
         }
