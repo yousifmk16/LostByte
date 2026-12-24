@@ -33,7 +33,6 @@ pub mod reason {
     pub const RENAME_NEW_NAME: u32 = 0x0000_2000;
     pub const BASIC_INFO_CHANGE: u32 = 0x0000_8000;
     pub const HARD_LINK_CHANGE: u32 = 0x0001_0000;
-    pub const COMPRESSION_CHANGE: u32 = 0x0002_0000;
     pub const CLOSE: u32 = 0x8000_0000;
     /// Changes after which a file's size has to be read again.
     pub const DATA: u32 = DATA_OVERWRITE | DATA_EXTEND | DATA_TRUNCATION;

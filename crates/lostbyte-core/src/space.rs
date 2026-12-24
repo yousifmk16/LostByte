@@ -28,11 +28,6 @@ impl VolumeSpace {
     pub fn used(&self) -> u64 {
         self.total.saturating_sub(self.free)
     }
-
-    /// Share of the volume in use, 0.0 to 1.0 (0.0 for an empty or unknown volume).
-    pub fn used_fraction(&self) -> f64 {
-        if self.total == 0 { 0.0 } else { self.used() as f64 / self.total as f64 }
-    }
 }
 
 /// What kind of drive a volume is on (`GetDriveTypeW` on Windows).
@@ -61,16 +56,6 @@ pub struct Volume {
     pub kind: DriveKind,
     /// `None` when the space cannot be read (no media, network share offline).
     pub space: Option<VolumeSpace>,
-}
-
-impl Volume {
-    /// True when the MFT fast scan can read this volume: a local NTFS drive with a letter
-    /// (it still needs admin rights; see [`crate::elevation`]).
-    pub fn supports_mft_scan(&self) -> bool {
-        self.letter.is_some()
-            && self.file_system.eq_ignore_ascii_case("NTFS")
-            && matches!(self.kind, DriveKind::Fixed | DriveKind::Removable)
-    }
 }
 
 /// Total, free and caller-available bytes of the volume holding `path`.
@@ -344,7 +329,6 @@ mod tests {
         assert!(s.free <= s.total);
         assert!(s.available_to_user <= s.free);
         assert_eq!(s.used(), s.total - s.free);
-        assert!((0.0..=1.0).contains(&s.used_fraction()));
     }
 
     #[test]
@@ -370,32 +354,6 @@ mod tests {
         let v = list_volumes().unwrap();
         assert!(!v.is_empty());
         assert!(v.iter().any(|v| v.space.is_some_and(|s| s.total > 0)));
-    }
-
-    #[test]
-    fn mft_support_needs_local_ntfs_with_a_letter() {
-        let mut v = Volume {
-            root: "C:\\".into(),
-            letter: Some('C'),
-            label: "Windows".into(),
-            file_system: "NTFS".into(),
-            kind: DriveKind::Fixed,
-            space: None,
-        };
-        assert!(v.supports_mft_scan());
-        v.kind = DriveKind::Network;
-        assert!(!v.supports_mft_scan());
-        v.kind = DriveKind::Removable;
-        v.file_system = "exFAT".into();
-        assert!(!v.supports_mft_scan());
-        v.file_system = "ntfs".into();
-        v.letter = None;
-        assert!(!v.supports_mft_scan());
-    }
-
-    #[test]
-    fn empty_space_is_zero_used() {
-        assert_eq!(VolumeSpace::default().used_fraction(), 0.0);
     }
 
     #[cfg(not(windows))]

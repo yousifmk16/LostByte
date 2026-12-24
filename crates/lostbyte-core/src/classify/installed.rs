@@ -231,25 +231,14 @@ pub fn steam_games(steam: &Path, read: &dyn Fn(&Path) -> Option<String>, list: &
 /// Everything installed on this PC: Windows' list first, then the launchers' games (a game
 /// listed by both keeps the launcher's entry, which knows it is a game).
 pub fn read_installed() -> Vec<Installed> {
-    let read = |p: &Path| -> Option<String> {
-        let m = std::fs::metadata(p).ok()?;
-        if m.len() > 4 << 20 {
-            return None;
-        }
-        std::fs::read_to_string(p).ok()
-    };
-    let list = |p: &Path| -> Vec<String> {
-        std::fs::read_dir(p)
-            .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-            .unwrap_or_default()
-    };
+    let read = |p: &Path| super::read_up_to(p, 4 << 20);
     let mut games = Vec::new();
     if let Some(steam) = sys::steam_path() {
-        games.extend(steam_games(&steam, &read, &list));
+        games.extend(steam_games(&steam, &read, &super::file_names));
     }
     if let Some(pd) = std::env::var_os("ProgramData") {
         let dir = PathBuf::from(pd).join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests");
-        for f in list(&dir) {
+        for f in super::file_names(&dir) {
             if f.to_lowercase().ends_with(".item")
                 && let Some(g) = read(&dir.join(&f)).as_deref().and_then(epic_manifest)
             {
