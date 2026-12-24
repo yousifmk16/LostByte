@@ -2,7 +2,8 @@
 //! hold, and deleting their contents safely. No UI.
 //!
 //! Rules for every clean: only what is inside the folder goes, never the folder itself;
-//! links (symlinks, junctions, other reparse points) are left alone and never followed;
+//! links (symlinks, junctions, other reparse points) are left alone and never followed, also
+//! when a folder is swapped for one during the clean (see [`lostbyte_core::safe_dir`]);
 //! files in use or locked are skipped; in the two temp folders anything changed in the last
 //! 24 hours is kept (installers may still need it). Files are deleted directly, not moved to
 //! the Recycle Bin: they are temporary by definition.
@@ -10,9 +11,10 @@
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
+use lostbyte_core::safe_dir::{Dir, Freed, is_link};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -203,22 +205,6 @@ fn recent_dir() -> Option<PathBuf> {
     None
 }
 
-/// A symlink, junction or other reparse point: never followed, never deleted.
-pub(super) fn is_link(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 /// Changed or created within `keep`. The creation time matters because an installer unpacks
 /// its files with their build date, so a file it needs right now can look years old.
 fn is_recent(meta: &fs::Metadata, keep: Option<Duration>, now: SystemTime) -> bool {
@@ -302,6 +288,7 @@ fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) 
 /// What a clean did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Report {
+    /// Bytes that came back: a file with several names (hard links) counts once, when all are gone.
     pub freed: u64,
     pub deleted: u64,
     /// Files that could not be deleted (in use, locked or no permission).
@@ -326,15 +313,14 @@ impl Report {
     }
 }
 
-/// Deletes what is inside `dir` under the rules in the module docs. `freed` is raised as
-/// bytes go; `cancel` stops between files. Fails only when `dir` cannot be read or is not a
+/// Deletes what is inside `dir` under the rules in the module docs. `cancel` stops between files. Fails only when `dir` cannot be read or is not a
 /// safe folder to empty.
 pub fn clean(
     dir: &Path,
     keep: Option<Duration>,
     now: SystemTime,
     cancel: &AtomicBool,
-    freed: &AtomicU64,
+    freed: &Freed,
 ) -> io::Result<Report> {
     if !safe_to_empty(dir) {
         return Err(io::Error::other(format!("{} is not a folder LostByte empties", dir.display())));
@@ -343,35 +329,28 @@ pub fn clean(
     if is_link(&meta) || !meta.is_dir() {
         return Err(io::Error::other(format!("{} is not a plain folder", dir.display())));
     }
+    let dir = Dir::open(dir)?;
     let mut report = Report::default();
-    clean_dir(dir, keep, now, cancel, freed, &mut report, true)?;
+    clean_dir(&dir, keep, now, cancel, freed, &mut report)?;
     Ok(report)
 }
 
+/// Fails when `dir` cannot be listed.
 fn clean_dir(
-    dir: &Path,
+    dir: &Dir,
     keep: Option<Duration>,
     now: SystemTime,
     cancel: &AtomicBool,
-    freed: &AtomicU64,
+    freed: &Freed,
     r: &mut Report,
-    root: bool,
 ) -> io::Result<()> {
-    let entries = match fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) if root => return Err(e),
-        Err(_) => {
-            r.in_use += 1;
-            return Ok(());
-        }
-    };
-    for entry in entries.flatten() {
+    for entry in dir.entries()? {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let path = entry.path();
-        // symlink_metadata: the entry itself, never what a link points to.
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let name = &entry.name;
+        // The entry itself, never what a link points to.
+        let Ok(meta) = dir.look(name) else {
             r.in_use += 1;
             continue;
         };
@@ -380,38 +359,31 @@ fn clean_dir(
             continue;
         }
         if meta.is_dir() {
-            clean_dir(&path, keep, now, cancel, freed, r, false)?;
+            if dir.dir(name).and_then(|inside| clean_dir(&inside, keep, now, cancel, freed, r)).is_err() {
+                r.in_use += 1;
+            }
             // Only goes when empty; a folder still holding kept files stays.
-            let _ = fs::remove_dir(&path);
+            let _ = dir.remove_empty(name);
             continue;
         }
         if is_recent(&meta, keep, now) {
             r.recent += 1;
             continue;
         }
-        if remove_file(&path, &meta).is_ok() {
+        // Looked at again once open: it may have been swapped since.
+        let plain = |m: &fs::Metadata| !is_link(m) && !m.is_dir() && !is_recent(m, keep, now);
+        let deleted = match dir.item(name) {
+            Ok(item) if plain(&item.meta) => freed.delete(item).ok(),
+            _ => None,
+        };
+        if let Some(bytes) = deleted {
             r.deleted += 1;
-            r.freed += meta.len();
-            freed.fetch_add(meta.len(), Ordering::Relaxed);
+            r.freed += bytes;
         } else {
             r.in_use += 1;
         }
     }
     Ok(())
-}
-
-/// Deletes a file; a read-only one gets its flag cleared first.
-pub(super) fn remove_file(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied && meta.permissions().readonly() => {
-            let mut p = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            p.set_readonly(false);
-            fs::set_permissions(path, p)?;
-            fs::remove_file(path)
-        }
-        other => other,
-    }
 }
 
 // ---------------------------------------------------------------- History log
@@ -457,6 +429,7 @@ pub fn read_log(path: &Path) -> Vec<LogEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU64;
 
     fn write(p: &Path, len: usize) {
         if let Some(d) = p.parent() {
@@ -488,7 +461,7 @@ mod tests {
         assert!(is_recent(&meta, day, SystemTime::now()));
         assert!(!is_recent(&meta, None, SystemTime::now()));
         let mut r = Report::default();
-        clean_dir(&dir, day, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0), &mut r, true).unwrap();
+        clean_dir(&Dir::open(&dir).unwrap(), day, SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0)), &mut r).unwrap();
         assert!(f.exists());
         assert_eq!((r.deleted, r.recent), (0, 1));
         age(&f, OLD);
@@ -538,7 +511,7 @@ mod tests {
         assert_eq!(m.removable_bytes(), 160);
 
         let freed = AtomicU64::new(0);
-        let r = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &freed).unwrap();
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &Freed::new(&freed)).unwrap();
         assert_eq!((r.deleted, r.freed, r.recent, r.in_use), (3, 160, 1, 0));
         assert_eq!(freed.load(Ordering::Relaxed), 160);
         assert!(dir.is_dir(), "the folder itself stays");
@@ -553,7 +526,7 @@ mod tests {
         let dir = tmp.path().join("Recent");
         write(&dir.join("x.lnk"), 5);
         write(&dir.join("AutomaticDestinations").join("y.automaticDestinations-ms"), 7);
-        let r = clean(&dir, None, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0)).unwrap();
+        let r = clean(&dir, None, SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0))).unwrap();
         assert_eq!((r.deleted, r.freed, r.recent), (2, 12, 0));
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
@@ -572,7 +545,7 @@ mod tests {
         }
         let m = measure(&dir, Some(KEEP_NEWER_THAN), SystemTime::now()).unwrap();
         assert_eq!(m.files, 0, "the link's target is not counted");
-        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0))
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0)))
             .unwrap();
         assert_eq!((r.deleted, r.links), (0, 1));
         assert!(outside.join("keep.doc").exists(), "nothing outside the folder is touched");
@@ -593,7 +566,7 @@ mod tests {
         age(&free, OLD);
         // No sharing: nobody else may read, write or delete it while this handle is open.
         let handle = fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
-        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0))
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0)))
             .unwrap();
         assert_eq!((r.deleted, r.in_use, r.freed), (1, 1, 10));
         assert_eq!(r.skipped(), 1);
@@ -606,7 +579,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("Temp");
         write(&dir.join("a"), 1);
-        let r = clean(&dir, None, SystemTime::now(), &AtomicBool::new(true), &AtomicU64::new(0)).unwrap();
+        let r = clean(&dir, None, SystemTime::now(), &AtomicBool::new(true), &Freed::new(&AtomicU64::new(0))).unwrap();
         assert_eq!(r.deleted, 0);
     }
 
@@ -617,12 +590,12 @@ mod tests {
         let one = if cfg!(windows) { "C:\\Temp" } else { "/tmp" };
         assert!(!safe_to_empty(Path::new(one)));
         let tmp = tempfile::tempdir().unwrap();
-        assert!(clean(Path::new(one), None, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0)).is_err());
+        assert!(clean(Path::new(one), None, SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0))).is_err());
         let real = tmp.path().join("real");
         fs::create_dir_all(&real).unwrap();
         let link = tmp.path().join("linked");
         if dir_link(&link, &real) {
-            assert!(clean(&link, None, SystemTime::now(), &AtomicBool::new(false), &AtomicU64::new(0)).is_err());
+            assert!(clean(&link, None, SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0))).is_err());
         }
         assert!(measure(&tmp.path().join("missing"), None, SystemTime::now()).is_err());
     }
