@@ -39,8 +39,8 @@ impl Kind {
 
     pub fn note(self) -> &'static str {
         match self {
-            Kind::Cargo => "Rust build output. The next build takes longer. Files and folders in it that Cargo did not make are kept.",
-            Kind::Node => "Installed packages. Your package manager's install command brings them back.",
+            Kind::Cargo => "Rust build output. The next build takes longer. Keeps files your programs left next to them, but not files inside Cargo's own folders, like deps or doc.",
+            Kind::Node => "Installed packages, with any files you changed or added in them. Your package manager's install command brings the originals back.",
         }
     }
 
@@ -135,19 +135,87 @@ pub fn find(tree: &Tree) -> Vec<Found> {
 pub struct Removed {
     pub deleted: u64,
     pub freed: u64,
-    /// Files and folders in use or locked, left where they are.
+    /// Files and folders in use, locked or unreadable, left where they are.
     pub in_use: u64,
-    /// Files and folders at the top of a `target` that Cargo did not make.
+    /// Files and folders in a `target`, outside of Cargo's own folders, that Cargo did not make.
     pub kept: u64,
 }
 
-/// Whether Cargo made this folder at the top of a `target`: one of its fixed names, or a custom
-/// profile or a platform (`x86_64-pc-windows-gnu`), known by what Cargo puts in it.
-fn made_by_cargo(dir: &Path) -> bool {
-    const NAMES: [&str; 5] = ["debug", "release", "doc", "package", "tmp"];
-    const INSIDE: [&str; 3] = [".cargo-lock", ".fingerprint", "CACHEDIR.TAG"];
-    dir.file_name().is_some_and(|n| NAMES.iter().any(|k| n.eq_ignore_ascii_case(k)))
-        || INSIDE.iter().any(|k| dir.join(k).exists())
+/// What of a `target` goes, and in which order.
+#[derive(Default)]
+struct Split {
+    /// Cargo's output, deleted whole.
+    output: Vec<PathBuf>,
+    /// What proves a folder is Cargo's. Goes last: a stopped or partly blocked run can be repeated.
+    markers: Vec<PathBuf>,
+    /// The folders those are in, outer before inner. Go when nothing is left in them.
+    folders: Vec<PathBuf>,
+    kept: u64,
+    unreadable: u64,
+}
+
+/// Cargo's own files next to a profile's programs, by what follows the name of the program.
+const OUTPUT: [&str; 14] = [
+    "", ".d", ".exe", ".pdb", ".dll", ".dll.lib", ".dll.exp", ".lib", ".rlib", ".rmeta", ".so", ".dylib", ".a", ".wasm",
+];
+
+impl Split {
+    /// Lists `dir` with whether each entry is a real folder.
+    fn entries(&mut self, dir: &Path) -> Vec<(PathBuf, String, bool)> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            self.unreadable += 1;
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries {
+            match entry.and_then(|e| Ok((e.path(), e.file_name(), e.metadata()?))) {
+                Ok((path, name, m)) => out.push((path, name.to_string_lossy().to_lowercase(), m.is_dir() && !is_link(&m))),
+                Err(_) => self.unreadable += 1,
+            }
+        }
+        out
+    }
+
+    /// A `target`, or the folder of one platform in it (`x86_64-pc-windows-gnu`).
+    fn target(&mut self, dir: &Path) {
+        self.folders.push(dir.to_path_buf());
+        for (path, name, is_dir) in self.entries(dir) {
+            let has = |f: &str| path.join(f).exists();
+            match (is_dir, name.as_str()) {
+                (false, ".rustc_info.json" | "cachedir.tag") => self.markers.push(path),
+                (true, "doc" | "package" | "tmp") => self.output.push(path),
+                (true, "debug" | "release") => self.profile(&path),
+                (true, _) if has(".cargo-lock") || has(".fingerprint") => self.profile(&path),
+                (true, _) if has("CACHEDIR.TAG") => self.target(&path),
+                _ => self.kept += 1,
+            }
+        }
+    }
+
+    /// `debug`, `release` or a custom profile. Programs run from here often leave their settings
+    /// and data next to them, so a file goes only when Cargo's `.d` file for it is there.
+    fn profile(&mut self, dir: &Path) {
+        self.folders.push(dir.to_path_buf());
+        let entries = self.entries(dir);
+        // Cargo writes `my-app.d` for `my-app.exe`, whose symbols are in `my_app.pdb`.
+        let plain = |n: &str| n.replace('-', "_");
+        let built: Vec<String> = entries.iter().filter(|e| !e.2).filter_map(|e| e.1.strip_suffix(".d").map(plain)).collect();
+        for (path, name, is_dir) in entries {
+            let made = || {
+                let name = plain(&name);
+                built.iter().any(|b| {
+                    let rest = name.strip_prefix(b.as_str()).or_else(|| name.strip_prefix(b.strip_prefix("lib")?));
+                    rest.is_some_and(|r| OUTPUT.contains(&r))
+                })
+            };
+            match (is_dir, name.as_str()) {
+                (true, ".fingerprint") | (false, ".cargo-lock") => self.markers.push(path),
+                (true, "deps" | "build" | "examples" | "incremental") => self.output.push(path),
+                (false, _) if made() => self.output.push(path),
+                _ => self.kept += 1,
+            }
+        }
+    }
 }
 
 /// Deletes a build folder for good after checking on disk that it still is one. Links inside
@@ -166,27 +234,21 @@ pub fn remove(path: &Path, cancel: &AtomicBool, freed: &AtomicU64) -> io::Result
     if !kind.proven(|n| parent.join(n).is_file(), |n| path.join(n).is_file()) {
         return refuse("no longer looks like a build folder");
     }
-    let count = Count::default();
-    // The tool's own marker files go last: a stopped or partly blocked run can be repeated.
-    let (mut markers, mut rest) = (Vec::new(), Vec::new());
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let (path, name) = (entry.path(), entry.file_name());
-        if kind != Kind::Cargo {
-            rest.push(path);
-        } else if kind.inside().iter().any(|n| name.eq_ignore_ascii_case(n)) {
-            markers.push(path);
-        } else if entry.metadata().is_ok_and(|m| m.is_dir() && !is_link(&m)) && made_by_cargo(&path) {
-            rest.push(path);
-        } else {
-            count.kept.fetch_add(1, Ordering::Relaxed);
-        }
+    let mut split = Split::default();
+    match kind {
+        Kind::Cargo => split.target(path),
+        Kind::Node => split.output.push(path.to_path_buf()),
     }
-    rest.par_iter().for_each(|p| remove_entry(p, cancel, freed, &count));
+    let count = Count::default();
+    count.kept.store(split.kept, Ordering::Relaxed);
+    count.in_use.store(split.unreadable, Ordering::Relaxed);
+    split.output.par_iter().for_each(|p| remove_entry(p, cancel, freed, &count));
     if !cancel.load(Ordering::Relaxed) && count.in_use.load(Ordering::Relaxed) == 0 {
-        markers.iter().for_each(|p| remove_entry(p, cancel, freed, &count));
-        // Only goes when empty.
-        let _ = fs::remove_dir(path);
+        split.markers.iter().for_each(|p| remove_entry(p, cancel, freed, &count));
+        for folder in split.folders.iter().rev() {
+            // Only goes when empty.
+            let _ = fs::remove_dir(folder);
+        }
     }
     Ok(count.report())
 }
@@ -224,7 +286,15 @@ fn remove_entry(path: &Path, cancel: &AtomicBool, freed: &AtomicU64, count: &Cou
     }
     if meta.is_dir() {
         let Ok(entries) = fs::read_dir(path) else { return blocked() };
-        let inside: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let inside: Vec<PathBuf> = entries
+            .filter_map(|e| match e {
+                Ok(e) => Some(e.path()),
+                Err(_) => {
+                    blocked();
+                    None
+                }
+            })
+            .collect();
         inside.par_iter().for_each(|p| remove_entry(p, cancel, freed, count));
         // Still holds something blocked (already counted) or the run was stopped.
         let _ = fs::remove_dir(path);
@@ -346,12 +416,41 @@ mod tests {
         put(d.path().join("Cargo.toml"));
         let t = d.path().join("target");
         put(t.join("CACHEDIR.TAG"));
-        let made = ["release/app.exe", "x86_64-pc-windows-gnu/CACHEDIR.TAG", "dist/.fingerprint/a", "doc/index.html"];
+        let made = ["release/deps/app.exe", "x86_64-pc-windows-gnu/CACHEDIR.TAG", "dist/.fingerprint/a", "doc/index.html"];
         let made = made.map(|f| put(t.join(f)));
         let mine = put(t.join("screenshots/before.png"));
         let r = run(&t).unwrap();
         assert_eq!((r.deleted, r.kept, r.in_use), (5, 1, 0));
         assert!(mine.exists() && made.iter().all(|f| !f.exists()));
+        for empty in ["release", "x86_64-pc-windows-gnu", "dist"] {
+            assert!(!t.join(empty).exists(), "{empty}");
+        }
+    }
+
+    #[test]
+    fn keeps_what_programs_left_next_to_them() {
+        let d = tempfile::tempdir().unwrap();
+        put(d.path().join("Cargo.toml"));
+        let t = d.path().join("target");
+        put(t.join("CACHEDIR.TAG"));
+        for profile in ["debug", "x86_64-pc-windows-msvc/release"] {
+            let p = t.join(profile);
+            let made = [
+                ".cargo-lock", ".fingerprint/a", "deps/my_app.exe", "build/x/out", "incremental/x", "examples/demo.exe",
+                "my-app.d", "my-app.exe", "my_app.pdb", "my-tool", "my-tool.d", "libcore_part.d", "libcore_part.rlib",
+                "plug.d", "plug.dll", "plug.dll.lib",
+            ];
+            let made = made.map(|f| put(p.join(f)));
+            let mine = ["my-app.json", "my-app.exe.config", "saves/one.dat", "ffmpeg.exe", "notes.txt", "my-app-2.exe"];
+            let mine = mine.map(|f| put(p.join(f)));
+            if profile.starts_with("x86") {
+                put(t.join("x86_64-pc-windows-msvc/CACHEDIR.TAG"));
+            }
+            let r = run(&t).unwrap();
+            assert_eq!((r.kept, r.in_use), (if profile == "debug" { 6 } else { 12 }, 0), "{profile}");
+            assert!(mine.iter().all(|f| f.exists()) && made.iter().all(|f| !f.exists()), "{profile}");
+            put(t.join("CACHEDIR.TAG"));
+        }
     }
 
     #[test]
@@ -399,7 +498,7 @@ mod tests {
         put(d.path().join("Cargo.toml"));
         let t = d.path().join("target");
         put(t.join("CACHEDIR.TAG"));
-        put(t.join("debug/a"));
+        put(t.join("debug/deps/a"));
         let r = remove(&t, &AtomicBool::new(true), &AtomicU64::new(0)).unwrap();
         assert_eq!(r.deleted, 0);
         assert_eq!(run(&t).unwrap().deleted, 2);
