@@ -153,15 +153,7 @@ fn page_image_dims(doc: &Document) -> Vec<Vec<(Vec<u8>, i64, i64)>> {
         .collect()
 }
 
-/// For each page, the image XObjects its resources name: (name, width / height).
-pub fn page_images(doc: &Document) -> Vec<Vec<(Vec<u8>, f64)>> {
-    page_image_dims(doc)
-        .into_iter()
-        .map(|page| page.into_iter().map(|(n, w, h)| (n, w as f64 / h as f64)).collect())
-        .collect()
-}
-
-/// Compares [`page_images`] of two documents: same names per page, aspect ratio within 2 %
+/// Compares the image XObjects of two documents: same names per page, aspect ratio within 2 %
 /// (or 1.5 pixels of integer rounding on narrow strips).
 pub fn compare_page_images(a: &Document, b: &Document) -> Result<(), String> {
     for (n, (pa, pb)) in page_image_dims(a).iter().zip(page_image_dims(b).iter()).enumerate() {
