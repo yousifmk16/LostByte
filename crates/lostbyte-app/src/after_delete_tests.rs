@@ -245,6 +245,25 @@ fn several_files_and_a_folder() {
     assert!(s.rows().iter().all(|r| !r.0.starts_with("three")));
 }
 
+/// The menu's items are places in the old scan: chosen after the update, they would be other files.
+#[test]
+fn an_open_menu_goes_with_the_scan_it_was_opened_on() {
+    let s = Scanned::open();
+    s.toggle("one");
+    for (list, gone) in [(TREE, "one/one 05.bin"), (BIGGEST, "one/one 06.bin")] {
+        s.page.ui.global::<crate::ListSel>().invoke_menu(list, 20, 600.0, 600.0);
+        s.page.wait(200);
+        assert!(lists::menu_is_open());
+        fs::remove_file(s.dir().join(gone)).unwrap();
+        assert!(s.catch_up(&[gone]));
+        assert!(!lists::menu_is_open());
+        // The popup is off the screen too: it would swallow this click.
+        lists::clear(TREE);
+        s.page.click_in(TREE, ON_TREE);
+        assert_eq!(s.selected(TREE).len(), 1);
+    }
+}
+
 #[test]
 fn what_could_not_be_deleted_stays() {
     let s = Scanned::open();

@@ -694,6 +694,10 @@ export component AppWindow inherits Window {
         file-menu.show();
     }
 
+    public function close-file-menu() {
+        file-menu.close();
+    }
+
     public function open-search() {
         if (!root.has-tree) { return; }
         root.page = 0;
