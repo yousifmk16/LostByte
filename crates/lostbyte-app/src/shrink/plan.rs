@@ -11,15 +11,14 @@ use std::sync::Arc;
 use lostbyte_core::classify::{Label, Labels, OwnerKind};
 use lostbyte_core::deleted::is_gone;
 use lostbyte_core::tree::{NodeId, Tree};
-use lostbyte_shrink::Shrinker;
 use lostbyte_shrink::journal::{Entry, SwapState};
-use lostbyte_shrink::image::{JpegShrinker, PngShrinker};
-use lostbyte_shrink::pdf::PdfShrinker;
 use lostbyte_shrink::queue::{Lossy, Registry};
-use lostbyte_shrink::video::presets::{SVT_PRESET, analyze_video, estimate_ratio_with, fallback_ratio_with_expert};
+use lostbyte_shrink::video::encode::{detect_hw, list_encoders};
+use lostbyte_shrink::video::presets::{SVT_PRESET, analyze_video, estimate_ratio, fallback_ratio};
 use lostbyte_shrink::video::probe::check_structural;
-use lostbyte_shrink::video::{Preset, ProbeInfo, Quality, Tuning, VideoKind, VideoShrinker, auto};
+use lostbyte_shrink::video::{Preset, ProbeInfo, Quality, Tuning, VideoCodec, VideoKind, VideoShrinker, auto};
 
+use super::modes::kind_of;
 use super::options::{Options, VideoSettings};
 
 /// The shrink groups, in display order.
@@ -54,11 +53,9 @@ impl Kind {
         match self {
             Kind::Video if video_preset == Preset::H264Fast => 55.0 * mb,
             Kind::Video if video_preset == Preset::H264Slow => 28.0 * mb,
-            Kind::Video if video_preset == Preset::PlaysEverywhere => 40.0 * mb,
             Kind::Video if video_preset == Preset::HevcFast => 42.0 * mb,
             Kind::Video if video_preset == Preset::HevcSlow => 20.0 * mb,
             Kind::Video if video_preset == Preset::Av1Fast => 11.0 * mb,
-            Kind::Video if matches!(video_preset, Preset::FastAv1(_)) => 35.0 * mb,
             Kind::Video => 6.0 * mb,
             Kind::Jpeg => 15.0 * mb,
             Kind::Png => 3.0 * mb,
@@ -90,7 +87,7 @@ impl Pace {
 
     /// Rough seconds for `size` bytes of `kind`.
     pub fn seconds(&self, kind: Kind, size: u64) -> f64 {
-        let on_cpu = matches!(self.preset, Preset::KeepQuality | Preset::SaveMore) || (self.preset == Preset::Av1Fast && !self.gpu_av1);
+        let on_cpu = self.preset == Preset::KeepQuality || (self.preset == Preset::Av1Fast && !self.gpu_av1);
         // Processors the work keeps busy without a limit: SVT-AV1 about 12, a GPU encode about
         // 4 (decoding, audio), other files as many as there are.
         let (full, used) = match kind {
@@ -115,7 +112,7 @@ const MAX_SCREEN_LOOKS: usize = 200;
 /// JPEG headers read for an estimate (largest first); the rest use the average ratio.
 const MAX_JPEG_ESTIMATES: usize = 200;
 const MAX_PNG_ESTIMATES: usize = 100;
-/// Files estimated per `Registry::plan` call (one progress update each).
+/// Files estimated per `Registry::plan` call.
 const ESTIMATE_CHUNK: usize = 200;
 /// PDF savings are only known after a repack, so every PDF is queued and the run skips the ones
 /// that would not shrink by the minimum saving.
@@ -223,6 +220,12 @@ pub struct Item {
 }
 
 impl Item {
+    /// `found` with its estimated size, ticked.
+    fn new(found: Found, after: u64) -> Item {
+        let video = found.origin.map(|o| Box::new(VideoItemData { origin: Some(o), ..Default::default() }));
+        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None }
+    }
+
     pub fn saving(&self) -> u64 {
         self.size.saturating_sub(self.after)
     }
@@ -360,9 +363,6 @@ pub fn collect(tree: &Tree, labels: &Labels, opts: &Options) -> Collected {
     if tree.is_empty() {
         return out;
     }
-    let jpeg = JpegShrinker::default();
-    let png = PngShrinker::default();
-    let pdf = PdfShrinker::lossless();
     let root = tree.root();
     let root_path = PathBuf::from(tree.name(root).as_ref());
 
@@ -385,8 +385,7 @@ pub fn collect(tree: &Tree, labels: &Labels, opts: &Options) -> Collected {
             if node.is_dir {
                 let lbl = label(id);
                 if matches!(lbl, Label::Windows | Label::Runtime)
-                    || name.eq_ignore_ascii_case("node_modules")
-                    || name.eq_ignore_ascii_case(".git")
+                    || skip_dir_anywhere(name)
                 {
                     continue;
                 }
@@ -400,21 +399,8 @@ pub fn collect(tree: &Tree, labels: &Labels, opts: &Options) -> Collected {
             if node.size < MIN_ANY_SIZE {
                 continue;
             }
-            let name_path = Path::new(name);
-            let kind = if VideoShrinker::accepts_any_video(name_path) {
-                Some(Kind::Video)
-            } else if !in_program && jpeg.accepts(name_path) {
-                Some(Kind::Jpeg)
-            } else if !in_program && png.accepts(name_path) {
-                Some(Kind::Png)
-            } else if !in_program && pdf.accepts(name_path) {
-                Some(Kind::Pdf)
-            } else {
-                None
-            };
-            let Some(kind) = kind.filter(|k| node.size >= k.min_size()) else {
-                continue;
-            };
+            let kind = kind_of(Path::new(name)).filter(|&k| (k == Kind::Video || !in_program) && node.size >= k.min_size());
+            let Some(kind) = kind else { continue };
             if is_lostbyte_temp_name(name) {
                 continue;
             }
@@ -444,7 +430,7 @@ fn is_lostbyte_temp_name(name: &str) -> bool {
 }
 
 pub(crate) fn skip_dir_anywhere(name: &str) -> bool {
-    SKIP_DIRS_ANYWHERE.contains(&name.to_ascii_lowercase().as_str())
+    SKIP_DIRS_ANYWHERE.iter().any(|d| name.eq_ignore_ascii_case(d))
 }
 
 fn join_rel(parent: &str, name: &str) -> String {
@@ -514,33 +500,16 @@ pub fn collect_paths(paths: &[PathBuf], opts: &Options) -> Collected {
     if paths.is_empty() {
         return out;
     }
-    let jpeg = JpegShrinker::default();
-    let png = PngShrinker::default();
-    let pdf = PdfShrinker::lossless();
     let excluded = opts.exclude_matcher();
     let base = common_base(paths);
     let mut seen = std::collections::HashSet::new();
-
-    let classify_kind = |p: &Path| {
-        if VideoShrinker::accepts_any_video(p) {
-            Some(Kind::Video)
-        } else if jpeg.accepts(p) {
-            Some(Kind::Jpeg)
-        } else if png.accepts(p) {
-            Some(Kind::Png)
-        } else if pdf.accepts(p) {
-            Some(Kind::Pdf)
-        } else {
-            None
-        }
-    };
 
     let mut push_file = |path: PathBuf, size: u64| {
         let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
         if name.is_empty() || is_lostbyte_temp_name(&name) || size == 0 {
             return;
         }
-        let Some(kind) = classify_kind(&path) else {
+        let Some(kind) = kind_of(&path) else {
             return;
         };
         if lostbyte_shrink::is_protected_path(&path) {
@@ -634,9 +603,7 @@ impl Capabilities {
         let Some(tools) = video.tools() else {
             return Capabilities {
                 video_unavailable: Some("Needs FFmpeg: put ffmpeg.exe and ffprobe.exe next to LostByte".to_string()),
-                hw_video: false,
-                hw_hevc: false,
-                hw_av1: false,
+                ..Capabilities::default()
             };
         };
 
@@ -647,25 +614,24 @@ impl Capabilities {
             return cached;
         }
 
-        let enc = lostbyte_shrink::video::encode::list_encoders(&tools.ffmpeg);
+        let enc = list_encoders(&tools.ffmpeg);
         let missing: Vec<&str> = ["libsvtav1", "libopus"]
             .into_iter()
             .filter(|e| !enc.iter().any(|x| x == e))
             .collect();
         let video_unavailable = (!missing.is_empty())
             .then(|| format!("This FFmpeg build lacks {}", missing.join(" and ")));
-        let (hw_video, hw_hevc, hw_av1) = if video_unavailable.is_none() {
-            let (h264, hevc, av1) = lostbyte_shrink::video::encode::detect_hw_all(&tools.ffmpeg, &enc);
-            (h264.is_some(), hevc.is_some(), av1.is_some())
-        } else {
-            (false, false, false)
-        };
-        let caps = Capabilities {
-            video_unavailable,
-            hw_video,
-            hw_hevc,
-            hw_av1,
-        };
+        let mut caps = Capabilities { video_unavailable, ..Capabilities::default() };
+        if caps.video_unavailable.is_none() {
+            let works = |codec| detect_hw(&tools.ffmpeg, &enc, codec).is_some();
+            std::thread::scope(|s| {
+                let h264 = s.spawn(|| works(VideoCodec::H264));
+                let hevc = s.spawn(|| works(VideoCodec::Hevc));
+                caps.hw_av1 = works(VideoCodec::Av1);
+                caps.hw_video = h264.join().unwrap_or(false);
+                caps.hw_hevc = hevc.join().unwrap_or(false);
+            });
+        }
         if let Some(ref k) = key {
             save_caps_cache(k, &caps);
         }
@@ -714,27 +680,19 @@ fn decode_caps(text: &str, expected_key: &str) -> Option<Capabilities> {
         return None;
     }
     let mut key = None;
-    let mut hw_video = false;
-    let mut hw_hevc = false;
-    let mut hw_av1 = false;
-    let mut unavail = None;
+    let mut caps = Capabilities::default();
     for line in lines {
         let (k, v) = line.split_once('=')?;
         match k.trim() {
             "key" => key = Some(v),
-            "hw_video" => hw_video = v.trim() == "1",
-            "hw_hevc" => hw_hevc = v.trim() == "1",
-            "hw_av1" => hw_av1 = v.trim() == "1",
-            "unavail" => unavail = (!v.is_empty()).then(|| v.to_string()),
+            "hw_video" => caps.hw_video = v.trim() == "1",
+            "hw_hevc" => caps.hw_hevc = v.trim() == "1",
+            "hw_av1" => caps.hw_av1 = v.trim() == "1",
+            "unavail" => caps.video_unavailable = (!v.is_empty()).then(|| v.to_string()),
             _ => {}
         }
     }
-    (key == Some(expected_key)).then_some(Capabilities {
-        video_unavailable: unavail,
-        hw_video,
-        hw_hevc,
-        hw_av1,
-    })
+    (key == Some(expected_key)).then_some(caps)
 }
 
 fn load_caps_cache(expected_key: &str) -> Option<Capabilities> {
@@ -787,19 +745,14 @@ pub fn video_preset(mode: usize) -> Preset {
 pub fn video_after(size: u64, probe: Option<&ProbeInfo>, s: VideoSettings) -> u64 {
     let preset = video_preset(s.mode);
     let ratio = match probe {
-        Some(info) => {
-            if check_structural(info).is_err() {
-                1.0
-            } else {
-                let t = analyze_video(Path::new("x.mp4"), Some(info), preset);
-                if t.already_compact {
-                    1.0
-                } else {
-                    estimate_ratio_with(info, preset, s.expert, s.tuning)
-                }
-            }
+        Some(info)
+            if check_structural(info).is_err()
+                || analyze_video(Path::new("x.mp4"), probe, preset).already_compact =>
+        {
+            1.0
         }
-        None => fallback_ratio_with_expert("", preset, s.expert),
+        Some(info) => estimate_ratio(info, preset, s.expert, s.tuning),
+        None => fallback_ratio("", preset, s.expert),
     };
     scaled(size, ratio)
 }
@@ -837,19 +790,13 @@ pub fn apply_video_tradeoff(item: &mut Item, page: VideoSettings, min_saving: f6
     }
     let has_warnings = !warnings.is_empty();
     let has_origin = item.origin().is_some();
-    if let Some(v) = item.video.as_mut() {
-        v.warnings = warnings;
-    } else if has_warnings {
-        item.video = Some(Box::new(VideoItemData { warnings, ..VideoItemData::default() }));
+    if item.video.is_some() || has_warnings {
+        item.video.get_or_insert_default().warnings = warnings;
     }
     item.warn_kind = warn_kind;
-    if let Some(manual) = item.user_override {
-        item.selected = manual;
-    } else {
-        item.selected = !has_origin
-            && !has_warnings
-            && worth_it(item.size, item.after, min_saving);
-    }
+    item.selected = item
+        .user_override
+        .unwrap_or(!has_origin && !has_warnings && worth_it(item.size, item.after, min_saving));
 }
 
 /// Instant ratio for JPEG presets (0 Balanced, 1 Gentle, 2 Smaller, 3 Lossless).
@@ -871,18 +818,9 @@ pub fn png_preset_ratio(preset: usize) -> f64 {
     }
 }
 
-/// Updates the JPEG group's estimated sizes in place without re-walking the tree or reloading.
-pub fn reestimate_jpegs(group: &mut Group, preset: usize) {
-    let ratio = jpeg_preset_ratio(preset);
-    for item in &mut group.items {
-        item.after = scaled(item.size, ratio);
-    }
-    group.sort();
-}
-
-/// Updates the PNG group's estimated sizes in place without re-walking the tree or reloading.
-pub fn reestimate_pngs(group: &mut Group, preset: usize) {
-    let ratio = png_preset_ratio(preset);
+/// Updates a photo group's estimated sizes in place for a preset's `ratio`, without re-walking
+/// the tree or reloading.
+pub fn reestimate_photos(group: &mut Group, ratio: f64) {
     for item in &mut group.items {
         item.after = scaled(item.size, ratio);
     }
@@ -921,94 +859,43 @@ pub fn estimate_fast(
 ) -> Vec<Group> {
     let min = opts.min_saving();
     let done = collected.already_done;
-    let finish = if explicit { finish_explicit_group } else { finish_group };
+    let finish = |kind, items, unavailable, done| finish_group(kind, items, unavailable, min, done, explicit);
 
-    let video_items: Vec<Item> = collected.groups[0]
+    let video_items = collected.groups[0]
         .iter()
         .map(|f| {
-            let mut item = Item {
-                path: f.path.clone(),
-                rel: f.rel.clone(),
-                size: f.size,
-                after: f.size,
-                selected: false,
-                video: Some(Box::new(VideoItemData {
-                    origin: f.origin.clone(),
-                    kind: auto::kind_of(&f.path, None),
-                    ..VideoItemData::default()
-                })),
-                warn_kind: 0,
-                user_override: None,
-            };
+            let mut item = Item::new(f.clone(), f.size);
+            item.video.get_or_insert_default().kind = auto::kind_of(&f.path, None);
             apply_video_tradeoff(&mut item, video, min);
             item
         })
         .collect();
-    let jpeg_ratio = jpeg_preset_ratio(opts.jpeg);
-    let jpeg_items: Vec<Item> = collected.groups[1]
-        .iter()
-        .map(|f| Item {
-            path: f.path.clone(),
-            rel: f.rel.clone(),
-            size: f.size,
-            after: scaled(f.size, jpeg_ratio),
-            selected: true,
-            video: None,
-            warn_kind: 0,
-            user_override: None,
-        })
-        .collect();
-    let png_ratio = png_preset_ratio(opts.png);
-    let png_items: Vec<Item> = collected.groups[2]
-        .iter()
-        .map(|f| Item {
-            path: f.path.clone(),
-            rel: f.rel.clone(),
-            size: f.size,
-            after: scaled(f.size, png_ratio),
-            selected: true,
-            video: None,
-            warn_kind: 0,
-            user_override: None,
-        })
-        .collect();
-    let pdf_items: Vec<Item> = collected.groups[3]
-        .iter()
-        .map(|f| Item {
-            path: f.path.clone(),
-            rel: f.rel.clone(),
-            size: f.size,
-            after: scaled(f.size, PDF_RATIO),
-            selected: true,
-            video: None,
-            warn_kind: 0,
-            user_override: None,
-        })
-        .collect();
+    let items = |kind: Kind, ratio: f64| -> Vec<Item> {
+        collected.groups[kind.index()].iter().map(|f| Item::new(f.clone(), scaled(f.size, ratio))).collect()
+    };
 
     vec![
-        finish(Kind::Video, video_items, caps.video_unavailable.clone(), min, done[0]),
-        finish(Kind::Jpeg, jpeg_items, None, min, done[1]),
-        finish(Kind::Png, png_items, None, min, done[2]),
-        finish(Kind::Pdf, pdf_items, None, min, done[3]),
+        finish(Kind::Video, video_items, caps.video_unavailable.clone(), done[0]),
+        finish(Kind::Jpeg, items(Kind::Jpeg, jpeg_preset_ratio(opts.jpeg)), None, done[1]),
+        finish(Kind::Png, items(Kind::Png, png_preset_ratio(opts.png)), None, done[2]),
+        finish(Kind::Pdf, items(Kind::Pdf, PDF_RATIO), None, done[3]),
     ]
 }
 
-/// Runs the size estimates for every collected file. `progress(done, total)` is called now
-/// and then. Videos are probed in parallel, when ffprobe is there. `explicit`: the files were
-/// dropped or picked, so every one stays visible in its group (no pruning by `min_saving` or
-/// `already_small`).
+/// Runs the size estimates for every collected file; videos are probed in parallel when
+/// ffprobe is there. `explicit`: dropped or picked files, which all stay visible in their
+/// group (no pruning by `min_saving` or `already_small`).
 pub fn estimate(
     collected: Collected,
     caps: &Capabilities,
     opts: &Options,
     video: VideoSettings,
     explicit: bool,
-    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Vec<Group> {
+    let run = || estimate_here(collected, caps, opts, video, explicit);
     match estimate_pool() {
-        Some(pool) => pool.install(|| estimate_here(collected, caps, opts, video, explicit, progress)),
-        None => estimate_here(collected, caps, opts, video, explicit, progress),
+        Some(pool) => pool.install(run),
+        None => run(),
     }
 }
 
@@ -1043,18 +930,8 @@ fn estimate_here(
     opts: &Options,
     page: VideoSettings,
     explicit: bool,
-    progress: &(dyn Fn(usize, usize) + Sync),
 ) -> Vec<Group> {
     let min = opts.min_saving();
-    let total = collected.total_files();
-    let (mut done, mut shown) = (0usize, 0usize);
-    let mut tick = |n: usize| {
-        done += n;
-        if done >= shown + 200 || done == total {
-            shown = done;
-            progress(done, total);
-        }
-    };
     let done = collected.already_done;
     let [videos, jpegs, pngs, pdfs] = collected.groups;
 
@@ -1088,23 +965,15 @@ fn estimate_here(
             Some((info, kind)) => (Some(info), kind),
             None => (None, auto::kind_of(&f.path, None)),
         };
-        let video = Some(Box::new(VideoItemData { probe, origin: f.origin, kind, ..VideoItemData::default() }));
-        let mut item = Item {
-            path: f.path,
-            rel: f.rel,
-            size: f.size,
-            after: f.size,
-            selected: false,
-            video,
-            warn_kind: 0,
-            user_override: None,
-        };
+        let after = f.size;
+        let mut item = Item::new(f, after);
+        let video = item.video.get_or_insert_default();
+        (video.probe, video.kind) = (probe, kind);
         apply_video_tradeoff(&mut item, page, min);
         items.push(item);
     }
-    tick(items.len());
-    let finish = if explicit { finish_explicit_group } else { finish_group };
-    let video_group = finish(Kind::Video, items, caps.video_unavailable.clone(), min, done[0]);
+    let finish = |kind, items, unavailable, done| finish_group(kind, items, unavailable, min, done, explicit);
+    let video_group = finish(Kind::Video, items, caps.video_unavailable.clone(), done[0]);
 
     // Photos: the engine's registry (PNG and JPEG only, so a file is never sent elsewhere).
     let mut photos = Registry::empty();
@@ -1126,15 +995,14 @@ fn estimate_here(
             .map(|f| by_path.get(f.path.as_path()).copied().unwrap_or(1.0))
             .collect()
     };
-    let jpeg_items = estimate_sampled(jpegs, MAX_JPEG_ESTIMATES, &registry_ratios, &mut tick);
-    let png_items = estimate_sampled(pngs, MAX_PNG_ESTIMATES, &registry_ratios, &mut tick);
-    let pdf_items = estimate_sampled(pdfs, usize::MAX, &|files: &[Found]| vec![PDF_RATIO; files.len()], &mut tick);
-    progress(total, total);
+    let jpeg_items = estimate_sampled(jpegs, MAX_JPEG_ESTIMATES, &registry_ratios);
+    let png_items = estimate_sampled(pngs, MAX_PNG_ESTIMATES, &registry_ratios);
+    let pdf_items = estimate_sampled(pdfs, usize::MAX, &|files: &[Found]| vec![PDF_RATIO; files.len()]);
     vec![
         video_group,
-        finish(Kind::Jpeg, jpeg_items, None, min, done[1]),
-        finish(Kind::Png, png_items, None, min, done[2]),
-        finish(Kind::Pdf, pdf_items, None, min, done[3]),
+        finish(Kind::Jpeg, jpeg_items, None, done[1]),
+        finish(Kind::Png, png_items, None, done[2]),
+        finish(Kind::Pdf, pdf_items, None, done[3]),
     ]
 }
 
@@ -1144,10 +1012,8 @@ fn estimate_sampled(
     files: Vec<Found>,
     max: usize,
     ratios: &dyn Fn(&[Found]) -> Vec<f64>,
-    tick: &mut impl FnMut(usize),
 ) -> Vec<Item> {
     let exact = files.len().min(max);
-    let rest = files.len() - exact;
     let mut found: Vec<f64> = Vec::with_capacity(exact);
     for chunk in files[..exact].chunks(ESTIMATE_CHUNK) {
         while lostbyte_core::scan::is_running() {
@@ -1156,7 +1022,6 @@ fn estimate_sampled(
         let mut r = ratios(chunk);
         r.resize(chunk.len(), 1.0);
         found.extend(r);
-        tick(chunk.len());
     }
     let (mut sum_size, mut sum_after) = (0u64, 0u64);
     let mut items = Vec::with_capacity(files.len());
@@ -1172,73 +1037,43 @@ fn estimate_sampled(
             } else {
                 1.0
             };
-            if i == exact {
-                tick(rest);
-            }
             scaled(f.size, avg)
         };
-        items.push(Item {
-            path: f.path,
-            rel: f.rel,
-            size: f.size,
-            after,
-            selected: true,
-            video: None,
-            warn_kind: 0,
-            user_override: None,
-        });
+        items.push(Item::new(f, after));
     }
     items
 }
 
-/// Drops non-video files that would save under `min_saving` and sorts.
-/// For `Kind::Video`, keeps EVERY video visible so the user sees warnings and chooses.
-fn finish_group(kind: Kind, items: Vec<Item>, unavailable: Option<String>, min_saving: f64, done: usize) -> Group {
+/// Turns estimated items into a group, sorted. From a scan, photos that would save under
+/// `min_saving` are dropped; every video stays visible so the user sees its warnings and
+/// chooses. `explicit` (dropped or picked) items all stay: warned, game and compact ones
+/// start unticked.
+fn finish_group(kind: Kind, mut items: Vec<Item>, unavailable: Option<String>, min_saving: f64, done: usize, explicit: bool) -> Group {
     let before = items.len();
-    let mut items: Vec<Item> = if kind == Kind::Video {
-        items
-    } else if matches!(kind, Kind::Png | Kind::Pdf) {
-        items.into_iter().filter(|i| kind == Kind::Pdf || i.after < i.size).collect()
-    } else {
-        items
-            .into_iter()
-            .filter(|i| worth_it(i.size, i.after, min_saving))
-            .collect()
-    };
-    items.shrink_to_fit();
-    let mut g = Group {
-        kind,
-        already_small: if kind == Kind::Video { done } else { before - items.len() + done },
-        items,
-        selected: true,
-        unavailable,
-        min_saving,
-        explicit: false,
-    };
-    g.sort();
-    g
-}
-
-/// Keeps every explicitly dropped/picked item visible; warned/game/compact items start unchecked.
-fn finish_explicit_group(kind: Kind, mut items: Vec<Item>, unavailable: Option<String>, min_saving: f64, _done: usize) -> Group {
-    for item in &mut items {
-        if kind == Kind::Video {
-            if item.user_override.is_none() {
-                item.selected = item.origin().is_none() && item.warnings().is_empty() && item.after < item.size;
-            }
-        } else {
-            item.selected = kind == Kind::Pdf || item.after < item.size;
+    if explicit {
+        for item in &mut items {
+            item.selected = match kind {
+                Kind::Video => item.origin().is_none() && item.warnings().is_empty() && item.after < item.size,
+                Kind::Pdf => true,
+                Kind::Jpeg | Kind::Png => item.after < item.size,
+            };
         }
+    } else {
+        items.retain(|i| match kind {
+            Kind::Video | Kind::Pdf => true,
+            Kind::Png => i.after < i.size,
+            Kind::Jpeg => worth_it(i.size, i.after, min_saving),
+        });
     }
     items.shrink_to_fit();
     let mut g = Group {
         kind,
-        already_small: 0,
+        already_small: if explicit { 0 } else { before - items.len() + done },
         items,
         selected: true,
         unavailable,
         min_saving,
-        explicit: true,
+        explicit,
     };
     g.sort();
     g
@@ -1406,7 +1241,7 @@ mod tests {
         let mut c = Collected::default();
         c.groups[Kind::Pdf.index()].push(Found { path: "/d/a.pdf".into(), rel: "a.pdf".into(), size: MB, origin: None });
         let o = Options { min_saving: 3, ..Options::default() };
-        let groups = estimate(c, &Capabilities::default(), &o, page(), false, &|_, _| {});
+        let groups = estimate(c, &Capabilities::default(), &o, page(), false);
         assert_eq!(groups[Kind::Pdf.index()].items.len(), 1);
         assert_eq!(queue(&groups, page()).len(), 1, "the run decides with the real size");
     }
@@ -1448,6 +1283,7 @@ mod tests {
                 None,
                 0.10,
                 0,
+                false,
             ),
             finish_group(
                 Kind::Video,
@@ -1455,6 +1291,7 @@ mod tests {
                 None,
                 0.10,
                 0,
+                false,
             ),
             finish_group(
                 Kind::Pdf,
@@ -1462,6 +1299,7 @@ mod tests {
                 Some("not here".into()),
                 0.10,
                 0,
+                false,
             ),
         ];
         assert_eq!(groups[0].already_small, 1, "p2 saves 1%");
@@ -1498,7 +1336,7 @@ mod tests {
             video_unavailable: Some("no ffmpeg".into()),
             ..Default::default()
         };
-        let groups = estimate(c, &caps, &Options::default(), page(), false, &|_, _| {});
+        let groups = estimate(c, &caps, &Options::default(), page(), false);
         assert_eq!(groups.len(), Kind::ALL.len());
         assert_eq!(groups[0].items.len(), 1);
         assert!(groups[0].items[0].after < 100 * MB);
@@ -1527,17 +1365,17 @@ mod tests {
             warn_kind: 0,
             user_override: None,
         };
-        let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0);
+        let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0, false);
         assert_eq!((g.items.len(), g.already_small), (2, 0));
-        let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.30, 0);
+        let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.30, 0, false);
         assert_eq!((g.items.len(), g.already_small), (1, 1));
         assert_eq!(queue(&[g], page()).len(), 1);
         // Lossless PNG keeps any strictly smaller saving even below min_saving.
-        let png = finish_group(Kind::Png, vec![item("a", 100, 98), item("b", 100, 100)], None, 0.30, 0);
+        let png = finish_group(Kind::Png, vec![item("a", 100, 98), item("b", 100, 100)], None, 0.30, 0, false);
         assert_eq!((png.items.len(), png.already_small), (1, 1));
         assert_eq!(queue(&[png], page()).len(), 1);
         // `Any` (0.0) keeps any strictly smaller lossy saving.
-        let any = finish_group(Kind::Jpeg, vec![item("a", 100, 98), item("b", 100, 100)], None, 0.0, 0);
+        let any = finish_group(Kind::Jpeg, vec![item("a", 100, 98), item("b", 100, 100)], None, 0.0, 0, false);
         assert_eq!((any.items.len(), any.already_small), (1, 1));
         assert_eq!(queue(&[any], page()).len(), 1);
     }
@@ -1636,7 +1474,7 @@ mod tests {
             ..Default::default()
         };
         let opts = Options { min_saving: 3, ..Options::default() };
-        let groups = estimate(c, &caps, &opts, page(), true, &|_, _| {});
+        let groups = estimate(c, &caps, &opts, page(), true);
         assert_eq!(groups[Kind::Video.index()].items.len(), 3);
         assert!(groups[Kind::Video.index()].explicit);
         assert_eq!(groups[Kind::Video.index()].already_small, 0);
@@ -1774,7 +1612,7 @@ mod tests {
         item.video.as_mut().unwrap().own = OwnSettings { mode: Some(0), lower_fps: Some(true), ..OwnSettings::default() };
         let s = item.settings(VideoSettings { mode: 3, tuning: Tuning { quality: Quality::Smaller, ..Tuning::default() }, expert: None });
         assert_eq!((s.mode, s.tuning), (0, Tuning { kind: VideoKind::Game, quality: Quality::Smaller, lower_fps: true }));
-        let g = finish_explicit_group(Kind::Video, vec![item], None, 0.1, 0);
+        let g = finish_group(Kind::Video, vec![item], None, 0.1, 0, true);
         assert_eq!(queue(&[g], page())[0].video.map(|v| v.mode), Some(0), "the job carries them");
     }
 
@@ -1799,7 +1637,7 @@ mod tests {
             min_saving: 0.10,
             explicit: false,
         };
-        reestimate_jpegs(&mut jpeg_g, 2);
+        reestimate_photos(&mut jpeg_g, jpeg_preset_ratio(2));
         assert_eq!(jpeg_g.items[0].after, 600);
         assert!(!jpeg_g.items[0].selected, "preserves selection");
         assert_eq!(jpeg_g.items[0].user_override, Some(false));
@@ -1813,7 +1651,7 @@ mod tests {
             min_saving: 0.10,
             explicit: false,
         };
-        reestimate_pngs(&mut png_g, 2);
+        reestimate_photos(&mut png_g, png_preset_ratio(2));
         assert_eq!(png_g.items[0].after, 740);
         assert!(png_g.items[0].selected);
 

@@ -39,7 +39,6 @@ use lostbyte_shrink::queue::{
 use lostbyte_shrink::video::{Preset, Tuning, auto};
 use slint::{Color, ComponentHandle, FilterModel, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 
-use self::jobs::FREE_MARGIN;
 use self::options::VideoSettings;
 use self::plan::{Capabilities, Group};
 use crate::{AppWindow, lists, RunFile, RunGroup, ShrinkFile, ShrinkGroup, ShrinkState, VideoCodecCard};
@@ -308,15 +307,6 @@ pub fn connect(ui: &AppWindow) {
             options::change(|o| o.expert_audio = idx);
             c.reestimate_videos();
         });
-    });
-    s.on_gpu_toggled(|| {
-        update(|c| {
-            c.start_error.clear();
-            let mode = if c.video_mode == 4 { 1 } else { 4 };
-            if plan::video_mode_available(mode, &c.caps) {
-                c.choose_video_mode(mode);
-            }
-        })
     });
     s.on_expand_toggled(|i| {
         update(|c| {
@@ -640,7 +630,7 @@ fn show_plans(collected: plan::Collected, opts: &options::Options, free: Option<
     // Phase 2: resolve capabilities (disk-cached / parallel GPU probe) and refine estimates in parallel.
     let caps = capabilities().clone();
     let better = with_mode(plan::video_mode_available(video.mode, &caps));
-    let mut groups = plan::estimate(collected, &caps, opts, better, explicit, &|_, _| {});
+    let mut groups = plan::estimate(collected, &caps, opts, better, explicit);
     show_plan(generation, move |c| {
         merge_selection_state(&c.groups, &mut groups);
         c.land(groups, caps, free);
@@ -1057,7 +1047,7 @@ impl Ctl {
             if after.jpeg != before.jpeg
                 && let Some(g) = self.groups.get_mut(Kind::Jpeg.index())
             {
-                plan::reestimate_jpegs(g, after.jpeg);
+                plan::reestimate_photos(g, plan::jpeg_preset_ratio(after.jpeg));
             }
         } else if group == Kind::Png.index() {
             let before = options::current();
@@ -1067,7 +1057,7 @@ impl Ctl {
             if after.png != before.png
                 && let Some(g) = self.groups.get_mut(Kind::Png.index())
             {
-                plan::reestimate_pngs(g, after.png);
+                plan::reestimate_photos(g, plan::png_preset_ratio(after.png));
             }
         }
     }
@@ -1762,7 +1752,6 @@ fn strings(items: &[&str]) -> ModelRc<SharedString> {
 struct Totals {
     files: u64,
     saving: u64,
-    largest: u64,
     seconds: f64,
 }
 
@@ -1790,7 +1779,6 @@ fn totals(c: &Ctl) -> Totals {
     for job in plan::queue(&c.groups, c.video()) {
         t.files += 1;
         t.saving += job.size.saturating_sub(job.after);
-        t.largest = t.largest.max(job.size);
         t.seconds += job.video.map_or(pace, |v| pace.with(v)).seconds(job.kind, job.size);
     }
     t
@@ -1907,14 +1895,13 @@ fn render(ui: &AppWindow, c: &Ctl) {
     s.set_discard_text(if c.discard_armed { "Click again to discard" } else { "Discard" }.into());
 
     // ---- Groups ----
-    let rows: Vec<ShrinkGroup> = c
+    let media_rows: Vec<ShrinkGroup> = c
         .groups
         .iter()
         .enumerate()
+        .skip(1)
         .map(|(i, g)| group_row(c, i, g))
         .collect();
-    let media_rows: Vec<ShrinkGroup> = rows.iter().skip(1).cloned().collect();
-    s.set_groups(ModelRc::new(VecModel::from(rows)));
     s.set_media_groups(ModelRc::new(VecModel::from(media_rows)));
 
     // ---- Video Hero Deck ----
@@ -2012,42 +1999,6 @@ fn render(ui: &AppWindow, c: &Ctl) {
         s.set_free_share(0.0);
         s.set_freed_share(0.0);
     }
-    let needs = if t.largest > 0 {
-        t.largest + FREE_MARGIN
-    } else {
-        0
-    };
-    let space_line = match c.free {
-        _ if needs == 0 => {
-            "Shrinking needs room for one file at a time next to the original.".to_string()
-        }
-        Some((free, _)) if needs > free => format!(
-            "Needs {} free while running; you have {}. Free some space or leave the biggest files out.",
-            format::bytes(needs),
-            format::bytes(free)
-        ),
-        Some((free, _)) => format!(
-            "Needs {} free while running; you have {}.",
-            format::bytes(needs),
-            format::bytes(free)
-        ),
-        None => format!("Needs {} free while running.", format::bytes(needs)),
-    };
-    let o = options::current();
-    let min_line = format!("Files that would shrink by less than {:.0}% are skipped.", o.min_saving() * 100.0);
-    let bin_line = if o.tight_disk {
-        "Tight-disk mode: lossless originals are deleted at once; lossy ones still wait in the Recycle Bin."
-    } else {
-        "Originals go to the Recycle Bin. For lossy changes they stay until you confirm."
-    };
-    let checks = [
-        space_line.as_str(),
-        "Each new file is checked before it replaces the original.",
-        bin_line,
-        min_line.as_str(),
-        "Every replaced file is logged in History and can be undone.",
-    ];
-    s.set_checks(strings(&checks));
     let o = options::current();
     s.set_min_saving_index(o.min_saving as i32);
     s.set_vmaf_index(o.vmaf as i32);
@@ -2063,18 +2014,6 @@ fn render(ui: &AppWindow, c: &Ctl) {
     } else {
         duration_text(t.seconds).into()
     });
-    s.set_gpu_available(c.caps.hw_video);
-    s.set_use_gpu(c.video_mode == 4 || c.video_mode == 5);
-    s.set_gpu_note(
-        if c.caps.video_unavailable.is_some() {
-            "Video shrinking is not available."
-        } else if !c.caps.hw_video {
-            "No supported graphics card encoder was found."
-        } else {
-            ""
-        }
-        .into(),
-    );
     let running = c.running();
     s.set_start_text(
         if running {
@@ -2210,18 +2149,6 @@ fn group_row(c: &Ctl, i: usize, g: &Group) -> ShrinkGroup {
                 format::bytes(if live { saving } else { size - after })
             )
             .into()
-        },
-        from_to: if n == 0 {
-            SharedString::default()
-        } else if live {
-            format!(
-                "{} → ~{}",
-                format::bytes(sel_size),
-                format::bytes(sel_after)
-            )
-            .into()
-        } else {
-            format!("{} → ~{}", format::bytes(size), format::bytes(after)).into()
         },
         swatch: swatch(Some(g.kind)),
         checked: g.selected && n > 0,
@@ -2403,21 +2330,6 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
     s.set_stopping(run.stopping && running);
     s.set_can_resume(run.ended == Some(End::Stopped));
     s.set_auto_status(auto_status(run, &c.auto).into());
-    s.set_run_label(
-        match run.ended {
-            Some(End::Cancelled) => "CANCELLED",
-            Some(End::Finished) => "FINISHED",
-            Some(End::Stopped) => "STOPPED",
-            None if run.cancelling => "CANCELLING",
-            None if run.stopping => "STOPPING",
-            None if run.paused && run.running.is_empty() => "PAUSED",
-            None if run.paused => "PAUSING",
-            None if cpu == 0 => "PAUSED",
-            None => "SHRINKING",
-        }
-        .into(),
-    );
-
     // ---- Whole run ----
     // Finished files count whole; a video encode counts by its reported fraction, and a
     // file past its shrink step (verifying, swapping in) as all but done.

@@ -625,7 +625,6 @@ fn refresh_places(ui: &AppWindow) {
         );
         s.set_build_places(ModelRc::new(VecModel::from(builds)));
         s.set_temp_measuring(c.temp_measuring);
-        s.set_elevated(elevated);
         let chosen: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(elevated)).collect();
         let bytes: u64 = chosen.iter().map(|r| r.removable()).sum::<u64>() + c.ticked_builds().map(|b| b.size).sum::<u64>();
         let count = chosen.len() + c.ticked_builds().count();

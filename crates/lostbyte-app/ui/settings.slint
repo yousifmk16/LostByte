@@ -1,5 +1,5 @@
 import { ScrollView, LineEdit } from "std-widgets.slint";
-import { Theme, ThemedButton, Card, Enter } from "theme.slint";
+import { FocusRing, Theme, ThemedButton, Card, Enter } from "theme.slint";
 
 export struct PaletteInfo {
     id: string,
@@ -62,19 +62,15 @@ export global Prefs {
 }
 
 export global UpdateState {
-    in property <string> current-version: "0.1.1";
     in property <bool> banner-visible;
     in property <string> banner-text;
     in property <string> banner-detail;
     in property <bool> busy;
     in property <bool> staged;
-    in property <bool> apply-after-run;
     in property <bool> can-stop-resume;
     in property <string> status-text: "Checks GitHub Releases safely.";
     in property <string> action-label: "Check for updates";
-    callback check();
     callback primary-action();
-    callback toggle-after-run();
     callback stop-and-update();
     callback dismiss();
 }
@@ -214,16 +210,7 @@ export component Toggle inherits Rectangle {
             reject
         }
     }
-    Rectangle {
-        visible: fs.has-focus;
-        x: -3px;
-        y: -3px;
-        width: parent.width + 6px;
-        height: parent.height + 6px;
-        border-radius: 14px;
-        border-width: 2px;
-        border-color: Theme.focus;
-    }
+    FocusRing { visible: fs.has-focus; radius: 14px; }
 }
 
 export component Segmented inherits Rectangle {

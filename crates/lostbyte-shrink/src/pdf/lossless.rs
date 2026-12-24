@@ -7,25 +7,8 @@ use std::path::{Path, PathBuf};
 
 use lopdf::{Document, SaveOptions};
 
-use super::inspect;
 use super::qpdf::Qpdf;
 use crate::Skip;
-
-/// Repacks the unmodified file `input` (whose contents are `bytes`) into `output`.
-pub fn repack_file(
-    qpdf: Option<&Qpdf>,
-    input: &Path,
-    bytes: &[u8],
-    output: &Path,
-) -> Result<(), Skip> {
-    match qpdf {
-        Some(q) => q.optimize(input, output).map_err(Skip::Failed),
-        None => {
-            let mut doc = inspect::load(bytes)?;
-            save_with_lopdf(&mut doc, output)
-        }
-    }
-}
 
 /// Writes a modified `doc` to `output`, repacked.
 pub fn repack_document(qpdf: Option<&Qpdf>, doc: &mut Document, output: &Path) -> Result<(), Skip> {

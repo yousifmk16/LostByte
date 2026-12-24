@@ -13,8 +13,6 @@ pub mod runtimes;
 pub mod store;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -532,16 +530,19 @@ impl Labels {
     }
 }
 
-/// Labels `tree` and says how long it took, for the status line and benchmarks.
-pub fn label_tree_timed(tree: &Tree, ctx: &Context) -> (Labels, f64) {
-    let t = Instant::now();
-    let l = label_tree(tree, ctx);
-    (l, t.elapsed().as_secs_f64() * 1000.0)
+/// The text of a file on this PC, unless it is bigger than `max` bytes.
+fn read_up_to(path: &std::path::Path, max: u64) -> Option<String> {
+    if std::fs::metadata(path).ok()?.len() > max {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
 }
 
-/// The path of the folder where `id`'s owner starts, if any.
-pub fn owner_path(tree: &Tree, labels: &Labels, id: NodeId) -> Option<PathBuf> {
-    labels.owner(tree, id).map(|(r, _)| tree.path_buf(r))
+/// Names of everything directly in a folder on this PC; empty when it cannot be read.
+fn file_names(dir: &std::path::Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default()
 }
 
 /// Whether `path` is somewhere a user should never be offered a bulk clean-up or shrink:

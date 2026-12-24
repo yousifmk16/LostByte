@@ -241,7 +241,7 @@ fn settle(
 /// And it hardly sees noisy phone videos lose their fine texture, so a low PSNR never is.
 fn score(tools: &FfmpegTools, candidate: &Path, original: &Path, v: &StreamInfo, target: f64, threads: usize, cancel: &AtomicBool) -> Result<f64, String> {
     let (w, h) = (v.width - v.width % 2, v.height - v.height % 2);
-    let vmaf = quality::vmaf_score_cancel(&tools.ffmpeg, candidate, original, w, h, threads, cancel)?;
+    let vmaf = quality::vmaf_score(&tools.ffmpeg, candidate, original, w, h, threads, cancel)?;
     if vmaf < target - 5.0 {
         return Ok(vmaf);
     }

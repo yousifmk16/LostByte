@@ -1153,7 +1153,7 @@ fn stopped_video_keeps_segments_and_resume_joins_them() {
     assert!(text.contains("av1"), "{text}");
     assert!(text.contains(&source_frames.to_string()), "{text} vs {source_frames}");
     assert!(text.contains("90"), "rotation kept: {text}");
-    crate::video::segments::check_seams(&tools, &clip, source_frames).unwrap();
+    crate::video::segments::check_seams(&tools, None, &clip, source_frames, 0, &std::sync::atomic::AtomicBool::new(false)).unwrap();
 }
 
 #[test]

@@ -32,7 +32,6 @@ export struct ShrinkGroup {
     presets: [string],
     preset-index: int,
     save: string,
-    from-to: string,
     swatch: color,
     checked: bool,
     available: bool,
@@ -129,7 +128,6 @@ export global ShrinkState {
     in property <string> drive;
 
     // ---- Plan (left) ----
-    in property <[ShrinkGroup]> groups;
     // Non-video groups (JPEG, PNG, PDF) shown in the compact Photos & Documents card.
     in property <[ShrinkGroup]> media-groups;
     in property <string> media-combined-save;
@@ -155,11 +153,7 @@ export global ShrinkState {
     in property <string> free-after;
     in property <float> free-share;
     in property <float> freed-share;
-    in property <[string]> checks;
     in property <string> est-time;
-    in property <bool> gpu-available;
-    in property <bool> use-gpu;
-    in property <string> gpu-note;
     in property <string> start-text: "Shrink";
     in property <bool> can-start;
     in property <string> hint;
@@ -172,7 +166,6 @@ export global ShrinkState {
     in property <bool> paused;
     // Live CPU use of the run, 0..100 percent of the PC (0 = paused); starts at the Settings default.
     in-out property <int> cpu-percent: 50;
-    in property <string> run-label;
     // "Shrinking 12 of 40 files", "Paused", "Finished: 38 files smaller"...
     in property <string> run-title;
     // Header chip: "Shrinking 12 / 40".
@@ -273,7 +266,6 @@ export global ShrinkState {
     callback expand-toggled(int);
     callback file-toggled(int);
     callback more-files-clicked();
-    callback gpu-toggled();
     callback start();
     callback pause();
     callback cpu-edited(int);

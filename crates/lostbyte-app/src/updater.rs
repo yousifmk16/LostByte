@@ -448,13 +448,7 @@ pub fn connect(ui: &AppWindow) {
     });
 
     let u = ui.global::<UpdateState>();
-    u.set_current_version(current_version().into());
-    u.on_check(|| start_check(true));
     u.on_primary_action(on_primary_action);
-    u.on_toggle_after_run(|| {
-        with_ctl(|c| c.apply_after_run = !c.apply_after_run);
-        with_ui(|ui| render(&ui));
-    });
     u.on_stop_and_update(on_stop_and_update);
     u.on_dismiss(|| {
         with_ctl(|c| c.dismissed = true);
@@ -607,7 +601,6 @@ fn render(ui: &AppWindow) {
     let running = crate::shrink_view::is_running();
     let u = ui.global::<UpdateState>();
     with_ctl(|c| {
-        u.set_apply_after_run(c.apply_after_run);
         match &c.phase {
             Phase::Idle => {
                 u.set_banner_visible(false);

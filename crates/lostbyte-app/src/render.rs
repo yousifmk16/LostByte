@@ -415,39 +415,19 @@ fn rgb(c: [u8; 3]) -> Color {
 mod tests {
     use super::*;
     use lostbyte_core::tree::{NO_PARENT, RawEntry};
+    use crate::rows::tests::entry;
     use tiny_skia::Pixmap;
 
     /// A small but varied folder: videos, photos, music, archives, code, and a deep folder
     /// with many small files.
     fn demo_tree() -> Tree {
-        let mut v = vec![RawEntry {
-            name: "D:\\".into(),
-            parent: NO_PARENT,
-            size: 0,
-            is_dir: true,
-            hidden: false,
-            modified: 0,
-        }];
+        let mut v = vec![entry("D:\\", NO_PARENT, 0, true, false)];
         let dir = |v: &mut Vec<RawEntry>, name: &str, parent: u32| {
-            v.push(RawEntry {
-                name: name.into(),
-                parent,
-                size: 0,
-                is_dir: true,
-                hidden: false,
-                modified: 0,
-            });
+            v.push(entry(name, parent, 0, true, false));
             (v.len() - 1) as u32
         };
         let file = |v: &mut Vec<RawEntry>, name: String, parent: u32, size: u64| {
-            v.push(RawEntry {
-                name: name.into(),
-                parent,
-                size,
-                is_dir: false,
-                hidden: false,
-                modified: 0,
-            });
+            v.push(entry(&name, parent, size, false, false));
         };
         let videos = dir(&mut v, "Videos", 0);
         for i in 0..6u64 {
@@ -561,26 +541,12 @@ mod tests {
     #[test]
     fn small_video_folder_is_painted_video_colored() {
         // A folder of videos too small to open is one leaf block in the video color.
-        let mut v = vec![RawEntry {
-            name: "R".into(),
-            parent: NO_PARENT,
-            size: 0,
-            is_dir: true,
-            hidden: false,
-            modified: 0,
-        }];
-        let entry = |name: &str, parent: u32, size: u64, is_dir: bool| RawEntry {
-            name: name.into(),
-            parent,
-            size,
-            is_dir,
-            hidden: false,
-            modified: 0,
-        };
-        v.push(entry("big.bin", 0, 100 << 20, false));
-        v.push(entry("Clips", 0, 0, true));
+        let mut v = vec![entry("R", NO_PARENT, 0, true, false)];
+        let e = |name: &str, parent: u32, size: u64, is_dir: bool| entry(name, parent, size, is_dir, false);
+        v.push(e("big.bin", 0, 100 << 20, false));
+        v.push(e("Clips", 0, 0, true));
         for i in 0..50 {
-            v.push(entry(&format!("c{i}.mp4"), 2, 20 << 10, false));
+            v.push(e(&format!("c{i}.mp4"), 2, 20 << 10, false));
         }
         let tree = Tree::build(v, 0);
         let kinds = crate::filetype::folder_kinds(&tree);
@@ -600,22 +566,8 @@ mod tests {
     fn unknown_extension_is_not_other_grey() {
         let tree = Tree::build(
             vec![
-                RawEntry {
-                    name: "R".into(),
-                    parent: NO_PARENT,
-                    size: 0,
-                    is_dir: true,
-                    hidden: false,
-                    modified: 0,
-                },
-                RawEntry {
-                    name: "thing.xyz".into(),
-                    parent: 0,
-                    size: 10,
-                    is_dir: false,
-                    hidden: false,
-                    modified: 0,
-                },
+                entry("R", NO_PARENT, 0, true, false),
+                entry("thing.xyz", 0, 10, false, false),
             ],
             0,
         );
@@ -652,14 +604,7 @@ mod tests {
 
     #[test]
     fn age_coloring_uses_modified_time() {
-        let mut tree_entries = vec![RawEntry {
-            name: "R".into(),
-            parent: NO_PARENT,
-            size: 0,
-            is_dir: true,
-            hidden: false,
-            modified: 0,
-        }];
+        let mut tree_entries = vec![entry("R", NO_PARENT, 0, true, false)];
         let now = 2_000_000_000;
         for (name, modified) in [("new.mp4", now - 3600), ("old.mp4", now - 9 * 365 * 86_400)] {
             tree_entries.push(RawEntry {
@@ -726,14 +671,7 @@ mod tests {
 
     #[test]
     fn layout_framed_reuses_visible_sizes_with_hidden_subfolders() {
-        let e = |name: &str, parent, size, is_dir, hidden| RawEntry {
-            name: name.into(),
-            parent,
-            size,
-            is_dir,
-            hidden,
-            modified: 0,
-        };
+        let e = entry;
         let tree = Tree::build(
             vec![
                 e("C:\\", NO_PARENT, 0, true, false),   // 0
@@ -758,14 +696,7 @@ mod tests {
 
     #[test]
     fn combined_two_drive_tree_zooms_into_second_drive_without_hidden() {
-        let e = |name: &str, parent, size, is_dir, hidden| RawEntry {
-            name: name.into(),
-            parent,
-            size,
-            is_dir,
-            hidden,
-            modified: 0,
-        };
+        let e = entry;
         // Larger D:\ drive so its node count pushes C:\'s children past tree.dir_count().
         let mut d_entries = vec![e("D:\\", NO_PARENT, 0, true, false)];
         for i in 0..25u64 {

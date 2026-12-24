@@ -227,22 +227,11 @@ impl VolumeCache {
         let bad = |what: &str| CacheError::Format(what.to_string());
         let (header, root, mut r, count) = decode_header(bytes)?;
         let mut records: Vec<(u64, FileRecord)> = Vec::with_capacity(count as usize);
-        let mut number = 0u64;
-        for i in 0..count {
-            let prev = number;
-            let raw = r.record(&mut number)?;
-            if i > 0 && number == prev {
-                return Err(bad("record numbers out of order"));
-            }
-            if number > MAX_RECORD_NUMBER {
-                return Err(bad("record number out of range"));
-            }
+        r.records(count, |r, number, raw| {
             let name: Box<str> = r.str_at(raw.name)?.into();
             records.push((number, FileRecord { name, parent: raw.parent, size: raw.size, is_dir: raw.is_dir, hidden: raw.hidden, modified: raw.modified }));
-        }
-        if r.pos != r.b.len() {
-            return Err(bad("trailing bytes"));
-        }
+            Ok(())
+        })?;
 
         let last = records.last().map_or(0, |(n, _)| *n);
         if last > max_dense_number(records.len()) {
@@ -264,22 +253,11 @@ impl VolumeCache {
         let (header, root, mut r, count) = decode_header(bytes)?;
         let mut raws = Vec::with_capacity(count as usize);
         let mut numbers = Vec::with_capacity(count as usize);
-        let mut number = 0u64;
-        for i in 0..count {
-            let prev = number;
-            let raw = r.record(&mut number)?;
-            if i > 0 && number == prev {
-                return Err(bad("record numbers out of order"));
-            }
-            if number > MAX_RECORD_NUMBER {
-                return Err(bad("record number out of range"));
-            }
+        r.records(count, |_, number, raw| {
             numbers.push(number);
             raws.push(raw);
-        }
-        if r.pos != r.b.len() {
-            return Err(bad("trailing bytes"));
-        }
+            Ok(())
+        })?;
         let Ok(root_at) = numbers.binary_search(&root) else { return Err(bad("root record missing")) };
 
         // Node 0 is the root, then every other record in number order.
@@ -453,6 +431,31 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// Reads the `count` records that end the file, handing each one with its number to `keep`.
+    fn records(
+        &mut self,
+        count: u64,
+        mut keep: impl FnMut(&Self, u64, RawRecord) -> Result<(), CacheError>,
+    ) -> Result<(), CacheError> {
+        let bad = |what: &str| Err(CacheError::Format(what.to_string()));
+        let mut number = 0u64;
+        for i in 0..count {
+            let prev = number;
+            let raw = self.record(&mut number)?;
+            if i > 0 && number == prev {
+                return bad("record numbers out of order");
+            }
+            if number > MAX_RECORD_NUMBER {
+                return bad("record number out of range");
+            }
+            keep(self, number, raw)?;
+        }
+        if self.pos != self.b.len() {
+            return bad("trailing bytes");
+        }
+        Ok(())
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], CacheError> {
         let end = self.pos.checked_add(n).filter(|&e| e <= self.b.len());
         let end = end.ok_or_else(|| CacheError::Format("truncated".into()))?;

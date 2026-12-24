@@ -115,27 +115,6 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-/// Parses a size typed by a user: `"100MB"`, `"1.5 GB"`, `"500k"`, `"4096"`, `"2TiB"`.
-/// Units are binary, like [`crate::format::bytes`] and Explorer: 1 KB = 1024 bytes.
-/// Accepts B, K/KB/KiB, M/MB/MiB, G/GB/GiB, T/TB/TiB, P/PB/PiB in any case.
-pub fn parse_size(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let split = text.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(text.len());
-    let (num, unit) = text.split_at(split);
-    let value: f64 = num.parse().ok()?;
-    let shift = match unit.trim().to_ascii_lowercase().as_str() {
-        "" | "b" | "bytes" => 0,
-        "k" | "kb" | "kib" => 10,
-        "m" | "mb" | "mib" => 20,
-        "g" | "gb" | "gib" => 30,
-        "t" | "tb" | "tib" => 40,
-        "p" | "pb" | "pib" => 50,
-        _ => return None,
-    };
-    let bytes = value * (1u64 << shift) as f64;
-    (bytes.is_finite() && bytes >= 0.0 && bytes < u64::MAX as f64).then_some(bytes.round() as u64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,21 +205,5 @@ mod tests {
         );
         assert_eq!(t.orphans, 3);
         assert_eq!(Query::default().run(&t), vec![1]);
-    }
-
-    #[test]
-    fn parses_sizes() {
-        assert_eq!(parse_size("100MB"), Some(100 << 20));
-        assert_eq!(parse_size("100 mb"), Some(100 << 20));
-        assert_eq!(parse_size("1.5G"), Some(3 << 29));
-        assert_eq!(parse_size("500k"), Some(500 << 10));
-        assert_eq!(parse_size("2TiB"), Some(2 << 40));
-        assert_eq!(parse_size("4096"), Some(4096));
-        assert_eq!(parse_size(" 7 B "), Some(7));
-        assert_eq!(parse_size(""), None);
-        assert_eq!(parse_size("MB"), None);
-        assert_eq!(parse_size("10 parsecs"), None);
-        assert_eq!(parse_size("-5MB"), None);
-        assert_eq!(parse_size("1.2.3"), None);
     }
 }
