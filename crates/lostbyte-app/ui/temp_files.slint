@@ -40,6 +40,10 @@ export global TempFilesState {
     in property <string> temp-summary;
     in property <string> temp-clean-text: "Delete temporary files";
     callback temp-toggled(int);
+    // Build folders of the last scan (target, node_modules), and what to know about them.
+    in property <[TempPlace]> build-places;
+    in property <string> builds-note;
+    callback build-toggled(int);
     callback temp-refresh();
     callback temp-clean();
     callback temp-restart-admin();
@@ -65,6 +69,8 @@ export global TempFilesState {
     // Deep scan warning for the item (red), and for part of Windows a box to tick first.
     in property <string> confirm-warning;
     in property <bool> confirm-danger;
+    // Asked even with "Confirm before deleting" off.
+    in property <bool> confirm-always;
     in property <string> confirm-ack-text;
     in-out property <bool> confirm-ack;
 
@@ -99,13 +105,14 @@ component Toolbar inherits VerticalLayout {
 component TempRowView inherits Rectangle {
     in property <TempPlace> item;
     in property <int> index;
+    callback toggled();
     height: max(76px, row-body.preferred-height);
     background: hover.has-hover && root.item.available ? Theme.hover.with-alpha(0.7) : transparent;
     animate background { duration: Theme.anim-fast; }
     hover := TouchArea {
         enabled: root.item.available && !TempFilesState.busy;
         mouse-cursor: self.enabled ? pointer : default;
-        clicked => { TempFilesState.temp-toggled(root.index); }
+        clicked => { root.toggled(); }
     }
     Divider { x: 0; y: 0; width: parent.width; show: root.index > 0; }
     row-body := HorizontalLayout {
@@ -120,7 +127,7 @@ component TempRowView inherits Rectangle {
                 checked: root.item.checked;
                 enabled: root.item.available && !TempFilesState.busy;
                 label: root.item.name;
-                toggled => { TempFilesState.temp-toggled(root.index); }
+                toggled => { root.toggled(); }
             }
         }
         VerticalLayout {
@@ -144,7 +151,7 @@ component TempRowView inherits Rectangle {
                 text: root.item.note;
                 color: root.item.warn ? Theme.warn : Theme.text-faint;
                 font-size: Theme.font-small;
-                overflow: elide;
+                wrap: word-wrap;
             }
         }
         VerticalLayout {
@@ -191,7 +198,7 @@ component TempSection inherits Card {
                 Summary { text: TempFilesState.temp-summary; }
             }
             InfoLine {
-                text: "Only the files inside are deleted, never the folders. Files in use are skipped and links are not followed. These files are deleted for good, not moved to the Recycle Bin.";
+                text: "These locations stay: only the files inside are deleted, with any subfolders that end up empty. A ticked build folder, further down, is deleted too; its line says what is kept. Files in use are skipped and links are not followed. Everything is deleted for good, not moved to the Recycle Bin.";
             }
         }
         Divider { }
@@ -203,6 +210,17 @@ component TempSection inherits Card {
                 for p[i] in TempFilesState.temp-places: TempRowView {
                     item: p;
                     index: i;
+                    toggled => { TempFilesState.temp-toggled(i); }
+                }
+                Divider { }
+                Toolbar {
+                    CardTitle { title: "Build folders"; note: "target, node_modules"; }
+                    InfoLine { text: TempFilesState.builds-note; }
+                }
+                for b[i] in TempFilesState.build-places: TempRowView {
+                    item: b;
+                    index: i + 1;
+                    toggled => { TempFilesState.build-toggled(i); }
                 }
             }
         }
@@ -381,7 +399,7 @@ export component ConfirmDialog inherits Rectangle {
                         }
                     }
                 }
-                if !TempFilesState.confirm-danger: Text {
+                if !TempFilesState.confirm-always: Text {
                     text: "You can turn this question off in Settings (Confirm before deleting or moving files).";
                     color: Theme.text-muted;
                     font-size: Theme.font-small;

@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lostbyte_core::format;
 use lostbyte_core::tree::Tree;
 use lostbyte_shrink::journal::{Entry, SwapId};
-use lostbyte_shrink::queue::{confirm_lossy, open_journal, recover_on_startup, run_log, run_log_path, undo};
+use lostbyte_shrink::queue::{confirm_lossy, open_journal, recover_on_startup, run_log, run_log_path, undo, undo_batch};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 
 use self::model::Row;
@@ -335,13 +335,12 @@ fn undo_all() {
     run_action(move || {
         let path = journal_path();
         let recycler = recycler();
-        let (mut done, mut errors) = (0u64, Vec::new());
-        for id in ids {
-            match undo(&path, id, &*recycler) {
-                Ok(()) => done += 1,
-                Err(e) => errors.push(e.to_string()),
-            }
-        }
+        let results = match undo_batch(&path, &ids, &*recycler) {
+            Ok(r) => r,
+            Err(e) => return (format!("Could not undo: {e}"), true),
+        };
+        let done = results.iter().filter(|r| r.is_ok()).count() as u64;
+        let errors: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
         let mut text = format!(
             "Undid {} {}.",
             format::count(done),
@@ -434,7 +433,7 @@ fn run_action(work: impl FnOnce() -> (String, bool) + Send + 'static) {
     }
 }
 
-/// Undo for several changes from the list's menu, one after another.
+/// Undo for several changes from the list's menu.
 fn undo_many(ids: Vec<SwapId>) {
     match ids.as_slice() {
         [] => {}
@@ -442,12 +441,11 @@ fn undo_many(ids: Vec<SwapId>) {
         _ => run_action(move || {
             let path = journal_path();
             let recycler = recycler();
-            let mut errors = Vec::new();
-            for &id in &ids {
-                if let Err(e) = undo(&path, id, &*recycler) {
-                    errors.push(e.to_string());
-                }
-            }
+            let results = match undo_batch(&path, &ids, &*recycler) {
+                Ok(r) => r,
+                Err(e) => return (format!("Could not undo: {e}"), true),
+            };
+            let errors: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
             let done = ids.len() - errors.len();
             let mut text = format!("Put {} of {} originals back.", format::count(done as u64), format::count(ids.len() as u64));
             if let Some(e) = errors.first() {

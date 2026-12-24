@@ -265,7 +265,7 @@ fn selected(app: &Shared) -> Option<(PathBuf, u64, i64, bool)> {
 pub fn show_selection(ui: &AppWindow, app: &Shared) {
     if crate::lists::selected_count(crate::lists::TREE) > 1 {
         let items = crate::lists::selection(crate::lists::TREE);
-        let size: u64 = items.iter().map(|i| i.size).sum();
+        let size = crate::analyze_lists::total_size(&items);
         let root = app.borrow().tree.as_ref().map(|t| u64::from(t.root()));
         ui.set_selection_text(format!("{} items selected · {}", format::count(items.len() as u64), format::bytes(size)).into());
         ui.set_selection_is_root(items.iter().any(|i| Some(i.key) == root));

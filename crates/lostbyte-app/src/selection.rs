@@ -132,6 +132,18 @@ impl<K: Eq + Hash + Clone> Selection<K> {
         Some(at)
     }
 
+    /// After the items got new keys: `to` tells the new key of one that is still there. The
+    /// focus goes to the first item still selected when its own is gone.
+    pub fn rekey(&mut self, order: &[K], to: impl Fn(&K) -> Option<K>) {
+        self.set = self.set.iter().filter_map(&to).collect();
+        self.anchor = self.anchor.as_ref().and_then(&to);
+        self.focus = self.focus.as_ref().and_then(&to);
+        self.retain(order);
+        let first = order.iter().find(|k| self.set.contains(k));
+        self.focus = self.focus.take().or_else(|| first.cloned());
+        self.anchor = self.anchor.take().or_else(|| self.focus.clone());
+    }
+
     /// After the list changed: forgets keys that are gone.
     pub fn retain(&mut self, order: &[K]) {
         let now: HashSet<&K> = order.iter().collect();

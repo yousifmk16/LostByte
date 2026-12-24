@@ -179,6 +179,8 @@ pub enum SegError {
 pub struct Run<'a> {
     pub tools: &'a FfmpegTools,
     pub opts: PlanOptions,
+    /// `VideoConfig::threads`: 0 = each segment follows the live CPU limit.
+    pub fixed_threads: usize,
     pub every: f64,
     pub stall_timeout: Duration,
     pub on_progress: &'a dyn Fn(Progress),
@@ -351,12 +353,18 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
         let seg = manifest.segments[i].clone();
         let part = dir.join(format!("seg-{i:04}.part"));
         let _ = fs::remove_file(&part);
+        // The CPU limit may have changed since the last segment.
+        let threads = match run.fixed_threads {
+            0 => crate::cpu::current().map_or(0, |l| l.child_threads()),
+            n => n,
+        };
+        let opts = PlanOptions { threads, ..run.opts };
         let args = if use_saved_encoder
             && let Some(enc) = manifest.encoder_args.as_deref()
         {
-            presets::segment_args_with_encoder(input, &part, info, run.opts.threads, seg.seek, seg.frames, enc)
+            presets::segment_args_with_encoder(input, &part, info, threads, seg.seek, seg.frames, enc)
         } else {
-            presets::segment_args(input, &part, info, &run.opts, seg.seek, seg.frames)
+            presets::segment_args(input, &part, info, &opts, seg.seek, seg.frames)
         }
         .map_err(SegError::Fallback)?;
         let before: f64 = manifest.segments.iter().filter(|s| s.done).map(length).sum();
@@ -365,7 +373,7 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
             let f = (out_time / duration).clamp(0.0, 1.0) * ENCODE_SHARE;
             (run.on_progress)(Progress { fraction: f, out_time, done: false, ..p });
         };
-        let result = encode::run_ffmpeg(&run.tools.ffmpeg, &args, length(&seg), &report, run.cancel, run.stall_timeout, run.opts.threads);
+        let result = encode::run_ffmpeg(&run.tools.ffmpeg, &args, length(&seg), &report, run.cancel, run.stall_timeout, run.fixed_threads);
         match result {
             Ok(()) => {}
             Err(EncodeError::Cancelled) => {
@@ -402,7 +410,7 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
     let report = |p: Progress| {
         (run.on_progress)(Progress { fraction: ENCODE_SHARE + p.fraction * (1.0 - ENCODE_SHARE), done: false, ..p });
     };
-    let result = encode::run_ffmpeg(&run.tools.ffmpeg, &plan.args, info.duration, &report, run.cancel, run.stall_timeout, run.opts.threads);
+    let result = encode::run_ffmpeg(&run.tools.ffmpeg, &plan.args, info.duration, &report, run.cancel, run.stall_timeout, run.fixed_threads);
     let fail = |e: SegError| {
         let _ = fs::remove_file(output);
         Err(e)
@@ -599,6 +607,6 @@ mod tests {
         .unwrap();
         let joined: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         let idx = joined.iter().position(|x| x == "-svtav1-params:0").unwrap();
-        assert_eq!(joined[idx + 1], "tune=2:lp=4");
+        assert_eq!(joined[idx + 1], "tune=2:lp=3");
     }
 }

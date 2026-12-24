@@ -485,6 +485,34 @@ fn jobs_report_their_stages_in_order() {
 }
 
 #[test]
+fn speed_is_the_recent_one_not_the_average() {
+    let t0 = std::time::Instant::now();
+    let at = |s: f64| t0 + Duration::from_secs_f64(s);
+    let mut m = super::runner::SpeedMeter::default();
+    // Real case at a 5% limit: 2 s of media at once (the encoder's queue filling), then a crawl.
+    assert_eq!(m.add(at(0.5), 0.0, 5), None);
+    assert_eq!(m.add(at(1.0), 2.0, 5), None, "too early to say");
+    let mut last = None;
+    for i in 1..=120 {
+        last = m.add(at(1.0 + f64::from(i)), 2.0 + 0.01 * f64::from(i), 5);
+    }
+    assert!((last.unwrap() - 0.01).abs() < 1e-6, "{last:?}");
+    // The limit is removed: the crawl before it is forgotten at once.
+    for i in 1..=5 {
+        last = m.add(at(121.0 + f64::from(i)), 3.2 + f64::from(i), 100);
+    }
+    assert!((last.unwrap() - 1.0).abs() < 1e-6, "{last:?}");
+    // No movement at all in the window: no speed, rather than a wrong one.
+    for i in 1..=65 {
+        last = m.add(at(126.0 + f64::from(i)), 8.2, 100);
+    }
+    assert_eq!(last, None);
+    // A long pause does not count as slowness.
+    assert_eq!(m.add(at(1000.0), 8.3, 100), None);
+    assert!((m.add(at(1004.0), 12.3, 100).unwrap() - 1.0).abs() < 1e-6);
+}
+
+#[test]
 fn video_eta_uses_speed_then_elapsed() {
     use crate::video::Progress;
     let p = |fraction, out_time, speed| Progress { fraction, out_time, speed, done: false };
@@ -601,6 +629,7 @@ struct CountingBin {
     inner: FolderRecycler,
     purges: std::sync::atomic::AtomicUsize,
     batches: std::sync::atomic::AtomicUsize,
+    restores: std::sync::atomic::AtomicUsize,
 }
 
 impl crate::pipeline::Recycler for CountingBin {
@@ -608,7 +637,12 @@ impl crate::pipeline::Recycler for CountingBin {
         self.inner.recycle(path)
     }
     fn restore(&self, path: &Path) -> std::io::Result<()> {
+        self.restores.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.inner.restore(path)
+    }
+    fn restore_many(&self, paths: &[&Path]) -> Vec<std::io::Result<()>> {
+        self.batches.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        paths.iter().map(|p| self.inner.restore(p)).collect()
     }
     fn purge(&self, path: &Path) -> std::io::Result<()> {
         self.purges.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -621,6 +655,32 @@ impl crate::pipeline::Recycler for CountingBin {
 }
 
 #[test]
+fn undo_batch_asks_the_bin_once() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let env = Env::new();
+    let bin = Arc::new(CountingBin {
+        inner: FolderRecycler::new(env.dir.path().join("bin")).unwrap(),
+        purges: 0.into(),
+        batches: 0.into(),
+        restores: 0.into(),
+    });
+    let reg = registry(&[Arc::new(Fake::new("n", 0.5))]);
+    let paths: Vec<_> = (0..3).map(|i| env.file(&format!("{i}.n"), 4000)).collect();
+    let before: Vec<_> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    let mut opts = env.options();
+    opts.recycler = bin.clone();
+    assert!(Queue::start(reg.plan(&paths), opts).unwrap().wait_timeout(WAIT).unwrap().finished);
+
+    let mut ids: Vec<_> = pending_confirmations(&env.journal()).unwrap().iter().map(|e| e.id).collect();
+    ids.insert(1, 999);
+    let res = undo_batch(&env.journal(), &ids, &*bin).unwrap();
+    assert_eq!(res.iter().map(Result::is_ok).collect::<Vec<_>>(), [true, false, true, true], "{res:?}");
+    assert_eq!((bin.batches.load(SeqCst), bin.restores.load(SeqCst)), (1, 0));
+    assert_eq!(paths.iter().map(|p| fs::read(p).unwrap()).collect::<Vec<_>>(), before);
+    assert!(pending_confirmations(&env.journal()).unwrap().is_empty());
+}
+
+#[test]
 fn confirm_lossy_only_and_batched_purge() {
     use std::sync::atomic::Ordering::SeqCst;
     let env = Env::new();
@@ -628,6 +688,7 @@ fn confirm_lossy_only_and_batched_purge() {
         inner: FolderRecycler::new(env.dir.path().join("bin")).unwrap(),
         purges: 0.into(),
         batches: 0.into(),
+        restores: 0.into(),
     });
     let lossy = Arc::new(Fake::new("l", 0.5).lossy());
     let lossless = Arc::new(Fake::new("n", 0.5));

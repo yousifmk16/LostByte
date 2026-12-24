@@ -42,8 +42,9 @@ pub struct VideoConfig {
     /// Reject an encode whose VMAF score against the original is below this (needs an ffmpeg
     /// build with libvmaf; without one the check is skipped).
     pub vmaf_min: Option<f64>,
-    /// CPU threads FFmpeg may use; 0 = no limit. On Windows the encoder process is also
-    /// pinned to that many logical processors, so the cap holds whatever the encoder does.
+    /// A fixed cap on the CPU threads FFmpeg may use, for the whole run; on Windows the
+    /// encoder process is also pinned to that many logical processors. 0 = follow the live
+    /// [`crate::cpu::CpuLimit`] each encode starts under, if any.
     pub threads: usize,
     /// Length of the resumable segments SVT-AV1 encodes are cut into when a work folder is
     /// given ([`VideoShrinker::shrink_resumable`]); videos shorter than two segments are
@@ -182,6 +183,14 @@ impl VideoShrinker {
             .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
     }
 
+    /// Threads for an ffmpeg started now: the fixed cap, or what the live limit allows.
+    fn threads(&self) -> usize {
+        match self.config.threads {
+            0 => crate::cpu::current().map_or(0, |l| l.child_threads()),
+            n => n,
+        }
+    }
+
     fn plan_options(&self) -> PlanOptions {
         PlanOptions {
             preset: self.config.preset,
@@ -191,7 +200,7 @@ impl VideoShrinker {
             expert: self.config.expert,
             drop_data_streams: self.config.drop_data_streams,
             allow_lossy_features: self.config.allow_lossy_features,
-            threads: self.config.threads,
+            threads: self.threads(),
         }
     }
 
@@ -252,7 +261,7 @@ impl VideoShrinker {
             every > 0.0 && info.duration >= 2.0 * every && presets::segmentable(&info, &opts) && room_for_segments(root, input)
         });
         if let Some(root) = segmented {
-            let run = segments::Run { tools, opts, every, stall_timeout: self.config.stall_timeout, on_progress, on_segments, cancel };
+            let run = segments::Run { tools, opts, fixed_threads: self.config.threads, every, stall_timeout: self.config.stall_timeout, on_progress, on_segments, cancel };
             match segments::encode(&run, input, output, &info, root) {
                 Ok(()) => return self.smaller(input, output, plan.target_extension),
                 Err(segments::SegError::Cancelled) => {
@@ -354,7 +363,7 @@ pub fn fmt_bytes(bytes: u64) -> String {
         if let (Some(min), Some(v)) = (self.config.vmaf_min, b.main_videos().next())
             && self.has_vmaf()
         {
-            let score = quality::vmaf_score_cancel(&tools.ffmpeg, candidate, original, v.width, v.height, self.config.threads, cancel)?;
+            let score = quality::vmaf_score_cancel(&tools.ffmpeg, candidate, original, v.width, v.height, self.threads(), cancel)?;
             quality::check_score(score, min)?;
         }
         Ok(())

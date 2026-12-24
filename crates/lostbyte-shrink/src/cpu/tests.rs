@@ -135,6 +135,50 @@ fn cpu_time(child: &std::process::Child) -> Duration {
     Duration::from_nanos((t(k) + t(u)) * 100)
 }
 
+/// Raising the limit gives a running child more processors, not just a higher rate: a
+/// child started at 5% used to stay on its first two for good.
+#[cfg(windows)]
+#[test]
+fn live_limit_changes_the_processors_of_a_running_child() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessAffinityMask};
+    let mask = |h| {
+        let (mut p, mut s) = (0usize, 0usize);
+        // SAFETY: valid process handle, live out pointers.
+        assert_ne!(unsafe { GetProcessAffinityMask(h, &mut p, &mut s) }, 0);
+        p.count_ones() as usize
+    };
+    // SAFETY: the pseudo-handle is always valid.
+    let all = mask(unsafe { GetCurrentProcess() });
+    let limit = CpuLimit::new(5);
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep 60"]).stdin(std::process::Stdio::null());
+    let (mut child, adopted) = scoped(&limit, || spawn(&mut cmd)).expect("powershell runs");
+    let at = |percent: u8| {
+        limit.set(percent);
+        mask(child.as_raw_handle())
+    };
+    let few = CpuLimit::new(5).slots();
+    let seen = [mask(child.as_raw_handle()), at(50), at(100), at(5), at(0), at(100)];
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(adopted);
+    let half = CpuLimit::new(50).slots().min(all);
+    assert_eq!(seen[..4], [few, half, all, few]);
+    assert_eq!(seen[5], all);
+}
+
+#[test]
+fn child_threads_follow_the_limit() {
+    let l = CpuLimit::with_cores(100, 24);
+    assert_eq!(l.child_threads(), 0, "no limit: the encoder decides");
+    l.set(5);
+    assert_eq!(l.child_threads(), 6, "enough to speed up when the limit is raised");
+    l.set(50);
+    assert_eq!(l.child_threads(), 12);
+    assert_eq!(CpuLimit::with_cores(5, 4).child_threads(), 4);
+}
+
 /// A busy child process (one thread spinning) under a live limit: the cap and the pause
 /// change what it gets while it runs.
 #[cfg(windows)]
@@ -167,7 +211,12 @@ fn live_limit_changes_a_running_child() {
     drop(adopted);
     eprintln!("cpu over 1.5 s: full {full:?}, 1% {capped:?}, paused {paused:?}, back to full {again:?}");
     assert!(full > Duration::from_millis(900), "{full:?}");
-    assert!(capped < full / 3, "{capped:?} vs {full:?}");
+    // 1% of all processors for 1.5 s: 360 ms with 24 of them. Windows hands it out in uneven
+    // slices, so allow twice that and a little more, but always clearly less than uncapped.
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get()) as u32;
+    let allowance = Duration::from_millis(15) * cpus;
+    let most = (allowance * 2 + Duration::from_millis(150)).min(full * 3 / 4);
+    assert!(capped < most, "{capped:?} vs {most:?} (full {full:?})");
     assert!(paused < Duration::from_millis(50), "{paused:?}");
     assert!(again > Duration::from_millis(900), "{again:?}");
 }

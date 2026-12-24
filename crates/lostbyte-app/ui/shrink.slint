@@ -5,7 +5,7 @@ import { ScrollView, ListView, LineEdit } from "std-widgets.slint";
 import { Theme, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Check, LinkButton, Tag, Divider, PageHeader, CardTitle, EmptyHero, SkeletonRows, Icons24, Pills } from "widgets.slint";
 import { Slider, Toggle, Prefs } from "settings.slint";
-import { RowFill, RowTouch, ListKeys } from "lists.slint";
+import { RowFill, RowTouch, ListKeys, ListScroll } from "lists.slint";
 
 // One codec card in the Iteration 3 Video Hero Deck (AV1, H.265, H.264).
 export struct VideoCodecCard {
@@ -389,7 +389,6 @@ component FileRow inherits Rectangle {
     touch := RowTouch {
         list: 2;
         index: root.index;
-        row-height: root.height;
         focus-list => { root.focus-list(); }
     }
     HorizontalLayout {
@@ -483,13 +482,38 @@ component FileRow inherits Rectangle {
     }
 }
 
+// The scrolling left side of the plan, for the file list deep inside it.
+global PlanView {
+    in-out property <length> y;
+    in-out property <length> height;
+    in-out property <length> content-height;
+    in-out property <length> content-y;
+}
+
 component ExpandedFilesDrawer inherits VerticalLayout {
     in property <bool> enabled;
     padding-left: 44px;
     padding-right: 18px;
     padding-bottom: 12px;
     padding-top: 4px;
-    shrink-keys := ListKeys { list: 2; }
+    shrink-keys := ListKeys {
+        list: 2;
+        view-height: PlanView.height;
+        row-height: Theme.row-height;
+    }
+    // The rows are part of the page, so it is the page that scrolls.
+    files-top := Rectangle {
+        height: 0px;
+        ListScroll {
+            list: 2;
+            row-height: Theme.row-height;
+            rows-y: files-top.absolute-position.y;
+            view-y: PlanView.y;
+            view-height: PlanView.height;
+            content-height: PlanView.content-height;
+            content-y <=> PlanView.content-y;
+        }
+    }
     for f[j] in ShrinkState.files: FileRow {
         file: f;
         index: j;
@@ -1762,7 +1786,7 @@ component PlanSkeleton inherits HorizontalLayout {
         }
     }
     Card {
-        width: clamp(root.width * 0.25, 390px, 480px);
+        width: clamp(root.width * 0.25, root.width < 1200px ? 340px : 390px, 480px);
         VerticalLayout {
             padding: 20px;
             spacing: 16px;
@@ -1958,7 +1982,18 @@ export component ShrinkPage inherits Rectangle {
                     Enter {
                         delay: 60ms;
                         vertical-stretch: 1;
-                        ScrollView {
+                        plan-view := ScrollView {
+                            property <length> top: self.absolute-position.y;
+                            changed top => { PlanView.y = self.top; }
+                            changed visible-height => { PlanView.height = self.visible-height; }
+                            changed content-height => { PlanView.content-height = self.content-height; }
+                            init => {
+                                PlanView.content-y = 0px;
+                                PlanView.y = self.top;
+                                PlanView.height = self.visible-height;
+                                PlanView.content-height = self.content-height;
+                            }
+                            content-y <=> PlanView.content-y;
                             VerticalLayout {
                                 spacing: 16px;
                                 alignment: start;
@@ -1971,7 +2006,7 @@ export component ShrinkPage inherits Rectangle {
                     }
                 }
                 VerticalLayout {
-                    width: clamp(root.width * 0.25, 390px, 480px);
+                    width: clamp(root.width * 0.25, root.width < 1200px ? 340px : 390px, 480px);
                     spacing: 16px;
                     Enter { height: pac.preferred-height; pac := PlanActionCard { } }
                     Enter {

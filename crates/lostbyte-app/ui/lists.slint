@@ -19,18 +19,48 @@ export struct MenuEntry {
     gap: bool,
 }
 
+export struct RowSpan {
+    top: length,
+    height: length,
+}
+
 export global ListSel {
+    // List the keyboard was on last on this page, -1 for none, and a count that goes up to
+    // give it the keyboard back: a dialog that closes leaves no element with it.
+    in-out property <int> keys-list: -1;
+    in-out property <int> keys-back;
     // list, row, Ctrl, Shift
     callback clicked(int, int, bool, bool);
-    // list, row the drag started on, row under the pointer now
-    callback dragged(int, int, int);
+    // A drag selects rows: list, row the drag started on, where the pointer is now, measured
+    // from the top of the first row, and the height of a plain row.
+    callback dragged(int, int, length, length);
+    // Where a row starts and how tall it is: list, row, height of a plain row.
+    pure callback row-span(int, int, length) -> RowSpan;
+
+    // The drag in progress: its list (-1: none), the row it started on, and the pointer in the
+    // window. Kept here because a row goes away once it is scrolled out of view, and the drag
+    // must outlive it; Rust follows the pointer from the window's own events.
+    in-out property <int> drag-list: -1;
+    in-out property <int> drag-from;
+    in-out property <length> drag-y;
+    // Wheel movement a row caught that its list still has to scroll by.
+    in-out property <int> wheel-list: -1;
+    in-out property <length> wheel-by;
+    // The keyboard moved to this row; its list scrolls until the row shows. `reveal-count`
+    // goes up each time, so the same row can be asked for again.
+    in property <int> reveal-list: -1;
+    in property <int> reveal-row;
+    in property <int> reveal-count;
     // Double-click: preview.
     callback activated(int, int);
     // list, row, where in the window
     callback menu(int, int, length, length);
-    // list, key name ("up", "down", "home", "end", "pageup", "pagedown", "esc", "space",
+    // list, key name ("up", "down", "left", "right", "home", "end", "esc", "space",
     // "enter", "delete", "a"), Ctrl, Shift; true when handled
     callback key(int, string, bool, bool) -> bool;
+    // Page Up and Page Down: list, down, Shift, height of the part that shows rows, height of a
+    // plain row.
+    callback page(int, bool, bool, length, length);
 
     in property <[MenuEntry]> menu-items;
     in property <string> menu-title;
@@ -55,8 +85,6 @@ export component RowFill inherits Rectangle {
 export component RowTouch inherits TouchArea {
     in property <int> list;
     in property <int> index;
-    // Height of every row, to tell which row a drag is over.
-    in property <length> row-height;
     // A row that only reports plain clicks (the search results).
     in property <bool> plain;
     callback focus-list();
@@ -77,14 +105,32 @@ export component RowTouch inherits TouchArea {
             root.focus-list();
             ListSel.menu(root.list, root.index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
         }
+        if ((e.kind == PointerEventKind.up && e.button == PointerEventButton.left) || e.kind == PointerEventKind.cancel) {
+            ListSel.drag-list = -1;
+        }
     }
     moved => {
-        if (self.pressed && !root.plain && !self.ctrl && !self.shift && root.row-height > 0) {
-            if (self.dragging || abs(self.mouse-y - self.press-y) > 6px) {
+        if (self.pressed && !root.plain && !self.ctrl && !self.shift) {
+            if (!self.dragging && abs(self.mouse-y - self.press-y) > 6px) {
                 self.dragging = true;
-                ListSel.dragged(root.list, root.index, root.index + floor(self.mouse-y / root.row-height));
+                ListSel.drag-from = root.index;
+                ListSel.drag-y = self.absolute-position.y + self.mouse-y;
+                ListSel.drag-list = root.list;
+            }
+            if (self.dragging && ListSel.drag-list == root.list) {
+                ListSel.drag-y = self.absolute-position.y + self.mouse-y;
             }
         }
+    }
+    scroll-event(e) => {
+        // Slint gives the wheel to the pressed row, not to the list, while a button is held, and
+        // turns it sideways while Shift is held. Both are part of selecting several rows.
+        if (!root.plain && e.delta-y != 0 && (self.pressed || e.modifiers.shift)) {
+            ListSel.wheel-list = root.list;
+            ListSel.wheel-by += e.delta-y;
+            return accept;
+        }
+        reject
     }
     clicked => {
         if (root.plain) {
@@ -103,18 +149,91 @@ export component RowTouch inherits TouchArea {
     }
 }
 
+// Scrolls list `list` for its rows: the wheel while selecting, a drag past the edge, and the
+// keyboard moving to a row out of view. Goes next to the view that scrolls the rows.
+export component ListScroll {
+    in property <int> list;
+    // Height of a plain row.
+    in property <length> row-height;
+    // Top of the first row, and of the part of the page that shows rows, in the window.
+    in property <length> rows-y;
+    in property <length> view-y;
+    in property <length> view-height;
+    in property <length> content-height;
+    in-out property <length> content-y;
+    width: 0px;
+    height: 0px;
+
+    property <bool> dragging: ListSel.drag-list == root.list;
+    property <length> drag-y: ListSel.drag-y;
+    property <length> wheel-by: ListSel.wheel-by;
+    property <int> reveal-count: ListSel.reveal-count;
+
+    function scroll-by(d: length) {
+        root.content-y = min(0px, max(root.view-height - root.content-height, root.content-y + d));
+    }
+    function drag() {
+        if (root.dragging) {
+            // Past an edge the drag reaches the last row in view, not the ones still hidden.
+            ListSel.dragged(root.list, ListSel.drag-from,
+                clamp(root.drag-y, root.view-y, root.view-y + root.view-height - 1px) - root.rows-y, root.row-height);
+        }
+    }
+    changed dragging => { root.drag(); }
+    changed drag-y => { root.drag(); }
+    changed rows-y => { root.drag(); }
+    changed wheel-by => {
+        if (ListSel.wheel-list == root.list && ListSel.wheel-by != 0) {
+            root.scroll-by(ListSel.wheel-by);
+            ListSel.wheel-by = 0;
+        }
+    }
+    changed reveal-count => {
+        if (ListSel.reveal-list == root.list) {
+            root.reveal(ListSel.row-span(root.list, ListSel.reveal-row, root.row-height));
+        }
+    }
+    function reveal(row: RowSpan) {
+        if (root.rows-y + row.top < root.view-y) {
+            root.scroll-by(root.view-y - root.rows-y - row.top);
+        } else if (root.rows-y + row.top + row.height > root.view-y + root.view-height) {
+            root.scroll-by(root.view-y + root.view-height - root.rows-y - row.top - row.height);
+        }
+    }
+    Timer {
+        interval: 30ms;
+        running: root.dragging && (root.drag-y < root.view-y || root.drag-y > root.view-y + root.view-height);
+        // Faster the further the pointer is past the edge.
+        triggered => {
+            if (root.drag-y < root.view-y) {
+                root.scroll-by(clamp((root.view-y - root.drag-y) / 3, 4px, 40px));
+            } else {
+                root.scroll-by(-clamp((root.drag-y - root.view-y - root.view-height) / 3, 4px, 40px));
+            }
+        }
+    }
+}
+
 // Keyboard for list `list`; rows call `focus()` on it when clicked.
 export component ListKeys inherits FocusScope {
     in property <int> list;
+    // Height of the part of the page that shows rows, and of a plain row, for Page Up and Down.
+    in property <length> view-height;
+    in property <length> row-height;
+    property <int> back: ListSel.keys-back;
+    changed back => {
+        if (ListSel.keys-list == root.list) { self.focus(); }
+    }
+    focus-gained(_) => { ListSel.keys-list = root.list; }
     width: 0px;
     height: 0px;
     function name(t: string) -> string {
         if (t == Key.UpArrow) { return "up"; }
         if (t == Key.DownArrow) { return "down"; }
+        if (t == Key.LeftArrow) { return "left"; }
+        if (t == Key.RightArrow) { return "right"; }
         if (t == Key.Home) { return "home"; }
         if (t == Key.End) { return "end"; }
-        if (t == Key.PageUp) { return "pageup"; }
-        if (t == Key.PageDown) { return "pagedown"; }
         if (t == Key.Escape) { return "esc"; }
         if (t == Key.Return) { return "enter"; }
         if (t == Key.Delete) { return "delete"; }
@@ -123,6 +242,10 @@ export component ListKeys inherits FocusScope {
         return "";
     }
     key-pressed(e) => {
+        if (e.text == Key.PageUp || e.text == Key.PageDown) {
+            ListSel.page(root.list, e.text == Key.PageDown, e.modifiers.shift, root.view-height, root.row-height);
+            return accept;
+        }
         if (ListSel.key(root.list, root.name(e.text), e.modifiers.control, e.modifiers.shift)) {
             return accept;
         }

@@ -232,6 +232,8 @@ struct Ctl {
     external_locked: bool,
     /// One-shot flag set when relaunched by the updater with `--auto-resume`.
     auto_resume: bool,
+    /// The window was closed during a run: quit once the run has stopped.
+    quit_after_run: bool,
 }
 
 thread_local! {
@@ -1131,7 +1133,7 @@ fn start_run() {
         let cpu = CpuLimit::new(cpu_pct);
         let settings = jobs::run_settings(&opts, c.video_mode, expert_on, c.root.as_deref());
         let handle = Queue::start(
-            jobs::planned(&jobs, video_preset, expert, &opts, cpu_pct),
+            jobs::planned(&jobs, video_preset, expert, &opts),
             jobs::options(&opts, cpu, Some(settings)),
         );
         launch(c, jobs, video_preset, handle)
@@ -1179,7 +1181,7 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
         let cpu = CpuLimit::new(cpu_pct);
         let settings = jobs::run_settings(&opts, c.video_mode, expert_on, root.as_deref());
         let handle = Queue::start(
-            jobs::planned(&jobs, video_preset, expert, &opts, cpu_pct),
+            jobs::planned(&jobs, video_preset, expert, &opts),
             jobs::options(&opts, cpu, Some(settings)),
         );
         match launch(c, jobs, video_preset, handle) {
@@ -1221,7 +1223,7 @@ fn resume_saved() {
         let expert = opts.expert_video(expert_on);
         let page_jobs = jobs::saved_jobs(&run, root.as_deref());
         let cpu_pct = crate::settings::current().cpu_percent;
-        let planned = jobs::planned(&page_jobs, video_preset, expert, &opts, cpu_pct);
+        let planned = jobs::planned(&page_jobs, video_preset, expert, &opts);
         let cpu = CpuLimit::new(cpu_pct);
         let handle = Queue::resume(run, planned, jobs::options(&opts, cpu, None));
         let out = launch(c, page_jobs, video_preset, handle);
@@ -1462,7 +1464,7 @@ impl Run {
                     r.percent = f.clamp(0.0, 1.0);
                 }
                 if let Some(speed) = live.speed.filter(|_| live.stage == Stage::Shrinking) {
-                    r.speed = format!("{speed:.1}× real time").into();
+                    r.speed = format!("{} real time", speed_text(speed)).into();
                 }
                 // Only a video encode can be stopped part-way; other files finish quickly.
                 r.can_skip = job.kind == Kind::Video && live.stage == Stage::Shrinking;
@@ -1546,30 +1548,6 @@ impl Run {
                 })
             })
             .collect()
-    }
-
-    /// Time left when only videos remain and the queue has no finished video to go by yet:
-    /// the bytes left at the running encode's pace so far.
-    fn video_eta(&self) -> Option<Duration> {
-        let mut rate = None;
-        let mut left = 0f64;
-        for (id, view) in self.views.iter().enumerate() {
-            let job = &self.jobs[id];
-            match view {
-                JobView::Pending if job.kind == Kind::Video => left += job.size as f64,
-                JobView::Pending => return None,
-                JobView::Running(l) if job.kind == Kind::Video => {
-                    let f = f64::from(l.fraction.unwrap_or(0.0));
-                    left += job.size as f64 * (1.0 - f);
-                    let secs = l.since.elapsed().as_secs_f64();
-                    if f >= 0.05 && secs > 0.0 {
-                        rate = Some(job.size as f64 * f / secs);
-                    }
-                }
-                _ => {}
-            }
-        }
-        rate.map(|r| Duration::from_secs_f64(left / r))
     }
 
     fn refresh_row(&self, id: JobId) {
@@ -1670,7 +1648,7 @@ fn live_text(kind: Kind, preset: Preset, live: &Live) -> (String, String) {
             Some(f) => {
                 let mut detail = vec![capitalize(jobs::step_label(kind, preset))];
                 if let Some(speed) = live.speed {
-                    detail.push(format!("{speed:.1}× speed"));
+                    detail.push(format!("{} speed", speed_text(speed)));
                 }
                 match live.eta {
                     // The encoder flushes its last frames after the position reaches the end.
@@ -1695,6 +1673,15 @@ fn live_text(kind: Kind, preset: Preset, live: &Live) -> (String, String) {
             format!("{} · {}", if kind == Kind::Video { "Checking the new video plays and matches" } else { "Checking the smaller copy" }, clock_text(secs)),
         ),
         Stage::SwappingIn => ("Swapping in".into(), format!("Putting the smaller copy in place · {}", clock_text(secs))),
+    }
+}
+
+/// "2.3×", and more digits for a crawl, which would read "0.0×".
+fn speed_text(speed: f32) -> String {
+    match speed {
+        s if s < 0.01 => "under 0.01×".into(),
+        s if s < 0.1 => format!("{s:.2}×"),
+        s => format!("{s:.1}×"),
     }
 }
 
@@ -1772,6 +1759,9 @@ fn on_event(serial: u64, e: QueueEvent) {
             crate::history_view::refresh(&ui);
             crate::updater::on_shrink_run_finished(&ui);
         });
+        if with_ctl(|c| c.quit_after_run) {
+            let _ = slint::quit_event_loop();
+        }
     }
 }
 
@@ -1810,14 +1800,26 @@ struct Totals {
     seconds: f64,
 }
 
+/// How long files take with video mode `mode` and today's CPU limit and expert settings.
+fn pace(c: &Ctl, mode: usize) -> plan::Pace {
+    let prefs = crate::settings::current();
+    plan::Pace {
+        preset: plan::video_preset(mode),
+        expert_speed: options::current().expert_video(prefs.shrink_expert).map(|e| e.speed),
+        gpu_av1: c.caps.hw_av1,
+        processors: CpuLimit::new(prefs.cpu_percent).processors(),
+        cores: CpuLimit::new(100).cores(),
+    }
+}
+
 fn totals(c: &Ctl) -> Totals {
     let mut t = Totals::default();
-    let preset = plan::video_preset(c.video_mode);
+    let pace = pace(c, c.video_mode);
     for job in plan::queue(&c.groups) {
         t.files += 1;
         t.saving += job.size.saturating_sub(job.after);
         t.largest = t.largest.max(job.size);
-        t.seconds += job.size as f64 / job.kind.throughput(preset);
+        t.seconds += pace.seconds(job.kind, job.size);
     }
     t
 }
@@ -1888,8 +1890,8 @@ fn video_codec_cards(
                         );
                         saving += item.size.saturating_sub(after);
                     }
-                    let f_sec = total_size as f64 / Kind::Video.throughput(plan::video_preset(fast_mode));
-                    let s_sec = total_size as f64 / Kind::Video.throughput(plan::video_preset(slow_mode));
+                    let f_sec = pace(c, fast_mode).seconds(Kind::Video, total_size);
+                    let s_sec = pace(c, slow_mode).seconds(Kind::Video, total_size);
                     (saving, f_sec, s_sec)
                 }
                 _ => (0, 0.0, 0.0),
@@ -1969,7 +1971,7 @@ fn render(ui: &AppWindow, c: &Ctl) {
         let sel_size: u64 = vg.selected_items().map(|i| i.size).sum();
         let sel_after: u64 = vg.selected_items().map(|i| i.after).sum();
         let saving = sel_size.saturating_sub(sel_after);
-        let secs = sel_size as f64 / Kind::Video.throughput(plan::video_preset(c.video_mode));
+        let secs = pace(c, c.video_mode).seconds(Kind::Video, sel_size);
         let codec = common_codec(vg).map(|k| format!(", mostly {k}")).unwrap_or_default();
         let selected_n = vg.selected_items().count() as u64;
         let unchecked_n = n.saturating_sub(selected_n);
@@ -2491,7 +2493,7 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
             Some(End::Stopped) => format!("{} {}", format::count(left as u64), plural(left as u64, "file", "files")),
             Some(_) => "none".to_string(),
             None if run.paused || cpu == 0 => "paused".to_string(),
-            None => run.eta.or_else(|| run.video_eta()).map(|e| duration_text(e.as_secs_f64())).unwrap_or_default(),
+            None => run.eta.map_or_else(|| "working it out…".to_string(), |e| duration_text(e.as_secs_f64())),
         }
         .into(),
     );
@@ -2526,6 +2528,7 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
             format::bytes(run.freed),
             if run.shrunk > 0 { ". Undo any of them on History" } else { "" }
         ),
+        None if c.quit_after_run => "Saving the run, then LostByte closes. Close again to quit right now.".into(),
         None if run.stopping && run.running.is_empty() => "Stopping…".into(),
         None if run.stopping => "Stopping: a video encode stops at once and keeps its finished segments; photos and other quick files finish first.".into(),
         None if more > 0 => format!("+ {} more {} at once", format::count(more as u64), plural(more as u64, "file", "files")),
@@ -2637,6 +2640,22 @@ pub fn stop_for_update() -> bool {
     asked
 }
 
+/// The window is being closed. During a run the first close stops and saves the run, and the
+/// app quits when that is done; a second close quits at once. Returns whether to quit now.
+pub fn close_requested(ui: &AppWindow) -> bool {
+    let wait = with_ctl(|c| {
+        let wait = c.running() && !c.quit_after_run;
+        c.quit_after_run |= wait;
+        wait
+    });
+    if wait {
+        ui.set_page(1);
+        // Already cancelling: nothing more to ask for, the run is ending.
+        stop_for_update();
+    }
+    !wait
+}
+
 /// Configures one-shot automatic resume of a saved run on startup (`--auto-resume`).
 pub fn set_auto_resume(enabled: bool) {
     with_ctl(|c| c.auto_resume = enabled);
@@ -2731,6 +2750,7 @@ mod tests {
         let (tag, detail) = live_text(Kind::Video, Preset::default(), &v);
         assert_eq!(tag, "42%");
         assert!(detail.ends_with("2.3× speed · 1 min 35 s left"), "{detail}");
+        assert_eq!((speed_text(0.044), speed_text(0.0004)), ("0.04×".into(), "under 0.01×".into()));
         v.fraction = Some(0.995);
         assert!(live_text(Kind::Video, Preset::default(), &v).1.ends_with("· finishing"));
     }

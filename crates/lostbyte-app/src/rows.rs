@@ -112,6 +112,57 @@ impl FlatRows {
         }
     }
 
+    /// What ← (or → with `right`) does on row `index`: whether the row opens or closes, and the
+    /// row to go to. As in Explorer, ← closes an open folder and otherwise goes to the folder
+    /// the row is in; → opens a closed folder and otherwise goes to its first row.
+    pub fn sideways(&self, tree: &Tree, index: usize, right: bool) -> Option<(bool, usize)> {
+        let row = self.rows.get(index)?;
+        Some(match (right, row.expanded) {
+            (false, true) => (true, index),
+            (false, false) => (false, self.rows[..index].iter().rposition(|r| r.depth < row.depth).unwrap_or(index)),
+            (true, true) => (false, index + 1),
+            (true, false) => (tree.shown_children(row.id, self.show_hidden).next().is_some(), index),
+        })
+    }
+
+    /// The rows of `tree` with the folders in `open` open.
+    fn with_open(tree: &Tree, show_hidden: bool, open: &HashSet<NodeId>) -> FlatRows {
+        let mut f = FlatRows { rows: Vec::new(), show_hidden };
+        if tree.is_empty() {
+            return f;
+        }
+        // Rows still to list, the next one last.
+        let mut todo = vec![(tree.root(), 0)];
+        while let Some((id, depth)) = todo.pop() {
+            let at = todo.len();
+            if open.contains(&id) {
+                todo.extend(tree.shown_children(id, show_hidden).map(|c| (c, depth + 1)));
+                todo[at..].reverse();
+            }
+            f.rows.push(RowEntry { id, depth, expanded: todo.len() > at });
+        }
+        f
+    }
+
+    /// The row to go to when what is not `alive` leaves: `id` itself if it stays, else the next
+    /// one in the same folder, the one before, or the folder.
+    fn neighbour(&self, id: NodeId, alive: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
+        let mut at = self.index_of(id)?;
+        loop {
+            let row = self.rows[at];
+            if alive(row.id) {
+                return Some(row.id);
+            }
+            let same = |r: &&RowEntry| r.depth == row.depth && alive(r.id);
+            let (before, after) = (&self.rows[..at], &self.rows[at + 1..]);
+            let next = after.iter().take_while(|r| r.depth >= row.depth).find(same);
+            if let Some(r) = next.or_else(|| before.iter().rev().take_while(|r| r.depth >= row.depth).find(same)) {
+                return Some(r.id);
+            }
+            at = before.iter().rposition(|r| r.depth < row.depth)?;
+        }
+    }
+
     /// Opens every folder on the way to `id` so it becomes visible.
     /// Returns the changes made (in order) and the row index of `id`.
     pub fn reveal(&mut self, tree: &Tree, id: NodeId) -> (Vec<Change>, Option<usize>) {
@@ -183,6 +234,32 @@ impl TreeModel {
         self.fresh_on.set(false);
         self.notify.reset();
         self.report();
+    }
+
+    /// Shows `tree` in place of the one it was made from: the same folders stay open. `to`
+    /// tells the new id of a node, `None` when it is gone.
+    pub fn replace_tree(&self, tree: Arc<Tree>, kinds: Rc<Vec<u8>>, labels: Arc<Labels>, to: &dyn Fn(NodeId) -> Option<NodeId>) {
+        let open: HashSet<NodeId> = self.flat.borrow().rows.iter().filter(|r| r.expanded).filter_map(|r| to(r.id)).collect();
+        *self.flat.borrow_mut() = FlatRows::with_open(&tree, self.show_hidden.get(), &open);
+        *self.tree.borrow_mut() = Some(tree);
+        *self.kinds.borrow_mut() = kinds;
+        *self.labels.borrow_mut() = labels;
+        self.selected.set(self.selected.get().and_then(to));
+        let marked = self.marked.borrow().iter().filter_map(|&id| to(id)).collect();
+        *self.marked.borrow_mut() = marked;
+        self.fresh.set(None);
+        self.fresh_on.set(false);
+        self.notify.reset();
+        self.report();
+    }
+
+    /// The row to select when what is not `alive` leaves the tree.
+    pub fn neighbour(&self, alive: &dyn Fn(NodeId) -> bool) -> Option<NodeId> {
+        self.flat.borrow().neighbour(self.selected.get()?, alive)
+    }
+
+    pub fn shows_hidden(&self) -> bool {
+        self.show_hidden.get()
     }
 
     /// Calls `f` with the selected row's index (-1 when none) after every change.
@@ -278,12 +355,31 @@ impl TreeModel {
         self.report();
     }
 
+    /// ← or → on the row at `index`: opens or closes it when that is what the key does, and
+    /// returns the row to go to.
+    pub fn sideways(&self, index: usize, right: bool) -> Option<usize> {
+        let tree = self.tree.borrow().clone()?;
+        let (toggles, to) = self.flat.borrow().sideways(&tree, index, right)?;
+        if toggles {
+            self.toggle(index);
+        }
+        Some(to)
+    }
+
     /// Opens the folders down to `id` and returns its row.
     pub fn reveal(&self, id: NodeId) -> Option<usize> {
         let tree = self.tree.borrow().clone()?;
         let (changes, index) = self.flat.borrow_mut().reveal(&tree, id);
         for c in changes {
+            // The folder that opened, above its rows, shows an open arrow now.
+            let folder = match c {
+                Change::Inserted { at, .. } => at.checked_sub(1),
+                _ => None,
+            };
             self.apply(c);
+            if let Some(row) = folder {
+                self.notify.row_changed(row);
+            }
         }
         self.report();
         index
@@ -536,6 +632,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn left_and_right_go_in_and_out_of_folders() {
+        let t = sample();
+        let m = TreeModel::default();
+        m.set_tree(Some(Arc::new(t)), Rc::default(), Arc::default());
+        let open = |i: usize| m.entry(i).unwrap().expanded;
+        // root, big, top.bin, small
+        assert_eq!(m.sideways(1, true), Some(1), "opens the folder and stays on it");
+        assert!(open(1) && m.row_count() == 7);
+        assert_eq!(m.sideways(1, true), Some(2), "on an open folder: its first row");
+        assert_eq!(m.sideways(2, true), Some(2), "nothing to open on a file");
+        // big, b.mp4, c.jpg, deep
+        assert_eq!(m.sideways(4, false), Some(1), "from a closed folder to the one it is in");
+        assert!(open(1), "going to a folder leaves it open");
+        assert_eq!(m.sideways(1, false), Some(1), "closes the open folder");
+        assert!(!open(1) && m.row_count() == 4);
+        assert_eq!(m.sideways(1, false), Some(0));
+        assert_eq!(m.sideways(0, false), Some(0));
+        assert!(m.row_count() == 1, "the top closes too");
+        assert_eq!(m.sideways(0, false), Some(0), "nothing above the top");
+        assert_eq!(m.sideways(9, false), None);
+    }
+
+    #[test]
     fn starts_with_root_open() {
         let t = sample();
         let f = FlatRows::new(&t, true);
@@ -612,6 +731,17 @@ pub(crate) mod tests {
             t.name(f.get(idx.unwrap()).unwrap().id),
             "top.bin"
         );
+    }
+
+    #[test]
+    fn folders_opened_on_the_way_are_shown_open() {
+        let model = Rc::new(TreeModel::default());
+        model.set_tree(Some(Arc::new(sample())), Rc::default(), Arc::default());
+        // Only hears of what the model tells the list.
+        let open = slint::FilterModel::new(model.clone(), |r: &TreeRow| r.expanded);
+        assert_eq!(open.row_count(), 1, "the root");
+        model.reveal(8);
+        assert_eq!(open.row_count(), 3);
     }
 
     #[test]
