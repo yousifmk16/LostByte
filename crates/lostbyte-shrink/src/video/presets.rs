@@ -974,9 +974,16 @@ fn video_args(s: &StreamInfo, idx: usize, opts: &PlanOptions) -> Vec<OsString> {
         }
     }
     if let Some(q) = opts.crf {
-        for name in ["-cq", "-global_quality"] {
+        for (name, value) in [
+            ("-cq", q),
+            ("-global_quality", q),
+            ("-qp_i", q.saturating_sub(2)),
+            ("-qp_p", q),
+            ("-qp_b", q + 2),
+            ("-qvbr_quality_level", AMF_AV1_SCALE.saturating_sub(q).max(1)),
+        ] {
             if let Some(i) = v.iter().position(|a| *a == format!("{name}:{idx}")) {
-                v[i + 1] = q.to_string();
+                v[i + 1] = value.to_string();
             }
         }
     }
@@ -1025,6 +1032,9 @@ fn typical(kind: VideoKind) -> (u32, u32, f64) {
     }
 }
 
+/// AMD's AV1 quality level is this minus the CRF-like number: 1..51, higher is better.
+const AMF_AV1_SCALE: u32 = 52;
+
 /// How much further the quality number goes for [`Quality::Smaller`].
 const SMALLER_STEP: u32 = 6;
 
@@ -1034,6 +1044,9 @@ pub fn start_quality(opts: &PlanOptions, main: &StreamInfo, tuning: Tuning) -> u
     let near = match encoder_for(main, opts) {
         Ok("av1_nvenc") => nvenc,
         Ok("libsvtav1") | Err(_) => svt,
+        // As in their `quality_args`; not measured per kind.
+        Ok("av1_qsv") => 28,
+        Ok("av1_amf") => AMF_AV1_SCALE - 25,
         Ok(_) => opts.preset.default_crf(),
     };
     near + if tuning.quality == Quality::Smaller { SMALLER_STEP } else { 0 }
@@ -1156,6 +1169,32 @@ mod tests {
             drop_data_streams: false,
             allow_lossy_features: false,
             threads: 0,
+        }
+    }
+
+    #[test]
+    fn the_quality_choice_reaches_intel_and_amd_encoders() {
+        let info = parse_probe_json(PHONE_JSON).unwrap();
+        let main = info.video().unwrap();
+        let smaller = Tuning { quality: Quality::Smaller, ..Tuning::default() };
+        let hevc = |hw| PlanOptions { hw_hevc: Some(hw), ..opts(Preset::HevcSlow) };
+        let av1 = |hw| opts(Preset::FastAv1(hw));
+        // (encoder, unchanged, "Smaller", "Manual" at 30); AMD's AV1 level counts the other way.
+        for (o, near, small, manual) in [
+            (hevc(HwHevc::Qsv), "-global_quality:0 23", "-global_quality:0 29", "-global_quality:0 30"),
+            (hevc(HwHevc::Amf), "-qp_i:0 21 -qp_p:0 23 -qp_b:0 25", "-qp_i:0 27 -qp_p:0 29 -qp_b:0 31", "-qp_i:0 28 -qp_p:0 30 -qp_b:0 32"),
+            (av1(HwAv1::Qsv), "-global_quality:0 28", "-global_quality:0 34", "-global_quality:0 30"),
+            (av1(HwAv1::Amf), "-qvbr_quality_level:0 25", "-qvbr_quality_level:0 19", "-qvbr_quality_level:0 22"),
+        ] {
+            for (crf, want) in [
+                (None, near),
+                (Some(start_quality(&o, main, Tuning::default())), near),
+                (Some(start_quality(&o, main, smaller)), small),
+                (Some(30), manual),
+            ] {
+                let s = args_str(&build_plan(Path::new("a.mp4"), Path::new("o"), &info, &PlanOptions { crf, ..o }).unwrap());
+                assert!(s.contains(want), "{crf:?} {want}: {s}");
+            }
         }
     }
 

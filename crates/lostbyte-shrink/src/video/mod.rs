@@ -240,11 +240,9 @@ impl VideoShrinker {
     fn tuned(&self, tools: &FfmpegTools, input: &Path, info: &ProbeInfo, opts: PlanOptions, resuming: bool, cancel: &AtomicBool) -> Result<PlanOptions, Skip> {
         let (Some(main), None) = (info.video(), opts.crf) else { return Ok(opts) };
         let tuning = self.config.tuning;
-        if presets::quality_range(&opts, main).is_none() {
-            return Ok(opts);
-        }
-        // Kept segments were encoded with their own number.
-        let found = if resuming || !self.has_vmaf() {
+        // Intel and AMD encoders have no measured range to search. Kept segments were encoded
+        // with their own number.
+        let found = if resuming || presets::quality_range(&opts, main).is_none() || !self.has_vmaf() {
             Err(String::new())
         } else {
             auto::find_quality(tools, input, info, &opts, tuning, self.config.min_saving, cancel)
