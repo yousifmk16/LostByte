@@ -11,4 +11,5 @@ pub mod deleted;
 pub mod classify;
 pub mod export;
 pub mod filter;
+pub mod safe_dir;
 pub mod space;
