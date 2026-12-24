@@ -915,6 +915,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     if path.is_empty() || app.borrow().running.is_some() {
         return;
     }
+    lists::close_scan_menu(ui);
     // Free the previous tree first: on a big drive it can be hundreds of MB.
     {
         let mut a = app.borrow_mut();

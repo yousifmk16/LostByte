@@ -236,6 +236,20 @@ fn cancel_menu_estimate() {
     });
 }
 
+/// Before the scan on show is replaced: closes a menu opened on its lists. The items it acts on
+/// are known by their place in that scan, which is another file's place in the next one.
+pub fn close_scan_menu(ui: &AppWindow) {
+    if with(|l| l.menu.take_if(|m| matches!(m.0, TREE | BIGGEST))).is_some() {
+        cancel_menu_estimate();
+        ui.invoke_close_file_menu();
+    }
+}
+
+#[cfg(test)]
+pub fn menu_is_open() -> bool {
+    with(|l| l.menu.is_some())
+}
+
 pub fn connect(ui: &AppWindow) {
     with(|l| l.ui = Some(ui.as_weak()));
     let s = ui.global::<ListSel>();

@@ -113,6 +113,7 @@ pub fn look(tree: &Arc<Tree>, paths: &[PathBuf], cache_dir: &Path) -> Option<Upd
 /// Puts the update on show.
 pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
     let Update { base, tree, map, derived, shrinkable } = u;
+    lists::close_scan_menu(ui);
     let tree = Arc::new(tree);
     let to = |id: NodeId| map.get(id as usize).copied().filter(|&n| n != NO_PARENT);
     let key = |k: u64| NodeId::try_from(k).ok().and_then(to).map(u64::from);
