@@ -202,8 +202,8 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
             Ok(r) => {
                 total.deleted += r.deleted;
                 total.freed += r.freed;
-                total.in_use += r.in_use;
                 kept += r.kept;
+                problems.extend(partly(dir, &r));
                 let entry = temp::LogEntry {
                     time: now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
                     place: "Build folder".into(),
@@ -232,7 +232,7 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
         if total.deleted == 1 { one } else { many }
     );
     if kept > 0 {
-        message.push_str(&format!(" Kept {} in a build folder that Cargo did not make.", format::count(kept)));
+        message.push_str(&format!(" Kept {} that Cargo did not make.", format::count(kept)));
     }
     if total.in_use + total.links > 0 {
         message.push_str(&format!(
@@ -252,11 +252,26 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
     if let Some(p) = problems.first() {
         message.push_str(&format!(" {p}"));
     }
+    if problems.len() > 1 {
+        let more = problems.len() - 1;
+        message.push_str(&format!(" {} more {}.", format::count(more as u64), if more == 1 { "problem" } else { "problems" }));
+    }
     Done {
         ok: problems.is_empty(),
         message,
         gone,
     }
+}
+
+/// What to say about a build folder that is not all gone although it should be.
+fn partly(dir: &Path, r: &super::builds::Removed) -> Option<String> {
+    (r.in_use > 0).then(|| {
+        format!(
+            "{} was only partly deleted: {} in use, locked or unreadable.",
+            dir.display(),
+            if r.in_use == 1 { "1 item in it is".to_string() } else { format!("{} items in it are", format::count(r.in_use)) }
+        )
+    })
 }
 
 fn fail(message: String) -> Done {
@@ -384,6 +399,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_partly_deleted_build_folder_is_a_problem() {
+        use crate::temp_files_view::builds::Removed;
+        let r = |in_use| partly(Path::new("target"), &Removed { in_use, kept: 3, ..Removed::default() });
+        assert_eq!(r(0), None);
+        assert_eq!(r(1).unwrap(), "target was only partly deleted: 1 item in it is in use, locked or unreadable.");
+        assert!(r(2).unwrap().contains("2 items in it are in use"));
     }
 
     #[test]
