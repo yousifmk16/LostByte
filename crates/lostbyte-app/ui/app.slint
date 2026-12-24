@@ -1,5 +1,5 @@
 import { LineEdit, ListView, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
-import { Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
+import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
 import { ShrinkState, ShrinkPage, CpuLimit, RunBar } from "shrink.slint";
 import { TempFilesState, TempFilesPage, ConfirmDialog } from "temp_files.slint";
@@ -1459,16 +1459,7 @@ export component AppWindow inherits Window {
                                         Chevron { turn: 1; tone: root.scanning ? Theme.text-faint : Theme.text-muted; }
                                     }
                                 }
-                                Rectangle {
-                                    visible: pk-fs.has-focus;
-                                    x: -3px;
-                                    y: -3px;
-                                    width: parent.width + 6px;
-                                    height: parent.height + 6px;
-                                    border-radius: 12px;
-                                    border-width: 2px;
-                                    border-color: Theme.focus;
-                                }
+                                FocusRing { visible: pk-fs.has-focus; radius: 12px; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
