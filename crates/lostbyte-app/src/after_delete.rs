@@ -14,8 +14,7 @@ use lostbyte_core::tree::{NO_PARENT, NodeId, Tree};
 use slint::{ComponentHandle, Weak};
 
 use crate::scan_task::{Derived, derive};
-use crate::shrink_view::modes::kind_of;
-use crate::{AppWindow, Shared, ShrinkState, Zoom, lists};
+use crate::{AppWindow, Shared, Zoom, lists};
 
 thread_local! {
     static HOOK: RefCell<Option<(Weak<AppWindow>, Shared)>> = const { RefCell::new(None) };
@@ -28,15 +27,13 @@ pub struct Update {
     /// New id of every node of `base`, `NO_PARENT` for what is gone.
     map: Vec<NodeId>,
     derived: Derived,
-    /// The Shrink page may list something that is gone.
-    shrinkable: bool,
 }
 
 pub fn connect(ui: &AppWindow, app: &Shared) {
     HOOK.with(|h| *h.borrow_mut() = Some((ui.as_weak(), app.clone())));
 }
 
-fn with(f: impl FnOnce(&AppWindow, &Shared)) {
+pub fn with(f: impl FnOnce(&AppWindow, &Shared)) {
     let hook = HOOK.with(|h| h.borrow().clone());
     if let Some((weak, app)) = hook
         && let Some(ui) = weak.upgrade()
@@ -104,15 +101,13 @@ pub fn look(tree: &Arc<Tree>, paths: &[PathBuf], cache_dir: &Path) -> Option<Upd
         return None;
     }
     let (new, map) = tree.without(&gone);
-    let shrinkable = (0..tree.len() as NodeId)
-        .any(|id| map[id as usize] == NO_PARENT && !tree.node(id).is_dir && tree.with_name(id, |n| kind_of(Path::new(n)).is_some()));
     let derived = derive(&new, &tree.path_buf(tree.root()), cache_dir);
-    Some(Update { base: tree.clone(), tree: new, map, derived, shrinkable })
+    Some(Update { base: tree.clone(), tree: new, map, derived })
 }
 
 /// Puts the update on show.
 pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
-    let Update { base, tree, map, derived, shrinkable } = u;
+    let Update { base, tree, map, derived } = u;
     lists::close_scan_menu(ui);
     let tree = Arc::new(tree);
     let to = |id: NodeId| map.get(id as usize).copied().filter(|&n| n != NO_PARENT);
@@ -143,26 +138,7 @@ pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
     ui.set_search_current(0);
     crate::analyze_actions::show_selection(ui, app);
     crate::render_treemap(ui, app, Zoom::None);
-    crate::temp_files_view::tree_changed(ui, tree);
-    if shrinkable {
-        app.borrow_mut().shrink_stale = true;
-        refresh_shrink(ui, app);
-    }
+    crate::temp_files_view::tree_changed(ui, tree.clone());
+    crate::shrink_view::on_tree_changed(tree, app.borrow().labels.clone());
     crate::trim_memory();
-}
-
-/// Plans the Shrink page again without the deleted files: when the page is open or is opened,
-/// and not over files that are being shrunk or that were dropped on it.
-pub fn refresh_shrink(ui: &AppWindow, app: &Shared) {
-    if ui.get_page() != 1 || crate::shrink_view::is_running() || ui.global::<ShrinkState>().get_has_dropped() {
-        return;
-    }
-    let (tree, labels) = {
-        let mut a = app.borrow_mut();
-        if !std::mem::take(&mut a.shrink_stale) {
-            return;
-        }
-        (a.tree.clone(), a.labels.clone())
-    };
-    crate::shrink_view::on_tree(ui, tree, Some(labels));
 }

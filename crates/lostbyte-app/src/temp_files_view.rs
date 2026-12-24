@@ -489,6 +489,7 @@ pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option
 
 fn op_done(done: Done) {
     let message = done.message.clone();
+    let error = (!done.ok).then(|| message.clone());
     let (was_temp, paths) = with_ctl(|c| {
         let op = c.op.as_ref().map(|r| &r.op);
         (matches!(op, Some(Op::CleanTemp { .. })), op.map(Op::paths).unwrap_or_default())
@@ -510,6 +511,8 @@ fn op_done(done: Done) {
         measure_temp();
         with_ui(|ui| crate::history_view::refresh(&ui));
     }
+    crate::shrink_view::on_deleted(&paths, error.as_deref());
+    crate::preview::on_deleted(&paths, error.as_deref());
     crate::after_delete::changed(paths);
 }
 

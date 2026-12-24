@@ -4,6 +4,8 @@
 use std::path::{Component, Path, PathBuf};
 
 use lostbyte_shrink::image::{JpegShrinker, PngShrinker};
+use lostbyte_shrink::video::{ExpertVideo, Quality, Tuning};
+use serde::{Deserialize, Serialize};
 
 pub const JPEG_CHOICES: [&str; 4] =
     ["Optimized JPEG (q82)", "Gentle (q90)", "Smaller (q75)", "Lossless only"];
@@ -21,6 +23,15 @@ pub const AUDIO_BITRATES_KBPS: [u32; 3] = [96, 128, 192];
 pub const VIDEO_MODE_COUNT: usize = 6;
 pub const DEFAULT_VIDEO_MODE: usize = 1; // AV1 · Slow
 
+/// How one video is encoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct VideoSettings {
+    /// Codec and speed, see [`Options::video_mode`].
+    pub mode: usize,
+    pub tuning: Tuning,
+    pub expert: Option<ExpertVideo>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
     pub jpeg: usize,
@@ -31,6 +42,10 @@ pub struct Options {
     pub vmaf: usize,
     /// 0=AV1 Fast, 1=AV1 Slow, 2=H.265 Fast, 3=H.265 Slow, 4=H.264 Fast, 5=H.264 Slow.
     pub video_mode: usize,
+    /// Give up some quality for smaller videos.
+    pub video_smaller: bool,
+    /// Bring 45 fps and more down to about 30.
+    pub lower_fps: bool,
     /// Expert mode CRF/CQ override (18..=40, lower = sharper).
     pub expert_crf: u32,
     /// Expert mode encoding speed preset (1 slowest ..= 10 fastest).
@@ -49,6 +64,8 @@ impl Default for Options {
             exclude: Vec::new(),
             vmaf: 0,
             video_mode: DEFAULT_VIDEO_MODE,
+            video_smaller: false,
+            lower_fps: false,
             expert_crf: 33,
             expert_speed: 6,
             expert_audio: 0,
@@ -98,8 +115,19 @@ impl Options {
         at(&VMAF_MIN, self.vmaf)
     }
 
-    pub fn expert_video(&self, enabled: bool) -> Option<lostbyte_shrink::video::ExpertVideo> {
-        enabled.then(|| lostbyte_shrink::video::ExpertVideo {
+    /// The settings of a video without its own; expert mode's CRF takes the place of the search.
+    pub fn video(&self, expert: bool) -> VideoSettings {
+        let expert = self.expert_video(expert);
+        let quality = match expert {
+            Some(e) => Quality::Fixed(e.crf),
+            None if self.video_smaller => Quality::Smaller,
+            None => Quality::NearLossless,
+        };
+        VideoSettings { mode: self.video_mode, tuning: Tuning { quality, lower_fps: self.lower_fps, ..Tuning::default() }, expert }
+    }
+
+    pub fn expert_video(&self, enabled: bool) -> Option<ExpertVideo> {
+        enabled.then(|| ExpertVideo {
             crf: self.expert_crf.clamp(18, 40),
             speed: self.expert_speed.clamp(1, 10),
             audio_kbps: at(&AUDIO_BITRATES_KBPS, self.expert_audio),
@@ -122,7 +150,7 @@ impl Options {
     pub fn to_text(&self) -> String {
         let list = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("|");
         format!(
-            "schema={}\njpeg={}\npng={}\nmin_saving={}\nmin_saving_pct={}\ntight_disk={}\nexclude={}\nvmaf={}\nvideo_mode={}\nexpert_crf={}\nexpert_speed={}\nexpert_audio={}\n",
+            "schema={}\njpeg={}\npng={}\nmin_saving={}\nmin_saving_pct={}\ntight_disk={}\nexclude={}\nvmaf={}\nvideo_mode={}\nvideo_smaller={}\nlower_fps={}\nexpert_crf={}\nexpert_speed={}\nexpert_audio={}\n",
             OPTIONS_SCHEMA,
             self.jpeg,
             self.png,
@@ -132,6 +160,8 @@ impl Options {
             list(&self.exclude),
             self.vmaf,
             self.video_mode,
+            u8::from(self.video_smaller),
+            u8::from(self.lower_fps),
             self.expert_crf,
             self.expert_speed,
             self.expert_audio,
@@ -158,6 +188,8 @@ impl Options {
                 // Lines of removed options (wof, wof_age, keep_rule, ...) are ignored.
                 "vmaf" => o.vmaf = n(VMAF_MIN.len()).unwrap_or(o.vmaf),
                 "video_mode" => o.video_mode = n(VIDEO_MODE_COUNT).unwrap_or(o.video_mode),
+                "video_smaller" => o.video_smaller = v == "1",
+                "lower_fps" => o.lower_fps = v == "1",
                 "expert_crf" => {
                     o.expert_crf = v
                         .parse::<u32>()
@@ -316,6 +348,8 @@ mod tests {
             exclude: vec![abs("a b"), abs("c")],
             vmaf: 2,
             video_mode: 4,
+            video_smaller: true,
+            lower_fps: true,
             expert_crf: 24,
             expert_speed: 7,
             expert_audio: 2,
@@ -324,8 +358,11 @@ mod tests {
         assert_eq!(o.expert_video(false), None);
         assert_eq!(
             o.expert_video(true),
-            Some(lostbyte_shrink::video::ExpertVideo { crf: 24, speed: 7, audio_kbps: 192 })
+            Some(ExpertVideo { crf: 24, speed: 7, audio_kbps: 192 })
         );
+        assert_eq!(o.video(false).tuning.quality, Quality::Smaller);
+        assert_eq!(o.video(true).tuning.quality, Quality::Fixed(24));
+        assert!(!Options::default().video(false).tuning.lower_fps, "the frame rate stays unless asked");
     }
 
     #[test]

@@ -11,6 +11,8 @@ pub(crate) mod options;
 pub(crate) mod modes;
 #[path = "shrink/list.rs"]
 mod list;
+#[path = "shrink/own.rs"]
+mod own;
 #[cfg(test)]
 #[path = "shrink/e2e.rs"]
 mod e2e;
@@ -27,18 +29,20 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use lostbyte_core::format;
 use lostbyte_core::classify::Labels;
+use lostbyte_core::deleted::is_gone;
+use lostbyte_core::format;
 use lostbyte_core::tree::Tree;
 use lostbyte_shrink::queue::{
     CpuLimit, JobId, JobState, Queue, QueueEvent, QueueHandle, SavedRun, Stage, StartError, discard_saved_run, load_saved_run,
 };
-use lostbyte_shrink::video::Preset;
+use lostbyte_shrink::video::{Preset, Tuning, auto};
 use slint::{Color, ComponentHandle, FilterModel, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 
 use self::jobs::FREE_MARGIN;
+use self::options::VideoSettings;
 use self::plan::{Capabilities, Group};
-use crate::{AppWindow, RunFile, RunGroup, ShrinkFile, ShrinkGroup, ShrinkState, VideoCodecCard};
+use crate::{AppWindow, lists, RunFile, RunGroup, ShrinkFile, ShrinkGroup, ShrinkState, VideoCodecCard};
 
 pub use self::jobs::{journal_path, recycler};
 
@@ -158,7 +162,6 @@ struct Run {
     views: Vec<JobView>,
     /// Running jobs, oldest start first.
     running: Vec<JobId>,
-    video_preset: Preset,
     total_bytes: u64,
     finished: usize,
     finished_bytes: u64,
@@ -201,6 +204,10 @@ struct Ctl {
     caps: Capabilities,
     expanded: Option<usize>,
     show_all: bool,
+    /// Expert mode and CPU limit of the estimates.
+    estimated_with: (bool, u8),
+    /// Where something was deleted: a plan being worked out may still list it.
+    deleted: Vec<PathBuf>,
     /// Current 6-mode video index: 0=AV1 Fast, 1=AV1 Slow, 2=H.265 Fast, 3=H.265 Slow, 4=H.264 Fast, 5=H.264 Slow.
     video_mode: usize,
     tree: Option<Arc<Tree>>,
@@ -246,9 +253,14 @@ fn with_ctl<R>(f: impl FnOnce(&mut Ctl) -> R) -> R {
 
 /// Connects the Shrink page's callbacks. Called once at startup.
 pub fn connect(ui: &AppWindow) {
-    with_ctl(|c| c.ui = Some(ui.as_weak()));
+    let prefs = crate::settings::current();
+    with_ctl(|c| {
+        c.ui = Some(ui.as_weak());
+        c.estimated_with = (prefs.shrink_expert, prefs.cpu_percent);
+    });
     list::register();
     let s = ui.global::<ShrinkState>();
+    own::connect(&s);
     s.set_phase(0);
 
     s.on_group_toggled(|i| {
@@ -278,11 +290,8 @@ pub fn connect(ui: &AppWindow) {
         let crf = v.clamp(18, 40) as u32;
         update(|c| {
             c.start_error.clear();
-            let after = options::change(|o| o.expert_crf = crf);
-            let expert = after.expert_video(crate::settings::current().shrink_expert);
-            if let Some(g) = c.groups.get_mut(Kind::Video.index()) {
-                plan::reestimate_videos(g, plan::video_preset(c.video_mode), expert);
-            }
+            options::change(|o| o.expert_crf = crf);
+            c.reestimate_videos();
         });
     });
     s.on_expert_speed_edited(|v| {
@@ -296,11 +305,8 @@ pub fn connect(ui: &AppWindow) {
         let idx = (v.max(0) as usize).min(options::AUDIO_BITRATES_KBPS.len() - 1);
         update(|c| {
             c.start_error.clear();
-            let after = options::change(|o| o.expert_audio = idx);
-            let expert = after.expert_video(crate::settings::current().shrink_expert);
-            if let Some(g) = c.groups.get_mut(Kind::Video.index()) {
-                plan::reestimate_videos(g, plan::video_preset(c.video_mode), expert);
-            }
+            options::change(|o| o.expert_audio = idx);
+            c.reestimate_videos();
         });
     });
     s.on_gpu_toggled(|| {
@@ -348,6 +354,7 @@ pub fn connect(ui: &AppWindow) {
         match which {
             0 => change_option(|o| o.min_saving = v),
             1 => change_option(|o| o.vmaf = v),
+            2 => change_option(|o| o.video_smaller = v == 1),
             _ => {}
         }
     });
@@ -357,6 +364,9 @@ pub fn connect(ui: &AppWindow) {
     s.set_exclude_text(options::folders_text(&options::current().exclude).into());
     with_ctl(|c| c.video_mode = options::current().video_mode);
     s.on_tight_toggled(|| change_option(|o| o.tight_disk = !o.tight_disk));
+    s.on_lower_fps_toggled(|| change_option(|o| o.lower_fps = !o.lower_fps));
+    s.on_file_delete(|row| lists::act_on(lists::SHRINK, row, "recycle"));
+    s.on_file_settings(|row| lists::act_on(lists::SHRINK, row, ""));
     s.on_exclude_edited(|text| change_option(|o| o.exclude = options::parse_folders(&text)));
     s.on_start(start_run);
     s.on_pause(|| {
@@ -518,26 +528,7 @@ pub fn connect(ui: &AppWindow) {
     let weak = ui.as_weak();
     s.on_clear_dropped(move || {
         if let Some(ui) = weak.upgrade() {
-            let (tree, labels) = with_ctl(|c| {
-                c.dropped.clear();
-                c.drop_batch.clear();
-                c.drop_note.clear();
-                c.start_error.clear();
-                (c.tree.clone(), c.labels.clone())
-            });
-            if tree.is_some() {
-                on_tree(&ui, tree, labels);
-            } else {
-                with_ctl(|c| {
-                    c.generation += 1;
-                    c.groups.clear();
-                    c.expanded = None;
-                    c.show_all = false;
-                    c.root = None;
-                });
-                ui.global::<ShrinkState>().set_phase(0);
-                refresh(&ui);
-            }
+            clear_dropped(&ui);
         }
     });
 
@@ -549,6 +540,30 @@ pub fn connect(ui: &AppWindow) {
     }
     prewarm_capabilities();
     refresh(ui);
+}
+
+/// Forgets the dropped files and goes back to the plan of the scan, if there is one.
+fn clear_dropped(ui: &AppWindow) {
+    let (tree, labels) = with_ctl(|c| {
+        c.dropped.clear();
+        c.drop_batch.clear();
+        c.drop_note.clear();
+        c.start_error.clear();
+        (c.tree.clone(), c.labels.clone())
+    });
+    if tree.is_some() {
+        on_tree(ui, tree, labels);
+    } else {
+        with_ctl(|c| {
+            c.generation += 1;
+            c.groups.clear();
+            c.expanded = None;
+            c.show_all = false;
+            c.root = None;
+        });
+        ui.global::<ShrinkState>().set_phase(0);
+        refresh(ui);
+    }
 }
 
 /// A scan finished (or was cleared with `None`): rebuild the plan from the new tree.
@@ -601,7 +616,7 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
                 collected.drop_already_shrunk(&plan::shrunk_sizes(&entries));
             }
             let saved_mode = opts.video_mode;
-            let expert = opts.expert_video(crate::settings::current().shrink_expert);
+            let video = opts.video(crate::settings::current().shrink_expert);
             let free = space::free_and_total(&root);
 
             // Phase 1: show an instant zero-I/O plan immediately (< 30 ms) using cached caps if warm.
@@ -615,8 +630,7 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
                 &collected,
                 &initial_caps,
                 &opts,
-                plan::video_preset(initial_mode),
-                expert,
+                VideoSettings { mode: initial_mode, ..video },
                 false,
             );
             let _ = slint::invoke_from_event_loop(move || {
@@ -624,9 +638,7 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
                     if c.generation != generation {
                         return false;
                     }
-                    c.groups = fast_groups;
-                    c.caps = initial_caps;
-                    c.free = free;
+                    c.land(fast_groups, initial_caps, free);
                     c.expanded = c.groups.first().filter(|g| !g.items.is_empty()).map(|_| 0);
                     c.video_mode = initial_mode;
                     true
@@ -642,7 +654,7 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
 
             // Phase 2: resolve capabilities (disk-cached / parallel GPU probe) and refine estimates in parallel.
             let caps = capabilities().clone();
-            let groups = plan::estimate(collected, &caps, &opts, &|_, _| {});
+            let groups = plan::estimate(collected, &caps, &opts, video, false, &|_, _| {});
             let _ = slint::invoke_from_event_loop(move || {
                 let fresh = with_ctl(|c| {
                     if c.generation != generation {
@@ -650,24 +662,16 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
                     }
                     let mut refined = groups;
                     merge_selection_state(&c.groups, &mut refined);
-                    c.groups = refined;
-                    c.caps = caps;
-                    c.free = free;
+                    c.land(refined, caps, free);
                     if c.expanded.is_none() {
                         c.expanded = c.groups.first().filter(|g| !g.items.is_empty()).map(|_| 0);
                     }
-                    let active_mode = if plan::video_mode_available(saved_mode, &c.caps) {
+                    c.video_mode = if plan::video_mode_available(saved_mode, &c.caps) {
                         saved_mode
                     } else {
                         options::DEFAULT_VIDEO_MODE
                     };
-                    c.video_mode = active_mode;
-                    let expert = options::current().expert_video(crate::settings::current().shrink_expert);
-                    if (active_mode != options::DEFAULT_VIDEO_MODE || expert.is_some())
-                        && let Some(g) = c.groups.get_mut(Kind::Video.index())
-                    {
-                        plan::reestimate_videos(g, plan::video_preset(active_mode), expert);
-                    }
+                    c.reestimate_videos();
                     true
                 });
                 if fresh {
@@ -683,8 +687,8 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<Tree>>, labels: Option<Arc<Label
         .expect("spawn shrink-plan thread");
 }
 
-/// Preserves group toggles and manual item checkbox overrides made on the instant fast plan
-/// when refined background estimates arrive; untouched items take their refined probed default.
+/// Preserves group toggles, manual item checkbox overrides and videos' own settings made on the
+/// instant fast plan when refined background estimates arrive; untouched items take their refined probed default.
 fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
     if old.is_empty() {
         return;
@@ -694,18 +698,21 @@ fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
         if old_g.items.is_empty() || new_g.items.is_empty() {
             continue;
         }
-        let overrides: HashMap<&Path, bool> = old_g
+        let changed: HashMap<&Path, &plan::Item> = old_g
             .items
             .iter()
-            .filter_map(|i| i.user_override.map(|ov| (i.path.as_path(), ov)))
+            .filter(|i| i.user_override.is_some() || i.own() != plan::OwnSettings::default())
+            .map(|i| (i.path.as_path(), i))
             .collect();
-        if overrides.is_empty() {
+        if changed.is_empty() {
             continue;
         }
         for item in &mut new_g.items {
-            if let Some(&ov) = overrides.get(item.path.as_path()) {
-                item.selected = ov;
-                item.user_override = Some(ov);
+            let Some(old) = changed.get(item.path.as_path()) else { continue };
+            item.selected = old.user_override.unwrap_or(item.selected);
+            item.user_override = old.user_override;
+            if let Some(v) = item.video.as_mut() {
+                v.own = old.own();
             }
         }
     }
@@ -920,7 +927,7 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
                 return;
             }
             let saved_mode = opts.video_mode;
-            let expert = opts.expert_video(crate::settings::current().shrink_expert);
+            let video = opts.video(crate::settings::current().shrink_expert);
             let free_probe = paths
                 .first()
                 .and_then(|p| if p.is_dir() { Some(p.as_path()) } else { p.parent() })
@@ -937,8 +944,7 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
                 &collected,
                 &initial_caps,
                 &opts,
-                plan::video_preset(initial_mode),
-                expert,
+                VideoSettings { mode: initial_mode, ..video },
                 true,
             );
             let _ = slint::invoke_from_event_loop(move || {
@@ -946,9 +952,7 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
                     if c.generation != generation {
                         return false;
                     }
-                    c.groups = fast_groups;
-                    c.caps = initial_caps;
-                    c.free = free_probe;
+                    c.land(fast_groups, initial_caps, free_probe);
                     c.expanded = c.groups.iter().position(|g| !g.items.is_empty());
                     c.video_mode = initial_mode;
                     true
@@ -969,14 +973,7 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
             } else {
                 options::DEFAULT_VIDEO_MODE
             };
-            let groups = plan::estimate_dropped(
-                collected,
-                &caps,
-                &opts,
-                plan::video_preset(active_mode),
-                expert,
-                &|_, _| {},
-            );
+            let groups = plan::estimate(collected, &caps, &opts, VideoSettings { mode: active_mode, ..video }, true, &|_, _| {});
             let _ = slint::invoke_from_event_loop(move || {
                 let fresh = with_ctl(|c| {
                     if c.generation != generation {
@@ -984,13 +981,12 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
                     }
                     let mut refined = groups;
                     merge_selection_state(&c.groups, &mut refined);
-                    c.groups = refined;
-                    c.caps = caps;
-                    c.free = free_probe;
+                    c.land(refined, caps, free_probe);
                     if c.expanded.is_none() {
                         c.expanded = c.groups.iter().position(|g| !g.items.is_empty());
                     }
                     c.video_mode = active_mode;
+                    c.reestimate_videos();
                     true
                 });
                 if fresh {
@@ -1032,39 +1028,91 @@ fn change_option(f: impl FnOnce(&mut options::Options)) {
         let before = options::current();
         let after = options::change(f);
         if before.min_saving != after.min_saving {
-            let expert = after.expert_video(crate::settings::current().shrink_expert);
-            plan::reapply_min_saving(
-                &mut c.groups,
-                after.min_saving(),
-                plan::video_preset(c.video_mode),
-                expert,
-            );
+            let video = c.video();
+            plan::reapply_min_saving(&mut c.groups, after.min_saving(), video);
+        }
+        if (before.video_smaller, before.lower_fps) != (after.video_smaller, after.lower_fps) {
+            c.reestimate_videos();
         }
         c.replan = before.exclude != after.exclude;
     })
 }
 
-/// Called when Settings changes `shrink_expert`, so Shrink estimates and controls update live.
-pub fn on_settings_changed(ui: &AppWindow) {
-    let expert_on = crate::settings::current().shrink_expert;
-    with_ctl(|c| {
-        let expert = options::current().expert_video(expert_on);
-        if let Some(g) = c.groups.get_mut(Kind::Video.index()) {
-            plan::reestimate_videos(g, plan::video_preset(c.video_mode), expert);
+/// A setting changed: expert mode and the CPU limit change the estimates.
+pub fn on_settings_changed(ui: &AppWindow, s: &crate::settings::Settings) {
+    let now = (s.shrink_expert, s.cpu_percent);
+    let changed = with_ctl(|c| {
+        let changed = c.estimated_with != now;
+        c.estimated_with = now;
+        if changed {
+            c.reestimate_videos();
         }
+        changed
     });
-    refresh(ui);
+    if changed {
+        refresh(ui);
+    }
+}
+
+/// Something was deleted at `paths`: what is gone leaves the plan, which stays as it is
+/// otherwise. `error`: why some of it could not be deleted.
+pub fn on_deleted(paths: &[PathBuf], error: Option<&str>) {
+    let mut none_left = false;
+    update(|c| {
+        c.deleted.extend_from_slice(paths);
+        plan::remove_deleted(&mut c.groups, paths);
+        c.drop_note = error.unwrap_or_default().into();
+        let had_dropped = !c.dropped.is_empty();
+        c.dropped.retain(|p| !(paths.iter().any(|d| p.starts_with(d)) && is_gone(p)));
+        none_left = had_dropped && c.dropped.is_empty();
+    });
+    if none_left {
+        with_ui(|ui| clear_dropped(&ui));
+    }
+}
+
+/// The scan on show without what was deleted from it.
+pub fn on_tree_changed(tree: Arc<Tree>, labels: Arc<Labels>) {
+    with_ctl(|c| {
+        c.tree = Some(tree);
+        c.labels = Some(labels);
+    });
+}
+
+/// Whether the run that is going still has to shrink `path`.
+pub fn is_queued(path: &Path) -> bool {
+    with_ctl(|c| {
+        let run = c.run.as_ref().filter(|r| r.ended.is_none());
+        run.is_some_and(|r| r.ids.get(path).is_some_and(|&id| !r.views[id].is_final()))
+    })
 }
 
 impl Ctl {
+    /// The page's video settings, for the videos without their own.
+    fn video(&self) -> VideoSettings {
+        VideoSettings { mode: self.video_mode, ..options::current().video(crate::settings::current().shrink_expert) }
+    }
+
+    /// Shows a plan that was worked out, without what was deleted in the meantime.
+    fn land(&mut self, mut groups: Vec<Group>, caps: Capabilities, free: Option<(u64, u64)>) {
+        plan::remove_deleted(&mut groups, &self.deleted);
+        self.groups = groups;
+        self.caps = caps;
+        self.free = free;
+    }
+
+    fn reestimate_videos(&mut self) {
+        let video = self.video();
+        if let Some(g) = self.groups.get_mut(Kind::Video.index()) {
+            plan::reestimate_videos(g, video);
+        }
+    }
+
     fn choose_video_mode(&mut self, mode: usize) {
         let mode = mode.min(options::VIDEO_MODE_COUNT - 1);
         self.video_mode = mode;
-        let opts = options::change(|o| o.video_mode = mode);
-        let expert = opts.expert_video(crate::settings::current().shrink_expert);
-        if let Some(g) = self.groups.get_mut(Kind::Video.index()) {
-            plan::reestimate_videos(g, plan::video_preset(mode), expert);
-        }
+        options::change(|o| o.video_mode = mode);
+        self.reestimate_videos();
     }
 
     fn choose_preset(&mut self, group: usize, preset: usize) {
@@ -1120,23 +1168,21 @@ fn start_run() {
             c.start_error = "A stopped shrink run is waiting above. Resume or discard it before starting a new run.".into();
             return None;
         }
-        let jobs = plan::queue(&c.groups);
+        let jobs = plan::queue(&c.groups, c.video());
         if jobs.is_empty() {
             return None;
         }
-        let video_preset = plan::video_preset(c.video_mode);
         let opts = options::current();
         let expert_on = crate::settings::current().shrink_expert;
-        let expert = opts.expert_video(expert_on);
         // Each run starts at the Settings default; the strip's slider changes it live.
         let cpu_pct = crate::settings::current().cpu_percent;
         let cpu = CpuLimit::new(cpu_pct);
-        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, c.root.as_deref());
+        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, c.root.as_deref(), &jobs);
         let handle = Queue::start(
-            jobs::planned(&jobs, video_preset, expert, &opts),
+            jobs::planned(&jobs, &opts),
             jobs::options(&opts, cpu, Some(settings)),
         );
-        launch(c, jobs, video_preset, handle)
+        launch(c, jobs, handle)
     });
     after_launch(started);
 }
@@ -1154,15 +1200,14 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
         }
         let opts = options::current();
         let root = c.root.clone();
-        let video_preset = plan::video_preset(c.video_mode);
+        let page = c.video();
         let expert_on = crate::settings::current().shrink_expert;
-        let expert = opts.expert_video(expert_on);
         let jobs: Vec<plan::Job> = files
             .into_iter()
             .filter(|(p, _)| !lostbyte_shrink::is_protected_path(p))
             .filter_map(|(path, size)| {
                 let kind = modes::kind_of(&path).filter(|&k| mode.applies(k))?;
-                let ratio = modes::fallback_ratio(kind, mode, video_preset);
+                let ratio = modes::fallback_ratio(kind, mode, plan::video_preset(page.mode));
                 let after = ((size as f64) * ratio).round() as u64;
                 let rel = root
                     .as_deref()
@@ -1170,7 +1215,11 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
                     .map(|p| p.to_string_lossy().into_owned())
                     .filter(|p| !p.is_empty())
                     .unwrap_or_else(|| path.to_string_lossy().into_owned());
-                Some(plan::Job { kind, rel, path, size, after, mode: Some(mode) })
+                let video = (kind == Kind::Video).then(|| {
+                    let tuning = Tuning { kind: auto::kind_of(&path, None), ..page.tuning };
+                    VideoSettings { tuning, ..page }
+                });
+                Some(plan::Job { kind, rel, path, size, after, mode: Some(mode), video })
             })
             .collect();
         if jobs.is_empty() {
@@ -1179,12 +1228,12 @@ pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<usiz
         let n = jobs.len();
         let cpu_pct = crate::settings::current().cpu_percent;
         let cpu = CpuLimit::new(cpu_pct);
-        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, root.as_deref());
+        let settings = jobs::run_settings(&opts, c.video_mode, expert_on, root.as_deref(), &jobs);
         let handle = Queue::start(
-            jobs::planned(&jobs, video_preset, expert, &opts),
+            jobs::planned(&jobs, &opts),
             jobs::options(&opts, cpu, Some(settings)),
         );
-        match launch(c, jobs, video_preset, handle) {
+        match launch(c, jobs, handle) {
             Some(ended) => Ok((n, Some(ended))),
             None => Err(std::mem::take(&mut c.start_error)),
         }
@@ -1218,15 +1267,13 @@ fn resume_saved() {
             }
         };
         jobs::drop_unknown_jobs(&mut run);
-        let (opts, video_mode, expert_on, root) = jobs::settings_of(&run.settings, &options::current());
-        let video_preset = plan::video_preset(video_mode);
-        let expert = opts.expert_video(expert_on);
-        let page_jobs = jobs::saved_jobs(&run, root.as_deref());
+        let (opts, _, expert_on, root) = jobs::settings_of(&run.settings, &options::current());
+        let page_jobs = jobs::saved_jobs(&run, root.as_deref(), opts.video(expert_on));
         let cpu_pct = crate::settings::current().cpu_percent;
-        let planned = jobs::planned(&page_jobs, video_preset, expert, &opts);
+        let planned = jobs::planned(&page_jobs, &opts);
         let cpu = CpuLimit::new(cpu_pct);
         let handle = Queue::resume(run, planned, jobs::options(&opts, cpu, None));
-        let out = launch(c, page_jobs, video_preset, handle);
+        let out = launch(c, page_jobs, handle);
         if out.is_some() {
             c.saved = None;
         }
@@ -1248,7 +1295,6 @@ fn after_launch(started: Option<bool>) {
 fn launch(
     c: &mut Ctl,
     jobs: Vec<plan::Job>,
-    video_preset: Preset,
     handle: Result<QueueHandle, StartError>,
 ) -> Option<bool> {
     let handle = match handle {
@@ -1275,7 +1321,6 @@ fn launch(
         elapsed: Duration::ZERO,
         tick: None,
         running: Vec::new(),
-        video_preset,
         total_bytes: jobs.iter().map(|j| j.size).sum(),
         segments: snapshot.jobs.iter().map(|j| j.segments).collect(),
         jobs,
@@ -1447,7 +1492,7 @@ impl Run {
             JobView::Pending => {
                 r.state = 0;
                 r.tag = "Waiting".into();
-                r.detail = format!("{} · about {} saved", capitalize(jobs::step_label(job.kind, self.video_preset)), format::bytes(job.size.saturating_sub(job.after))).into();
+                r.detail = format!("{} · about {} saved", capitalize(jobs::step_label(job.kind, job.preset())), format::bytes(job.size.saturating_sub(job.after))).into();
                 r.can_skip = self.ended.is_none();
                 if self.ended == Some(End::Stopped) {
                     r.tag = "For later".into();
@@ -1456,7 +1501,7 @@ impl Run {
             }
             JobView::Running(live) => {
                 r.state = 1;
-                let (tag, detail) = live_text(job.kind, self.video_preset, live);
+                let (tag, detail) = live_text(job.kind, job.preset(), live);
                 r.tag = tag.into();
                 r.detail = detail.into();
                 if let Some(f) = live.fraction.filter(|_| live.stage == Stage::Shrinking) {
@@ -1800,26 +1845,32 @@ struct Totals {
     seconds: f64,
 }
 
-/// How long files take with video mode `mode` and today's CPU limit and expert settings.
-fn pace(c: &Ctl, mode: usize) -> plan::Pace {
-    let prefs = crate::settings::current();
+/// How long files take with the page's settings and today's CPU limit.
+fn pace(c: &Ctl) -> plan::Pace {
     plan::Pace {
-        preset: plan::video_preset(mode),
-        expert_speed: options::current().expert_video(prefs.shrink_expert).map(|e| e.speed),
+        preset: Preset::KeepQuality,
+        expert_speed: None,
         gpu_av1: c.caps.hw_av1,
-        processors: CpuLimit::new(prefs.cpu_percent).processors(),
+        processors: CpuLimit::new(crate::settings::current().cpu_percent).processors(),
         cores: CpuLimit::new(100).cores(),
     }
+    .with(c.video())
+}
+
+/// Rough seconds for the ticked videos of `g` on a page set to `page`.
+fn video_seconds(c: &Ctl, g: &Group, page: VideoSettings) -> f64 {
+    let pace = pace(c);
+    g.selected_items().map(|i| pace.with(i.settings(page)).seconds(Kind::Video, i.size)).sum()
 }
 
 fn totals(c: &Ctl) -> Totals {
     let mut t = Totals::default();
-    let pace = pace(c, c.video_mode);
-    for job in plan::queue(&c.groups) {
+    let pace = pace(c);
+    for job in plan::queue(&c.groups, c.video()) {
         t.files += 1;
         t.saving += job.size.saturating_sub(job.after);
         t.largest = t.largest.max(job.size);
-        t.seconds += pace.seconds(job.kind, job.size);
+        t.seconds += job.video.map_or(pace, |v| pace.with(v)).seconds(job.kind, job.size);
     }
     t
 }
@@ -1840,11 +1891,8 @@ fn short_duration(seconds: f64) -> String {
     }
 }
 
-fn video_codec_cards(
-    c: &Ctl,
-    g: Option<&Group>,
-    expert: Option<lostbyte_shrink::video::ExpertVideo>,
-) -> Vec<VideoCodecCard> {
+fn video_codec_cards(c: &Ctl, g: Option<&Group>) -> Vec<VideoCodecCard> {
+    let page = |mode| VideoSettings { mode, ..c.video() };
     let specs: [(&str, &str, usize, usize, bool, &str); 3] = [
         (
             "AV1",
@@ -1877,22 +1925,12 @@ fn video_codec_cards(
             let (save_bytes, fast_secs, slow_secs) = match g {
                 Some(group) if !group.items.is_empty() && available => {
                     let chosen_mode = if c.video_mode == fast_mode { fast_mode } else { slow_mode };
-                    let p_chosen = plan::video_preset(chosen_mode);
-                    let mut saving = 0u64;
-                    let mut total_size = 0u64;
-                    for item in group.selected_items() {
-                        total_size += item.size;
-                        let after = plan::video_after_with_expert(
-                            item.size,
-                            item.probe(),
-                            p_chosen,
-                            expert,
-                        );
-                        saving += item.size.saturating_sub(after);
-                    }
-                    let f_sec = pace(c, fast_mode).seconds(Kind::Video, total_size);
-                    let s_sec = pace(c, slow_mode).seconds(Kind::Video, total_size);
-                    (saving, f_sec, s_sec)
+                    let chosen = page(chosen_mode);
+                    let saving = group
+                        .selected_items()
+                        .map(|i| i.size.saturating_sub(plan::video_after(i.size, i.probe(), i.settings(chosen))))
+                        .sum::<u64>();
+                    (saving, video_seconds(c, group, page(fast_mode)), video_seconds(c, group, page(slow_mode)))
                 }
                 _ => (0, 0.0, 0.0),
             };
@@ -1948,9 +1986,6 @@ fn render(ui: &AppWindow, c: &Ctl) {
     s.set_discard_text(if c.discard_armed { "Click again to discard" } else { "Discard" }.into());
 
     // ---- Groups ----
-    let o = options::current();
-    let expert_on = crate::settings::current().shrink_expert;
-    let expert = o.expert_video(expert_on);
     let rows: Vec<ShrinkGroup> = c
         .groups
         .iter()
@@ -1964,14 +1999,14 @@ fn render(ui: &AppWindow, c: &Ctl) {
     // ---- Video Hero Deck ----
     let vg = c.groups.first();
     s.set_video_mode(c.video_mode as i32);
-    s.set_video_cards(ModelRc::new(VecModel::from(video_codec_cards(c, vg, expert))));
+    s.set_video_cards(ModelRc::new(VecModel::from(video_codec_cards(c, vg))));
     if let Some(vg) = vg {
         let n = vg.items.len() as u64;
         let size = vg.size();
         let sel_size: u64 = vg.selected_items().map(|i| i.size).sum();
         let sel_after: u64 = vg.selected_items().map(|i| i.after).sum();
         let saving = sel_size.saturating_sub(sel_after);
-        let secs = pace(c, c.video_mode).seconds(Kind::Video, sel_size);
+        let secs = video_seconds(c, vg, c.video());
         let codec = common_codec(vg).map(|k| format!(", mostly {k}")).unwrap_or_default();
         let selected_n = vg.selected_items().count() as u64;
         let unchecked_n = n.saturating_sub(selected_n);
@@ -2040,6 +2075,7 @@ fn render(ui: &AppWindow, c: &Ctl) {
     };
     s.set_files(ModelRc::new(VecModel::from(files)));
     s.set_more_files(more.into());
+    own::show(ui, c);
 
     // ---- Plan panel ----
     let (free_now, total) = c.free.unwrap_or((0, 0));
@@ -2094,6 +2130,8 @@ fn render(ui: &AppWindow, c: &Ctl) {
     let o = options::current();
     s.set_min_saving_index(o.min_saving as i32);
     s.set_vmaf_index(o.vmaf as i32);
+    s.set_video_quality(i32::from(o.video_smaller));
+    s.set_lower_fps(o.lower_fps);
     s.set_tight_disk(o.tight_disk);
     s.set_expert_crf(o.expert_crf as i32);
     s.set_expert_speed(o.expert_speed as i32);
@@ -2302,15 +2340,25 @@ fn codec_label(codec: &str) -> String {
     }
 }
 
+/// The most files the opened group shows before "Show all".
+fn few_files(c: &Ctl) -> usize {
+    if c.dropped.is_empty() { FEW_FILES } else { DROPPED_FEW_FILES }
+}
+
+/// The files the opened group shows, top to bottom.
+fn shown_items(c: &Ctl) -> &[plan::Item] {
+    let limit = if c.show_all { MAX_FILES } else { few_files(c) };
+    c.expanded.and_then(|g| c.groups.get(g)).map_or(&[], |g| &g.items[..g.items.len().min(limit)])
+}
+
 fn file_rows(c: &Ctl, g: &Group) -> (Vec<ShrinkFile>, String) {
-    let few = if c.dropped.is_empty() { FEW_FILES } else { DROPPED_FEW_FILES };
-    let limit = if c.show_all { MAX_FILES } else { few };
-    let keys: Vec<u64> = g.items.iter().take(limit).map(|i| crate::lists::path_key(&i.path)).collect();
-    crate::lists::retain(crate::lists::SHRINK, &keys);
-    let rows = g
-        .items
+    let few = few_files(c);
+    let items = shown_items(c);
+    let keys: Vec<u64> = items.iter().map(|i| lists::path_key(&i.path)).collect();
+    lists::retain(lists::SHRINK, &keys);
+    let page = c.video();
+    let rows = items
         .iter()
-        .take(limit)
         .map(|i| {
             let (folder, name) = split_rel(&i.rel);
             ShrinkFile {
@@ -2327,7 +2375,9 @@ fn file_rows(c: &Ctl, g: &Group) -> (Vec<ShrinkFile>, String) {
                 warning: i.warnings().join(" · ").into(),
                 warn_kind: i32::from(i.warn_kind),
                 checked: i.selected,
-                selected: crate::lists::is_selected(crate::lists::SHRINK, crate::lists::path_key(&i.path)),
+                selected: lists::is_selected(lists::SHRINK, lists::path_key(&i.path)),
+                kind: if g.kind == Kind::Video { i.settings(page).tuning.kind.label() } else { "" }.into(),
+                custom: i.own() != plan::OwnSettings::default(),
             }
         })
         .collect();
@@ -2697,6 +2747,10 @@ fn file_name(p: &Path) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| p.display().to_string())
 }
+
+#[cfg(test)]
+#[path = "shrink/page_tests.rs"]
+mod page_tests;
 
 #[cfg(test)]
 mod tests {

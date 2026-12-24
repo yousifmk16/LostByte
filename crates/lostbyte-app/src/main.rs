@@ -87,11 +87,10 @@ struct App {
     hidden_bytes: u64,
     /// Bytes and file count per extension.
     breakdown: Vec<(String, u64, u64)>,
-    /// Where something was deleted that `tree` may still list, whether that is being looked
-    /// into, and whether the Shrink page's plan may still list it.
+    /// Where something was deleted that `tree` may still list, and whether that is being looked
+    /// into.
     deleted: Vec<PathBuf>,
     catching_up: bool,
-    shrink_stale: bool,
     /// While a split handle is dragged the treemap redraws at most this often.
     last_render: Instant,
     last_treemap_size: (u32, u32),
@@ -135,7 +134,6 @@ impl App {
             breakdown: Vec::new(),
             deleted: Vec::new(),
             catching_up: false,
-            shrink_stale: false,
             last_render: Instant::now(),
             last_treemap_size: (0, 0),
             resize_timer: Timer::default(),
@@ -505,11 +503,9 @@ fn settle_rows(app: &Shared) {
 
 fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     let a = app.clone();
-    let last_expert = std::cell::Cell::new(settings::current().shrink_expert);
     view.on_change(move |ui, s| {
         let style = treemap_style(s);
         let hidden_changed = a.borrow().style.show_hidden != style.show_hidden;
-        let expert_changed = last_expert.replace(s.shrink_expert) != s.shrink_expert;
         let restyle = {
             let mut app = a.borrow_mut();
             app.motion = s.motion_factor();
@@ -526,14 +522,11 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         if restyle {
             render_treemap(ui, &a, Zoom::None);
         }
-        if expert_changed {
-            shrink_view::on_settings_changed(ui);
-        }
+        shrink_view::on_settings_changed(ui, s);
     });
-    let (w, v, a) = (ui.as_weak(), view.clone(), app.clone());
+    let (w, v) = (ui.as_weak(), view.clone());
     ui.on_page_changed(move |page| {
         let Some(ui) = w.upgrade() else { return };
-        after_delete::refresh_shrink(&ui, &a);
         if page == temp_files_view::PAGE {
             temp_files_view::page_opened();
         }
@@ -1064,7 +1057,6 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
         a.hold(tree.clone(), derived);
         a.model.set_tree(Some(tree), a.kinds.clone(), a.labels.clone());
         a.focus = root;
-        a.shrink_stale = false;
         ui.set_has_tree(a.tree.is_some());
     }
     show_volume(ui, app);
