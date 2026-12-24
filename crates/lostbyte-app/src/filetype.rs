@@ -404,16 +404,6 @@ fn dominant(acc: &[u64; BUCKETS]) -> Bucket {
 /// Color of a folder drawn as one block: the color of what fills it, softened a little
 /// towards slate so it reads as "mostly this" rather than one file. Folders of unknown
 /// content get a muted hue from their name instead of plain grey.
-/// Bucket of any node (folders look up `kinds[dir_index]`; files compute from extension in O(1)).
-#[allow(dead_code)]
-pub fn node_kind(tree: &Tree, kinds: &[u8], id: NodeId) -> Bucket {
-    if let Some(di) = tree.dir_index(id) {
-        kinds.get(di).map_or(Bucket::Other, |&k| Bucket::from_index(k))
-    } else {
-        tree.with_name(id, bucket_for_name)
-    }
-}
-
 pub fn folder_rgb(tree: &Tree, kinds: &[u8], id: NodeId) -> [u8; 3] {
     let bucket = tree.dir_index(id).and_then(|di| kinds.get(di)).map(|&k| Bucket::from_index(k));
     match bucket {
@@ -431,7 +421,8 @@ pub fn folder_rgb(tree: &Tree, kinds: &[u8], id: NodeId) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lostbyte_core::tree::{NO_PARENT, RawEntry};
+    use crate::rows::tests::entry;
+    use lostbyte_core::tree::NO_PARENT;
 
     #[test]
     fn buckets_by_extension() {
@@ -481,14 +472,7 @@ mod tests {
 
     #[test]
     fn folders_take_their_main_kind() {
-        let e = |name: &str, parent: NodeId, size: u64, is_dir: bool| RawEntry {
-            name: name.into(),
-            parent,
-            size,
-            is_dir,
-            hidden: false,
-            modified: 0,
-        };
+        let e = |name: &str, parent: NodeId, size: u64, is_dir: bool| entry(name, parent, size, is_dir, false);
         let tree = Tree::build(
             vec![
                 e("C:\\", NO_PARENT, 0, true),     // 0
@@ -509,10 +493,11 @@ mod tests {
                 .find(|&i| tree.name(i) == name)
                 .unwrap()
         };
-        assert_eq!(node_kind(&tree, &kinds, id("Movies")), Bucket::Video);
-        assert_eq!(node_kind(&tree, &kinds, id("Deep")), Bucket::Video);
-        assert_eq!(node_kind(&tree, &kinds, id("Junk")), Bucket::Other);
-        assert_eq!(node_kind(&tree, &kinds, id("C:\\")), Bucket::Video);
+        let kind = |name: &str| Bucket::from_index(kinds[tree.dir_index(id(name)).unwrap()]);
+        assert_eq!(kind("Movies"), Bucket::Video);
+        assert_eq!(kind("Deep"), Bucket::Video);
+        assert_eq!(kind("Junk"), Bucket::Other);
+        assert_eq!(kind("C:\\"), Bucket::Video);
         // An unknown-content folder still gets a real hue.
         let junk = folder_rgb(&tree, &kinds, id("Junk"));
         assert_ne!(junk, FOLDER_RGB);
@@ -538,33 +523,12 @@ mod tests {
     #[test]
     fn parallel_folder_kinds_matches_sequential_on_large_virtual_tree() {
         let make_drive = |root_name: &str, ext: &str| {
-            let mut entries = vec![RawEntry {
-                name: root_name.into(),
-                parent: NO_PARENT,
-                size: 0,
-                is_dir: true,
-                hidden: false,
-                modified: 0,
-            }];
+            let mut entries = vec![entry(root_name, NO_PARENT, 0, true, false)];
             for d in 0..10u32 {
                 let did = entries.len() as NodeId;
-                entries.push(RawEntry {
-                    name: format!("dir{d}").into(),
-                    parent: 0,
-                    size: 0,
-                    is_dir: true,
-                    hidden: false,
-                    modified: 0,
-                });
+                entries.push(entry(&format!("dir{d}"), 0, 0, true, false));
                 for f in 0..1_000u32 {
-                    entries.push(RawEntry {
-                        name: format!("f{f}.{ext}").into(),
-                        parent: did,
-                        size: u64::from(f + 1),
-                        is_dir: false,
-                        hidden: false,
-                        modified: 0,
-                    });
+                    entries.push(entry(&format!("f{f}.{ext}"), did, u64::from(f + 1), false, false));
                 }
             }
             Tree::build(entries, 0)

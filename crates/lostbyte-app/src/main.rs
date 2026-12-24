@@ -805,7 +805,6 @@ fn connect(ui: &AppWindow, app: &Shared) {
     });
 }
 
-/// Shows the saved result of the last scan of `path` (if any) through the normal finish path.
 /// Runs the search box's query over the scan and shows the best matches.
 fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     let (tree, show) = {
@@ -834,18 +833,23 @@ fn show_found(ui: &AppWindow, app: &Shared, tree: &Tree, ids: &[NodeId]) {
     ui.set_search_results(ModelRc::new(VecModel::from(items)));
 }
 
-fn load_cached(ui: &AppWindow, app: &Shared, path: &str) {
+/// Hands the scan thread's result to the UI thread.
+fn deliver(ui: &AppWindow, app: &Shared) -> impl FnOnce(Outcome) + Send + use<> {
     let inbox = app.borrow().inbox.clone();
     let weak = ui.as_weak();
-    let deliver = move |outcome: Outcome| {
+    move |outcome: Outcome| {
         *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.invoke_scan_finished();
             }
         });
-    };
-    let _ = scan_task::spawn_cached(PathBuf::from(path.trim()), deliver);
+    }
+}
+
+/// Shows the saved result of the last scan of `path` (if any) through the normal finish path.
+fn load_cached(ui: &AppWindow, app: &Shared, path: &str) {
+    let _ = scan_task::spawn_cached(PathBuf::from(path.trim()), deliver(ui, app));
 }
 
 /// Folder for exports: Documents if it exists, else the home folder, else the temp folder.
@@ -949,17 +953,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     ui.set_has_tree(false);
     ui.set_can_go_up(false);
 
-    let inbox = app.borrow().inbox.clone();
-    let weak = ui.as_weak();
-    let deliver = move |outcome: Outcome| {
-        *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.invoke_scan_finished();
-            }
-        });
-    };
-    let running = match scan_task::spawn(PathBuf::from(&path), deliver) {
+    let running = match scan_task::spawn(PathBuf::from(&path), deliver(ui, app)) {
         Ok(r) => r,
         Err(e) => {
             ui.set_status(format!("Could not start the scan: {e}").into());

@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
 use lostbyte_core::format;
-use lostbyte_core::tree::{NO_PARENT, NodeId, Tree};
+use lostbyte_core::tree::{NO_PARENT, Node, NodeId, Tree};
 use rayon::prelude::*;
 
 use crate::FileItem;
@@ -25,110 +25,65 @@ pub fn shown(tree: &Tree, id: NodeId, show_hidden: bool) -> bool {
 
 /// The `n` biggest files of the scan, biggest first.
 pub fn biggest_files(tree: &Tree, n: usize, show_hidden: bool) -> Vec<NodeId> {
-    if tree.is_empty() || n == 0 {
-        return Vec::new();
-    }
-    let len = tree.len();
-    let heap = if len < 16_384 {
-        biggest_range(tree, 0, len, n, show_hidden)
-    } else {
-        const CHUNK: usize = 32_768;
-        let chunks = len.div_ceil(CHUNK);
-        let parts: Vec<BinaryHeap<Reverse<(u64, NodeId)>>> = (0..chunks)
-            .into_par_iter()
-            .map(|c| {
-                let start = c * CHUNK;
-                let end = (start + CHUNK).min(len);
-                biggest_range(tree, start, end, n, show_hidden)
-            })
-            .collect();
-        merge_heaps(parts, n)
-    };
-    finish_heap(heap)
-}
-
-fn biggest_range(
-    tree: &Tree,
-    start: usize,
-    end: usize,
-    n: usize,
-    show_hidden: bool,
-) -> BinaryHeap<Reverse<(u64, NodeId)>> {
-    let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(n + 1);
-    for id in start as NodeId..end as NodeId {
-        let node = tree.node(id);
-        if node.is_dir || node.size == 0 || (!show_hidden && node.hidden) {
-            continue;
-        }
-        if heap.len() == n && heap.peek().is_some_and(|Reverse((s, _))| node.size <= *s) {
-            continue;
-        }
-        if !shown(tree, id, show_hidden) {
-            continue;
-        }
-        if heap.len() == n {
-            heap.pop();
-        }
-        heap.push(Reverse((node.size, id)));
-    }
-    heap
+    biggest_where(tree, n, show_hidden, |_, node| !node.is_dir && node.size > 0)
 }
 
 /// Files and folders whose name contains `query` (ASCII letters in any case), biggest first.
 pub fn search(tree: &Tree, query: &str, n: usize, show_hidden: bool) -> Vec<NodeId> {
     let needle: Vec<u8> = query.trim().bytes().map(|b| b.to_ascii_lowercase()).collect();
-    if tree.is_empty() || needle.len() < MIN_QUERY || n == 0 {
+    if needle.len() < MIN_QUERY {
         return Vec::new();
     }
+    biggest_where(tree, n, show_hidden, |id, node| {
+        node.parent != NO_PARENT && tree.with_name(id, |nm| contains_ci(nm.as_bytes(), &needle))
+    })
+}
+
+/// The smallest of the kept entries is on top.
+type Heap = BinaryHeap<Reverse<(u64, NodeId)>>;
+
+/// The `n` biggest shown entries that `wanted` accepts, biggest first.
+fn biggest_where(tree: &Tree, n: usize, show_hidden: bool, wanted: impl Fn(NodeId, &Node) -> bool + Sync) -> Vec<NodeId> {
+    if tree.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    let range = |start: usize, end: usize| {
+        let mut heap = Heap::with_capacity(n + 1);
+        for id in start as NodeId..end as NodeId {
+            let node = tree.node(id);
+            if !show_hidden && node.hidden {
+                continue;
+            }
+            // Too small for a full heap: skipped before the costly name and folder checks.
+            if heap.len() == n && heap.peek().is_some_and(|Reverse((s, _))| node.size <= *s) {
+                continue;
+            }
+            if !wanted(id, &node) || !shown(tree, id, show_hidden) {
+                continue;
+            }
+            if heap.len() == n {
+                heap.pop();
+            }
+            heap.push(Reverse((node.size, id)));
+        }
+        heap
+    };
     let len = tree.len();
     let heap = if len < 16_384 {
-        search_range(tree, 0, len, &needle, n, show_hidden)
+        range(0, len)
     } else {
         const CHUNK: usize = 32_768;
-        let chunks = len.div_ceil(CHUNK);
-        let parts: Vec<BinaryHeap<Reverse<(u64, NodeId)>>> = (0..chunks)
-            .into_par_iter()
-            .map(|c| {
-                let start = c * CHUNK;
-                let end = (start + CHUNK).min(len);
-                search_range(tree, start, end, &needle, n, show_hidden)
-            })
-            .collect();
+        let parts: Vec<Heap> =
+            (0..len.div_ceil(CHUNK)).into_par_iter().map(|c| range(c * CHUNK, ((c + 1) * CHUNK).min(len))).collect();
         merge_heaps(parts, n)
     };
-    finish_heap(heap)
+    let mut out: Vec<(u64, NodeId)> = heap.into_iter().map(|Reverse(e)| e).collect();
+    out.sort_unstable_by(|a, b| b.cmp(a));
+    out.into_iter().map(|(_, id)| id).collect()
 }
 
-fn search_range(
-    tree: &Tree,
-    start: usize,
-    end: usize,
-    needle: &[u8],
-    n: usize,
-    show_hidden: bool,
-) -> BinaryHeap<Reverse<(u64, NodeId)>> {
-    let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(n + 1);
-    for id in start as NodeId..end as NodeId {
-        let node = tree.node(id);
-        if node.parent == NO_PARENT || (!show_hidden && node.hidden) {
-            continue;
-        }
-        if heap.len() == n && heap.peek().is_some_and(|Reverse((s, _))| node.size <= *s) {
-            continue;
-        }
-        if !tree.with_name(id, |nm| contains_ci(nm.as_bytes(), needle)) || !shown(tree, id, show_hidden) {
-            continue;
-        }
-        if heap.len() == n {
-            heap.pop();
-        }
-        heap.push(Reverse((node.size, id)));
-    }
-    heap
-}
-
-fn merge_heaps(parts: Vec<BinaryHeap<Reverse<(u64, NodeId)>>>, n: usize) -> BinaryHeap<Reverse<(u64, NodeId)>> {
-    let mut heap: BinaryHeap<Reverse<(u64, NodeId)>> = BinaryHeap::with_capacity(n + 1);
+fn merge_heaps(parts: Vec<Heap>, n: usize) -> Heap {
+    let mut heap = Heap::with_capacity(n + 1);
     for part in parts {
         for Reverse((size, id)) in part {
             if heap.len() == n {
@@ -141,12 +96,6 @@ fn merge_heaps(parts: Vec<BinaryHeap<Reverse<(u64, NodeId)>>>, n: usize) -> Bina
         }
     }
     heap
-}
-
-fn finish_heap(heap: BinaryHeap<Reverse<(u64, NodeId)>>) -> Vec<NodeId> {
-    let mut out: Vec<(u64, NodeId)> = heap.into_iter().map(|Reverse(e)| e).collect();
-    out.sort_unstable_by(|a, b| b.cmp(a));
-    out.into_iter().map(|(_, id)| id).collect()
 }
 
 /// `hay` contains `needle` (already lowercase), ignoring ASCII case.
@@ -200,7 +149,7 @@ pub fn item(tree: &Tree, kinds: &[u8], id: NodeId) -> FileItem {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rows::tests::sample;
+    use crate::rows::tests::{entry, sample};
 
     #[test]
     fn biggest_files_are_files_biggest_first() {
@@ -234,15 +183,7 @@ mod tests {
 
     #[test]
     fn hidden_files_and_hidden_folder_contents_stay_out_when_hidden_off() {
-        use lostbyte_core::tree::RawEntry;
-        let e = |name: &str, parent, size, is_dir, hidden| RawEntry {
-            name: name.into(),
-            parent,
-            size,
-            is_dir,
-            hidden,
-            modified: 0,
-        };
+        let e = entry;
         let t = Tree::build(
             vec![
                 e("C:\\", NO_PARENT, 0, true, false),      // 0
