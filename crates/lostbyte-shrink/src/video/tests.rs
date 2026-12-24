@@ -258,3 +258,22 @@ fn real_ffmpeg_skips_tiny_clip() {
     let r = VideoShrinker::default().shrink(&input, &crate::temp_output_for(&input));
     assert!(matches!(r, Err(Skip::NotWorthIt(ref m)) if m.contains("short")), "{r:?}");
 }
+
+/// MKV rounds frame times, which must not pair frames with their neighbours.
+#[test]
+fn the_same_video_in_mkv_scores_as_the_same() {
+    let Some(tools) = ffmpeg_with(&["aac"]) else {
+        eprintln!("skipped: ffmpeg not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mp4 = dir.path().join("clip.mp4");
+    make_clip(&tools, &mp4);
+    let mkv = dir.path().join("clip.mkv");
+    let copied = Command::new(&tools.ffmpeg).args(["-v", "error", "-noautorotate", "-i"]).arg(&mp4).args(["-map", "0:v", "-c", "copy"]).arg(&mkv).status().unwrap();
+    assert!(copied.success());
+    let never = std::sync::atomic::AtomicBool::new(false);
+    for (a, b) in [(&mp4, &mkv), (&mkv, &mp4)] {
+        assert_eq!(quality::psnr_cancel(&tools.ffmpeg, a, b, 640, 360, 0, &never), Ok(f64::INFINITY));
+    }
+}

@@ -3,7 +3,7 @@
 
 import { ScrollView, ListView, LineEdit } from "std-widgets.slint";
 import { Theme, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
-import { Check, LinkButton, Tag, Divider, PageHeader, CardTitle, EmptyHero, SkeletonRows, Icons24, Pills } from "widgets.slint";
+import { Check, LinkButton, Tag, Divider, PageHeader, CardTitle, EmptyHero, SkeletonRows, Icons24, IconButton, Pills } from "widgets.slint";
 import { Slider, Toggle, Prefs } from "settings.slint";
 import { RowFill, RowTouch, ListKeys, ListScroll } from "lists.slint";
 
@@ -55,6 +55,30 @@ export struct ShrinkFile {
     checked: bool,
     // Highlighted by the list selection.
     selected: bool,
+    // "Phone", "Game"...: what kind of video it is; empty for other files.
+    kind: string,
+    // Has settings of its own.
+    custom: bool,
+}
+
+// The selected videos and their settings; an index of -1 means they differ.
+export struct OwnVideo {
+    // "clip.mp4" or "3 videos"; empty when none is selected.
+    title: string,
+    detail: string,
+    kind: int,
+    kind-detected: bool,
+    codec: int,
+    // 0 fast, 1 slow
+    speed: int,
+    // 0 near lossless, 1 smaller, 2 manual
+    quality: int,
+    crf: int,
+    // 0 keep, 1 lower
+    lower-fps: int,
+    // Some of them have a frame rate worth lowering.
+    high-fps: bool,
+    custom: bool,
 }
 
 // One file of the running queue, for the progress view's list.
@@ -209,7 +233,25 @@ export global ShrinkState {
     in property <bool> tight-disk;
     in property <string> exclude-text;
     in property <bool> options-locked;
-    // 0 = minimum saving, 1 = video quality check
+    // 0 near lossless, 1 smaller
+    in property <int> video-quality;
+    in property <bool> lower-fps;
+    callback lower-fps-toggled();
+
+    // ---- Settings of the selected videos ----
+    in property <OwnVideo> own;
+    in property <[string]> own-codecs;
+    callback own-kind-chosen(int);
+    callback own-codec-chosen(int);
+    callback own-speed-chosen(int);
+    callback own-quality-chosen(int);
+    callback own-crf-edited(int);
+    callback own-lower-fps-chosen(int);
+    callback own-reset();
+    callback file-settings(int);
+    callback file-delete(int);
+
+    // 0 = minimum saving, 1 = video quality check, 2 = video quality
     callback option-chosen(int, int);
     callback tight-toggled();
     callback exclude-edited(string);
@@ -366,6 +408,13 @@ component CodecOptionCard inherits Rectangle {
     }
 }
 
+component RowIcon inherits IconButton {
+    width: 26px;
+    height: 26px;
+    icon-size: 14px;
+    tint: Theme.text-muted;
+}
+
 component FileRow inherits Rectangle {
     in property <ShrinkFile> file;
     in property <int> index;
@@ -426,6 +475,14 @@ component FileRow inherits Rectangle {
                     horizontal-stretch: 1;
                     min-width: 0px;
                 }
+                if root.file.kind != "": Text {
+                    text: root.file.custom ? root.file.kind + " · own settings" : root.file.kind;
+                    color: root.file.custom ? Theme.accent : Theme.text-soft;
+                    font-size: Theme.font-small + 1px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
                 Text {
                     text: root.file.meta;
                     color: Theme.text-muted;
@@ -470,6 +527,23 @@ component FileRow inherits Rectangle {
             font-weight: 600;
             horizontal-alignment: right;
             vertical-alignment: center;
+        }
+        if root.enabled && root.file.kind != "": VerticalLayout {
+            alignment: center;
+            RowIcon {
+                commands: Icons24.tune;
+                label: "Settings of " + root.file.name;
+                tint: root.file.custom ? Theme.accent : Theme.text-muted;
+                clicked => { ShrinkState.file-settings(root.index); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            RowIcon {
+                commands: Icons24.sweep;
+                label: "Delete " + root.file.name;
+                clicked => { ShrinkState.file-delete(root.index); }
+            }
         }
     }
 }
@@ -523,7 +597,7 @@ component ExpandedFilesDrawer inherits VerticalLayout {
     }
 }
 
-// Iteration 3: Videos top billing with 3 side-by-side Codec Cards (zero dropdowns).
+// Videos top billing with 3 side-by-side Codec Cards.
 component VideoHeroCard inherits Card {
     clip: true;
     VerticalLayout {
@@ -581,7 +655,7 @@ component VideoHeroCard inherits Card {
                     }
                 }
                 Text {
-                    text: ShrinkState.video-note != "" ? ShrinkState.video-note : "Pick a codec and speed directly — zero dropdown menus.";
+                    text: ShrinkState.video-note != "" ? ShrinkState.video-note : "Each video gets settings for its type, found by testing short samples of it. Select videos below to change theirs.";
                     font-size: Theme.font-small;
                     color: ShrinkState.video-note != "" ? Theme.warn : Theme.text-muted;
                     wrap: word-wrap;
@@ -846,7 +920,130 @@ component PlanActionCard inherits Card {
     }
 }
 
-// Bottom-right card in Iteration 3: Options + optional Expert Mode tuning section.
+// One setting of a few options, with its title above.
+component Choice inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    in property <[string]> options;
+    in property <int> selected;
+    in property <bool> enabled: true;
+    callback chosen(int);
+    spacing: 6px;
+    HorizontalLayout {
+        Text { text: root.title; font-size: Theme.font-small; color: Theme.text; horizontal-stretch: 1; }
+        Text { text: root.note; font-size: Theme.font-small; color: Theme.text-muted; }
+    }
+    Pills {
+        stretch: true;
+        options: root.options;
+        selected: root.selected;
+        label: root.title;
+        enabled: root.enabled;
+        chosen(i) => { root.chosen(i); }
+    }
+}
+
+// Settings of the videos selected in the list, over the page's options.
+component OwnVideoCard inherits Card {
+    clip: true;
+    VerticalLayout {
+        padding: 22px;
+        spacing: 14px;
+        VerticalLayout {
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 8px;
+                CardTitle { horizontal-stretch: 1; title: "Video settings"; }
+                if ShrinkState.own.custom: VerticalLayout {
+                    alignment: center;
+                    LinkButton {
+                        text: "Reset";
+                        font-size: Theme.font-small;
+                        clicked => { ShrinkState.own-reset(); }
+                    }
+                }
+            }
+            Text { text: ShrinkState.own.title; color: Theme.text; font-weight: 600; overflow: elide; }
+            Text { text: ShrinkState.own.detail; color: Theme.text-muted; font-size: Theme.font-small; overflow: elide; }
+        }
+        VerticalLayout {
+            spacing: 6px;
+            Choice {
+                title: "Type";
+                note: ShrinkState.own.kind-detected ? "Detected" : "";
+                options: ["Phone", "Screen", "Game", "Film"];
+                selected: ShrinkState.own.kind < 4 ? ShrinkState.own.kind : -1;
+                chosen(i) => { ShrinkState.own-kind-chosen(i); }
+            }
+            Pills {
+                stretch: true;
+                options: ["Animation", "HDR", "General"];
+                selected: ShrinkState.own.kind < 4 ? -1 : ShrinkState.own.kind - 4;
+                label: "Type";
+                chosen(i) => { ShrinkState.own-kind-chosen(i + 4); }
+            }
+        }
+        Choice {
+            title: "Codec";
+            options: ShrinkState.own-codecs;
+            selected: ShrinkState.own.codec;
+            chosen(i) => { ShrinkState.own-codec-chosen(i); }
+        }
+        Choice {
+            title: "Speed";
+            options: ["Fast", "Slow, smaller"];
+            selected: ShrinkState.own.speed;
+            chosen(i) => { ShrinkState.own-speed-chosen(i); }
+        }
+        Choice {
+            title: "Quality";
+            note: ShrinkState.own.quality == 2 ? "CRF " + ShrinkState.own.crf : "";
+            options: ["Near lossless", "Smaller", "Manual"];
+            selected: ShrinkState.own.quality;
+            chosen(i) => { ShrinkState.own-quality-chosen(i); }
+        }
+        if ShrinkState.own.quality == 2: Slider {
+            minimum: 18;
+            maximum: 40;
+            step: 1;
+            accessible-name: "Video quality CRF, lower is sharper";
+            value: ShrinkState.own.crf;
+            edited(v) => { ShrinkState.own-crf-edited(round(v)); }
+        }
+        if ShrinkState.own.high-fps: Choice {
+            title: "Frame rate";
+            options: ["Keep", "About 30 fps"];
+            selected: ShrinkState.own.lower-fps;
+            chosen(i) => { ShrinkState.own-lower-fps-chosen(i); }
+        }
+    }
+}
+
+// A setting that is on or off, with a line that explains it.
+component Switch inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> note;
+    in property <bool> checked;
+    callback toggled();
+    spacing: 12px;
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 2px;
+        Text { text: root.title; font-size: Theme.font-small + 1px; color: Theme.text; }
+        Text { text: root.note; font-size: Theme.font-small; color: Theme.text-muted; wrap: word-wrap; }
+    }
+    VerticalLayout {
+        alignment: center;
+        Toggle {
+            checked: root.checked;
+            enabled: !ShrinkState.options-locked;
+            accessible-name: root.title;
+            toggled => { root.toggled(); }
+        }
+    }
+}
+
+// Bottom-right card: Options + optional Expert Mode tuning section.
 component RightOptionsCard inherits Card {
     clip: true;
     VerticalLayout {
@@ -931,6 +1128,21 @@ component RightOptionsCard inherits Card {
             Divider { }
         }
 
+        if !Prefs.shrink-expert: Choice {
+            title: "Video quality";
+            options: ["Near lossless", "Smaller"];
+            selected: ShrinkState.video-quality;
+            enabled: !ShrinkState.options-locked;
+            chosen(i) => { ShrinkState.option-chosen(2, i); }
+        }
+
+        Switch {
+            title: "Lower high frame rates";
+            note: "60 fps becomes 30: smaller, but motion is less smooth";
+            checked: ShrinkState.lower-fps;
+            toggled => { ShrinkState.lower-fps-toggled(); }
+        }
+
         VerticalLayout {
             spacing: 6px;
             Text { text: "Minimum saving"; font-size: Theme.font-small; color: Theme.text; }
@@ -989,23 +1201,11 @@ component RightOptionsCard inherits Card {
             }
         }
 
-        HorizontalLayout {
-            spacing: 12px;
-            VerticalLayout {
-                horizontal-stretch: 1;
-                spacing: 2px;
-                Text { text: "Tight-disk mode"; font-size: Theme.font-small + 1px; color: Theme.text; }
-                Text { text: "Skip Recycle Bin for lossless originals"; font-size: Theme.font-small; color: Theme.text-muted; wrap: word-wrap; }
-            }
-            VerticalLayout {
-                alignment: center;
-                Toggle {
-                    checked: ShrinkState.tight-disk;
-                    enabled: !ShrinkState.options-locked;
-                    accessible-name: "Tight-disk mode";
-                    toggled => { ShrinkState.tight-toggled(); }
-                }
-            }
+        Switch {
+            title: "Tight-disk mode";
+            note: "Skip Recycle Bin for lossless originals";
+            checked: ShrinkState.tight-disk;
+            toggled => { ShrinkState.tight-toggled(); }
         }
 
         VerticalLayout {
@@ -2008,6 +2208,8 @@ export component ShrinkPage inherits Rectangle {
                             VerticalLayout {
                                 alignment: start;
                                 padding-bottom: 4px;
+                                spacing: 16px;
+                                if ShrinkState.own.title != "": OwnVideoCard { }
                                 RightOptionsCard { }
                             }
                         }

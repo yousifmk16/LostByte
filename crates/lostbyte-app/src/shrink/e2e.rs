@@ -12,7 +12,6 @@ use std::time::Instant;
 use lostbyte_shrink::journal::{Journal, Record};
 use lostbyte_shrink::pipeline::{FolderRecycler, backup_path_for};
 use lostbyte_shrink::queue::{CpuLimit, JobState, Queue, confirm_all, history, recover_on_startup, undo};
-use lostbyte_shrink::video::Preset;
 
 use super::jobs;
 use super::options::Options;
@@ -71,11 +70,11 @@ fn demo_folder_end_to_end() {
     let opts = Options::default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let tree = scan(&work);
-    let groups = plan::estimate(plan::collect(&tree, &lostbyte_core::classify::label_tree(&tree, &lostbyte_core::classify::Context::this_pc()), &opts), &caps, &opts, Preset::KeepQuality, None, false);
+    let groups = plan::estimate(plan::collect(&tree, &lostbyte_core::classify::label_tree(&tree, &lostbyte_core::classify::Context::this_pc()), &opts), &caps, &opts, opts.video(false), false);
     for g in &groups {
         println!("plan {:?}: {} files, {} -> {} bytes, {} already small", g.kind, g.items.len(), g.size(), g.after(), g.already_small);
     }
-    let jobs_list = plan::queue(&groups);
+    let jobs_list = plan::queue(&groups, opts.video(false));
     assert!(!jobs_list.is_empty(), "the demo has PNG/JPEG to shrink");
 
     let mut qopts = jobs::options(&opts, CpuLimit::default(), None);
@@ -83,7 +82,7 @@ fn demo_folder_end_to_end() {
     qopts.recycler = bin.clone();
     let run = |qopts: lostbyte_shrink::queue::QueueOptions| {
         let t = Instant::now();
-        let q = Queue::start(jobs::planned(&jobs_list, Preset::KeepQuality, None, &opts), qopts).unwrap();
+        let q = Queue::start(jobs::planned(&jobs_list, &opts), qopts).unwrap();
         q.pause();
         std::thread::sleep(std::time::Duration::from_millis(50));
         assert!(q.snapshot().paused);
@@ -148,12 +147,14 @@ fn matrix() {
     let (mode, cpu) = (n("E2E_MODE", 1), n("E2E_CPU", 100) as u8);
     let speed = n("E2E_SPEED", 0);
     let mut opts = Options { jpeg: n("E2E_JPEG", 0), png: n("E2E_PNG", 0), min_saving: n("E2E_MIN", 2), ..Options::default() };
-    let expert = (speed > 0).then(|| {
+    opts.video_mode = mode;
+    opts.lower_fps = n("E2E_FPS", 0) == 1;
+    if speed > 0 {
         opts.expert_speed = speed as u32;
         opts.expert_crf = n("E2E_CRF", 28) as u32;
         opts.expert_audio = 1;
-        opts.expert_video(true).unwrap()
-    });
+    }
+    let page = opts.video(speed > 0);
     let pristine = files(&work);
     let side = work.with_extension("e2e");
     fs::create_dir_all(&side).unwrap();
@@ -161,21 +162,21 @@ fn matrix() {
     let bin = Arc::new(FolderRecycler::new(side.join("bin")).unwrap());
     let caps = Capabilities::detect();
     println!("caps {caps:?}");
-    let preset = plan::video_preset(mode);
-    let mut groups = plan::estimate(plan::collect_paths(std::slice::from_ref(&work), &opts), &caps, &opts, preset, expert, true);
+    let mut groups = plan::estimate(plan::collect_paths(std::slice::from_ref(&work), &opts), &caps, &opts, page, true);
     for g in &mut groups {
         println!("group {:?} selected={} unavailable={:?} already_small={}", g.kind, g.selected, g.unavailable, g.already_small);
         for i in &mut g.items {
-            println!("  item {} {} -> {} ticked={} {:?}", i.rel, i.size, i.after, i.selected, i.warnings());
+            let kind = i.settings(page).tuning.kind;
+            println!("  item {} {} -> {} {kind:?} ticked={} {:?}", i.rel, i.size, i.after, i.selected, i.warnings());
             i.selected = true;
         }
     }
-    let list = plan::queue(&groups);
+    let list = plan::queue(&groups, page);
     let mut qopts = jobs::options(&opts, CpuLimit::new(cpu), None);
     qopts.journal_path = journal.clone();
     qopts.recycler = bin.clone();
     let t = Instant::now();
-    let q = Queue::start(jobs::planned(&list, preset, expert, &opts), qopts).unwrap();
+    let q = Queue::start(jobs::planned(&list, &opts), qopts).unwrap();
     let limit = std::time::Duration::from_secs(n("E2E_SECS", 240) as u64);
     let mut next = 0;
     while !q.snapshot().finished && t.elapsed() < limit {

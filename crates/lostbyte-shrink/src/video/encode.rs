@@ -529,6 +529,12 @@ fn test_encode(ffmpeg: &Path, encoder: &str, pix_fmt: &str, extra: &[&str]) -> b
     run_capture(ffmpeg, &args).is_ok_and(|c| c.success)
 }
 
+/// Whether NVENC AV1 takes `-tune uhq` here (needs a recent driver and ffmpeg).
+pub fn nv_uhq_works(ffmpeg: &Path) -> bool {
+    let (hw, codec) = (HwEncoder::Nvenc, VideoCodec::Av1);
+    test_encode(ffmpeg, hw.encoder(codec), hw.pix_fmt(codec, true), hw.quality_args(codec, false, true))
+}
+
 /// The first GPU encoder for `codec` that is both in `encoders` (from [`list_encoders`]) and
 /// works on this machine: a build lists h264_nvenc even without an NVIDIA GPU, so each one
 /// is tried on a tiny clip, all at once.
@@ -537,7 +543,7 @@ pub fn detect_hw(ffmpeg: &Path, encoders: &[String], codec: VideoCodec) -> Optio
     std::thread::scope(|s| {
         let tests: Vec<_> = listed
             .map(|hw| s.spawn(move || {
-                test_encode(ffmpeg, hw.encoder(codec), hw.pix_fmt(codec, false), hw.quality_args(codec, false)).then_some(hw)
+                test_encode(ffmpeg, hw.encoder(codec), hw.pix_fmt(codec, false), hw.quality_args(codec, false, false)).then_some(hw)
             }))
             .collect();
         tests.into_iter().find_map(|t| t.join().ok().flatten())

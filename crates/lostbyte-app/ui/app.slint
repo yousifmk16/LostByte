@@ -2124,11 +2124,12 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if TempFilesState.confirm-open: ConfirmDialog {
+            if PreviewState.open: PreviewOverlay {
                 width: parent.width;
                 height: parent.height;
             }
-            if PreviewState.open: PreviewOverlay {
+            // Over the preview, which can ask to delete its file.
+            if TempFilesState.confirm-open: ConfirmDialog {
                 width: parent.width;
                 height: parent.height;
             }

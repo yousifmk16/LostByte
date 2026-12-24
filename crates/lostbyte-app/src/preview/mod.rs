@@ -142,6 +142,18 @@ pub fn connect(ui: &AppWindow) {
             }
         }
     });
+    p.on_delete_file(|| {
+        let Some(path) = current() else { return };
+        if crate::shrink_view::is_queued(&path) {
+            with_ui(|_, p| p.set_note("This file is being shrunk or waits for it. Leave it out of the run first.".into()));
+            return;
+        }
+        // Nothing here may hold the file open while it is moved.
+        pause();
+        #[cfg(windows)]
+        pdf::clear();
+        crate::analyze_lists::recycle_files(&[path]);
+    });
     p.on_open_folder(|| {
         if let Some(path) = current() {
             crate::temp_files_view::open_folder(&path);
@@ -177,6 +189,25 @@ pub fn open(files: Vec<PathBuf>, at: usize) {
     show_current(0);
 }
 
+/// Something was deleted at `paths`: the preview goes on to the next file, or closes after the
+/// last. `error`: why it could not be deleted.
+pub fn on_deleted(paths: &[PathBuf], error: Option<&str>) {
+    let Some(path) = current().filter(|p| paths.iter().any(|d| p.starts_with(d))) else { return };
+    if !lostbyte_core::deleted::is_gone(&path) {
+        return with_ui(|_, p| p.set_note(error.unwrap_or_default().into()));
+    }
+    let left = with(|s| {
+        s.items.remove(s.at);
+        s.at = s.at.min(s.items.len().saturating_sub(1));
+        s.items.len()
+    });
+    if left == 0 {
+        close();
+    } else {
+        show_current(0);
+    }
+}
+
 fn stop_video(s: &mut State) {
     if let Some(v) = s.video.take() {
         v.stop.store(true, Ordering::Relaxed);
@@ -186,6 +217,7 @@ fn stop_video(s: &mut State) {
 fn close() {
     with(|s| {
         s.serial += 1;
+        s.items.clear();
         stop_video(s);
     });
     #[cfg(windows)]

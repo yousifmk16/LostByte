@@ -607,6 +607,12 @@ fn estimate(serial: u64, cancel: Arc<AtomicBool>, files: Vec<(PathBuf, u64, crat
     });
 }
 
+/// Selects only row `row` of list `id` and runs `what` on it (a button on the row).
+pub fn act_on(id: i32, row: i32, what: &str) {
+    change(id, |s, keys| s.click(keys, row.max(0) as usize));
+    act(id, what);
+}
+
 /// Runs a menu action on list `id`'s selection (the action bar's buttons with several rows).
 pub fn act(id: i32, what: &str) {
     let items = selection(id);

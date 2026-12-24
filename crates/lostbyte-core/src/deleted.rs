@@ -56,7 +56,7 @@ struct Wanted {
 }
 
 /// The nodes of `tree` that `paths` name. A path under several scanned places has a node in each.
-fn locate(tree: &Tree, paths: &[PathBuf]) -> Vec<NodeId> {
+pub fn locate(tree: &Tree, paths: &[PathBuf]) -> Vec<NodeId> {
     let mut found = Vec::new();
     if tree.is_empty() {
         return found;
@@ -95,7 +95,8 @@ fn locate(tree: &Tree, paths: &[PathBuf]) -> Vec<NodeId> {
     found
 }
 
-fn is_gone(path: &Path) -> bool {
+/// Nothing is at `path` any more (and not just unreadable).
+pub fn is_gone(path: &Path) -> bool {
     matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound) && !is_listed(path)
 }
 
