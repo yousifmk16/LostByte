@@ -159,6 +159,9 @@ const OUTPUT: [&str; 14] = [
     "", ".d", ".exe", ".pdb", ".dll", ".dll.lib", ".dll.exp", ".lib", ".rlib", ".rmeta", ".so", ".dylib", ".a", ".wasm",
 ];
 
+/// Files Cargo locks while it builds a profile.
+const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
+
 impl Split {
     /// Lists `dir` with whether each entry is a real folder.
     fn entries(&mut self, dir: &Path) -> Vec<(PathBuf, String, bool)> {
@@ -183,9 +186,10 @@ impl Split {
             let has = |f: &str| path.join(f).exists();
             match (is_dir, name.as_str()) {
                 (false, ".rustc_info.json" | "cachedir.tag") => self.markers.push(path),
-                (true, "doc" | "package" | "tmp") => self.output.push(path),
+                (false, ".rustdoc_fingerprint.json" | ".future-incompat-report.json") => self.output.push(path),
+                (true, "doc" | "package" | "tmp" | "cargo-timings") => self.output.push(path),
                 (true, "debug" | "release") => self.profile(&path),
-                (true, _) if has(".cargo-lock") || has(".fingerprint") => self.profile(&path),
+                (true, _) if has(".fingerprint") || LOCKS.iter().any(|f| has(f)) => self.profile(&path),
                 (true, _) if has("CACHEDIR.TAG") => self.target(&path),
                 _ => self.kept += 1,
             }
@@ -209,7 +213,8 @@ impl Split {
                 })
             };
             match (is_dir, name.as_str()) {
-                (true, ".fingerprint") | (false, ".cargo-lock") => self.markers.push(path),
+                (true, ".fingerprint") => self.markers.push(path),
+                (false, n) if LOCKS.contains(&n) => self.markers.push(path),
                 (true, "deps" | "build" | "examples" | "incremental") => self.output.push(path),
                 (false, _) if made() => self.output.push(path),
                 _ => self.kept += 1,
@@ -427,6 +432,33 @@ mod tests {
         }
     }
 
+    /// Runs the Cargo that builds this test, so files that a newer one adds are noticed.
+    #[test]
+    fn everything_cargo_makes_goes() {
+        let d = tempfile::tempdir().unwrap();
+        fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"my-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+        fs::create_dir(d.path().join("src")).unwrap();
+        fs::write(d.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        let t = d.path().join("target");
+        for args in [&["build", "--timings"][..], &["build", "--release"], &["doc"]] {
+            let out = std::process::Command::new(env!("CARGO"))
+                .args(args)
+                .args(["--offline", "--target-dir"])
+                .arg(&t)
+                .current_dir(d.path())
+                .env_remove("CARGO_BUILD_TARGET")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        let mine = put(t.join("debug/my-probe.json"));
+        let r = run(&t).unwrap();
+        assert_eq!((r.kept, r.in_use), (1, 0));
+        assert!(mine.exists() && !t.join("release").exists() && !t.join("doc").exists());
+        assert_eq!(fs::read_dir(t.join("debug")).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&t).unwrap().count(), 1);
+    }
+
     #[test]
     fn keeps_what_programs_left_next_to_them() {
         let d = tempfile::tempdir().unwrap();
@@ -436,7 +468,7 @@ mod tests {
         for profile in ["debug", "x86_64-pc-windows-msvc/release"] {
             let p = t.join(profile);
             let made = [
-                ".cargo-lock", ".fingerprint/a", "deps/my_app.exe", "build/x/out", "incremental/x", "examples/demo.exe",
+                ".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock", ".fingerprint/a", "deps/my_app.exe", "build/x/out", "incremental/x", "examples/demo.exe",
                 "my-app.d", "my-app.exe", "my_app.pdb", "my-tool", "my-tool.d", "libcore_part.d", "libcore_part.rlib",
                 "plug.d", "plug.dll", "plug.dll.lib",
             ];

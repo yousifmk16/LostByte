@@ -766,7 +766,7 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
                 format!("Delete {} and temporary files?", plural(builds.len(), "build folder", "build folders"))
             };
             let mut body = format!(
-                "LostByte deletes up to {} for good. Nothing goes to the Recycle Bin and this cannot be undone. That includes files of your own inside packages or Cargo's folders, like deps and doc. The projects need to build or install again before they run; files in use are skipped.",
+                "LostByte deletes up to {} for good. Nothing goes to the Recycle Bin and this cannot be undone. That includes files of your own inside packages or Cargo's folders, like deps and doc; files your programs left next to them are kept. The projects need to build or install again before they run; files in use are skipped.",
                 format::bytes(bytes)
             );
             if !rows.is_empty() {
