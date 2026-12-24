@@ -31,8 +31,6 @@ use crate::{AppWindow, Prefs, TempFilesState, TempPlace};
 /// Index of this page in the window's tabs.
 pub const PAGE: i32 = 2;
 
-const RESCAN_HINT: &str = "Rescan on Analyze to update sizes on the other tabs.";
-
 /// An item the Analyze page asked to move to the Recycle Bin.
 #[derive(Debug, Clone)]
 struct TrashItem {
@@ -345,14 +343,25 @@ impl Ctl {
 /// A scan finished (or was cleared with `None`): look for build folders in it on a thread.
 pub fn on_tree(ui: &AppWindow, tree: Option<Arc<lostbyte_core::tree::Tree>>) {
     let tree = tree.filter(|t| !t.is_empty());
-    let generation = with_ctl(|c| {
+    with_ctl(|c| {
         c.builds_generation += 1;
         c.builds.clear();
         c.builds_from = if tree.is_some() { BuildsFrom::Looking } else { BuildsFrom::NoScan };
-        c.builds_generation
     });
     refresh_places(ui);
-    let Some(tree) = tree else { return };
+    if let Some(tree) = tree {
+        find_builds(tree);
+    }
+}
+
+/// Deleted items left the scan: lists its build folders again, the ticked ones still ticked.
+pub fn tree_changed(_ui: &AppWindow, tree: Arc<lostbyte_core::tree::Tree>) {
+    with_ctl(|c| c.builds_generation += 1);
+    find_builds(tree);
+}
+
+fn find_builds(tree: Arc<lostbyte_core::tree::Tree>) {
+    let generation = with_ctl(|c| c.builds_generation);
     let spawned = std::thread::Builder::new().name("build-folders".into()).spawn(move || {
         let mut found = builds::find(&tree);
         // The scan may be older than the disk.
@@ -360,7 +369,8 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<lostbyte_core::tree::Tree>>) {
         let _ = slint::invoke_from_event_loop(move || {
             with_ctl(|c| {
                 if c.builds_generation == generation {
-                    c.builds = found.into_iter().map(|found| BuildRow { found, ticked: false }).collect();
+                    let ticked: Vec<PathBuf> = c.ticked_builds().map(|b| b.path.clone()).collect();
+                    c.builds = found.into_iter().map(|found| BuildRow { ticked: ticked.contains(&found.path), found }).collect();
                     c.builds_from = BuildsFrom::Scan;
                 }
             });
@@ -479,17 +489,19 @@ pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option
 
 fn op_done(done: Done) {
     let message = done.message.clone();
-    let was_temp = with_ctl(|c| matches!(c.op.as_ref().map(|r| &r.op), Some(Op::CleanTemp { .. })));
+    let (was_temp, paths) = with_ctl(|c| {
+        let op = c.op.as_ref().map(|r| &r.op);
+        (matches!(op, Some(Op::CleanTemp { .. })), op.map(Op::paths).unwrap_or_default())
+    });
     with_ui(|ui| {
         if ui.get_page() == 0 {
-            ui.set_status(format!("{message} {RESCAN_HINT}").into());
+            ui.set_status(message.into());
         }
     });
     update(|c| {
         c.op = None;
         c.builds.retain(|b| !done.gone.contains(&b.found.path));
-        let hint = if done.gone.is_empty() { "" } else { RESCAN_HINT };
-        c.notice = Some((format!("{} {hint}", done.message).trim_end().to_string(), !done.ok));
+        c.notice = Some((done.message, !done.ok));
         if was_temp {
             c.temp_measuring = true;
         }
@@ -498,6 +510,7 @@ fn op_done(done: Done) {
         measure_temp();
         with_ui(|ui| crate::history_view::refresh(&ui));
     }
+    crate::after_delete::changed(paths);
 }
 
 /// Polls progress while an operation runs.

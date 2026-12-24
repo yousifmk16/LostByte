@@ -1,5 +1,8 @@
 slint::include_modules!();
 
+mod after_delete;
+#[cfg(test)]
+mod after_delete_tests;
 mod analyze_actions;
 mod analyze_lists;
 mod deep_scan;
@@ -42,7 +45,7 @@ use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, Vec
 
 use crate::filetype::{Bucket, bucket_for_ext};
 use crate::rows::TreeModel;
-use crate::scan_task::{Outcome, Running};
+use crate::scan_task::{Derived, Outcome, Running};
 use crate::settings::Settings;
 use crate::settings::view::{Env, View};
 
@@ -81,6 +84,14 @@ struct App {
     /// Precomputed visible sizes when the tree contains hidden items.
     visible_sizes: Option<Arc<Vec<u64>>>,
     has_hidden: bool,
+    hidden_bytes: u64,
+    /// Bytes and file count per extension.
+    breakdown: Vec<(String, u64, u64)>,
+    /// Where something was deleted that `tree` may still list, whether that is being looked
+    /// into, and whether the Shrink page's plan may still list it.
+    deleted: Vec<PathBuf>,
+    catching_up: bool,
+    shrink_stale: bool,
     /// While a split handle is dragged the treemap redraws at most this often.
     last_render: Instant,
     last_treemap_size: (u32, u32),
@@ -92,6 +103,71 @@ enum Zoom {
     None,
     In(Frac),
     Out(NodeId),
+}
+
+impl App {
+    fn new(model: Rc<TreeModel>, style: render::Style, motion: f32) -> Shared {
+        Rc::new(RefCell::new(App {
+            model,
+            tree: None,
+            kinds: Rc::default(),
+            labels: Arc::default(),
+            focus: 0,
+            blocks: Vec::new(),
+            last_hover: None,
+            scale: 1.0,
+            running: None,
+            progress_timer: Timer::default(),
+            inbox: Arc::new(Mutex::new(None)),
+            style,
+            motion,
+            zoom_timer: Rc::new(Timer::default()),
+            fresh_timer: Timer::default(),
+            search_timer: Timer::default(),
+            found: Vec::new(),
+            biggest: Vec::new(),
+            biggest_visible: Vec::new(),
+            biggest_all: Vec::new(),
+            biggest_model: Rc::new(VecModel::default()),
+            visible_sizes: None,
+            has_hidden: false,
+            hidden_bytes: 0,
+            breakdown: Vec::new(),
+            deleted: Vec::new(),
+            catching_up: false,
+            shrink_stale: false,
+            last_render: Instant::now(),
+            last_treemap_size: (0, 0),
+            resize_timer: Timer::default(),
+        }))
+    }
+
+    /// Takes `tree` and what was worked out from it in place of the ones on show.
+    fn hold(&mut self, tree: Arc<Tree>, mut d: Derived) {
+        // Release previous scan buffers before storing the new ones to keep peak RAM tight.
+        self.tree = None;
+        self.kinds = Rc::default();
+        self.labels = Arc::default();
+        self.visible_sizes = None;
+        self.blocks.clear();
+        self.blocks.shrink_to_fit();
+
+        d.kinds.shrink_to_fit();
+        self.kinds = Rc::new(d.kinds);
+        d.labels.shrink_to_fit();
+        self.labels = Arc::new(d.labels);
+        self.visible_sizes = d.visible_sizes.map(|mut v| {
+            v.shrink_to_fit();
+            Arc::new(v)
+        });
+        self.hidden_bytes = d.hidden_bytes;
+        self.has_hidden = d.hidden_bytes > 0 || self.visible_sizes.is_some();
+        self.biggest_visible = d.biggest_visible;
+        self.biggest_all = if self.has_hidden { d.biggest_all } else { Vec::new() };
+        self.breakdown = d.breakdown;
+        self.tree = (!tree.is_empty()).then_some(tree);
+        self.last_treemap_size = (0, 0);
+    }
 }
 
 type Shared = Rc<RefCell<App>>;
@@ -264,39 +340,13 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.set_page(1);
     }
 
-    let app: Shared = Rc::new(RefCell::new(App {
-        model,
-        tree: None,
-        kinds: Rc::default(),
-        labels: Arc::default(),
-        focus: 0,
-        blocks: Vec::new(),
-        last_hover: None,
-        scale: 1.0,
-        running: None,
-        progress_timer: Timer::default(),
-        inbox: Arc::new(Mutex::new(None)),
-        style: treemap_style(&prefs),
-        motion: prefs.motion_factor(),
-        zoom_timer: Rc::new(Timer::default()),
-        fresh_timer: Timer::default(),
-        search_timer: Timer::default(),
-        found: Vec::new(),
-        biggest: Vec::new(),
-        biggest_visible: Vec::new(),
-        biggest_all: Vec::new(),
-        biggest_model: Rc::new(VecModel::default()),
-        visible_sizes: None,
-        has_hidden: false,
-        last_render: Instant::now(),
-        last_treemap_size: (0, 0),
-        resize_timer: Timer::default(),
-    }));
+    let app = App::new(model, treemap_style(&prefs), prefs.motion_factor());
 
     ui.set_biggest(ModelRc::from(app.borrow().biggest_model.clone()));
     lists::connect(&ui);
     analyze_lists::register(&ui, &app, app.borrow().biggest_model.clone());
     connect(&ui, &app);
+    after_delete::connect(&ui, &app);
     connect_settings(&ui, &app, &view);
     shrink_view::connect(&ui);
     updater::connect(&ui);
@@ -386,8 +436,14 @@ fn show_hidden(ui: &AppWindow, app: &Shared, show: bool) {
     }
 }
 
-/// Fills the Biggest files list from `tree`, reusing precomputed ids when available.
+/// Fills the Biggest files list from `tree` and forgets what was selected in it.
 fn show_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
+    fill_biggest(app, tree, show_hidden);
+    lists::clear(lists::BIGGEST);
+}
+
+/// Fills the Biggest files list from `tree`, reusing precomputed ids when available.
+fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
     let (cached, kinds) = {
         let a = app.borrow();
         let ids = if show_hidden && a.has_hidden {
@@ -409,7 +465,6 @@ fn show_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
         a.biggest_model.clone()
     };
     model.set_vec(items);
-    lists::clear(lists::BIGGEST);
 }
 
 /// Shows `id` from Biggest files or the search: selects it in the tree (opening its folders),
@@ -475,9 +530,10 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
             shrink_view::on_settings_changed(ui);
         }
     });
-    let (w, v) = (ui.as_weak(), view.clone());
+    let (w, v, a) = (ui.as_weak(), view.clone(), app.clone());
     ui.on_page_changed(move |page| {
         let Some(ui) = w.upgrade() else { return };
+        after_delete::refresh_shrink(&ui, &a);
         if page == temp_files_view::PAGE {
             temp_files_view::page_opened();
         }
@@ -752,9 +808,9 @@ fn connect(ui: &AppWindow, app: &Shared) {
 /// Shows the saved result of the last scan of `path` (if any) through the normal finish path.
 /// Runs the search box's query over the scan and shows the best matches.
 fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
-    let (tree, kinds, show) = {
+    let (tree, show) = {
         let a = app.borrow();
-        (a.tree.clone(), a.kinds.clone(), a.style.show_hidden)
+        (a.tree.clone(), a.style.show_hidden)
     };
     let Some(tree) = tree else { return };
     let ids = finder::search(&tree, text, finder::MATCHES, show);
@@ -765,11 +821,17 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     } else {
         String::new()
     };
-    let items: Vec<FileItem> = ids.iter().map(|&id| finder::item(&tree, &kinds, id)).collect();
-    ui.set_search_results(ModelRc::new(VecModel::from(items)));
+    show_found(ui, app, &tree, &ids);
     ui.set_search_current(0);
     ui.set_search_note(note.into());
     app.borrow_mut().found = ids;
+}
+
+/// Lists `ids` as the search results.
+fn show_found(ui: &AppWindow, app: &Shared, tree: &Tree, ids: &[NodeId]) {
+    let kinds = app.borrow().kinds.clone();
+    let items: Vec<FileItem> = ids.iter().map(|&id| finder::item(tree, &kinds, id)).collect();
+    ui.set_search_results(ModelRc::new(VecModel::from(items)));
 }
 
 fn load_cached(ui: &AppWindow, app: &Shared, path: &str) {
@@ -861,6 +923,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         a.biggest_all.clear();
         a.visible_sizes = None;
         a.has_hidden = false;
+        a.breakdown.clear();
         a.last_treemap_size = (0, 0);
         a.found.clear();
         a.model.set_tree(None, Rc::default(), Arc::default());
@@ -928,7 +991,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
 }
 
 fn finish_scan(ui: &AppWindow, app: &Shared) {
-    let mut outcome = {
+    let outcome = {
         let mut a = app.borrow_mut();
         let Some(outcome) = a.inbox.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             return;
@@ -950,6 +1013,7 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
             return;
         }
     };
+    let derived = outcome.derived;
     let tree = Arc::new(timed.result.tree);
     let root = tree.root();
     let mut status = format!(
@@ -988,64 +1052,22 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     status.push_str(&format!(
         " · memory {} · types {:.0} ms · labels {:.0} ms{}",
         format::bytes(tree.approx_bytes() as u64),
-        outcome.breakdown_ms,
-        outcome.labels_timing.ms,
-        if outcome.labels_timing.from_cache { " (saved)" } else { "" },
+        derived.breakdown_ms,
+        derived.labels_timing.ms,
+        if derived.labels_timing.from_cache { " (saved)" } else { "" },
     ));
     ui.set_status(status.into());
 
-    let scanned = if tree.is_empty() {
-        0
-    } else {
-        tree.node(root).size
-    };
-    let (volume_text, scanned_text, capacity) =
-        volume_summary(&outcome.breakdown, scanned, &tree.path(root));
-    ui.set_volume_text(volume_text.into());
-    ui.set_scanned_text(scanned_text.into());
-    ui.set_capacity(ModelRc::new(VecModel::from(capacity)));
-
-    let (types, kinds) = type_rows(&outcome.breakdown);
-    ui.set_types(ModelRc::new(VecModel::from(types)));
-    ui.set_kinds(ModelRc::new(VecModel::from(kinds)));
-
-    let hidden_bytes = outcome.hidden_bytes;
-    ui.set_hidden_text(if hidden_bytes > 0 { lostbyte_core::format::bytes(hidden_bytes).into() } else { Default::default() });
     {
         let mut a = app.borrow_mut();
-        // Release previous scan buffers before storing the new ones to keep peak RAM tight.
-        a.tree = None;
-        a.kinds = Rc::default();
-        a.labels = Arc::default();
-        a.visible_sizes = None;
-        a.blocks.clear();
-        a.blocks.shrink_to_fit();
-
-        let mut kinds = std::mem::take(&mut outcome.kinds);
-        kinds.shrink_to_fit();
-        a.kinds = Rc::new(kinds);
-
-        let mut labels = std::mem::take(&mut outcome.labels);
-        labels.shrink_to_fit();
-        a.labels = Arc::new(labels);
-
-        a.visible_sizes = outcome.visible_sizes.take().map(|mut v| {
-            v.shrink_to_fit();
-            Arc::new(v)
-        });
-        a.has_hidden = hidden_bytes > 0 || a.visible_sizes.is_some();
-        a.biggest_visible = std::mem::take(&mut outcome.biggest_visible);
-        a.biggest_all = if a.has_hidden {
-            std::mem::take(&mut outcome.biggest_all)
-        } else {
-            Vec::new()
-        };
-        a.model.set_tree(Some(tree.clone()), a.kinds.clone(), a.labels.clone());
-        a.tree = (!tree.is_empty()).then_some(tree);
+        a.hold(tree.clone(), derived);
+        a.model.set_tree(Some(tree), a.kinds.clone(), a.labels.clone());
         a.focus = root;
-        a.last_treemap_size = (0, 0);
+        a.shrink_stale = false;
         ui.set_has_tree(a.tree.is_some());
     }
+    show_volume(ui, app);
+    show_kinds(ui, app);
     let (tree, labels) = {
         let a = app.borrow();
         (a.tree.clone(), Some(a.labels.clone()))
@@ -1061,6 +1083,26 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     set_focus(ui, app, root, false);
     trim_memory();
     demo_select(ui, app);
+    after_delete::catch_up(ui, app);
+}
+
+/// The drive's used and free space, and the bar of what the scan found on it.
+fn show_volume(ui: &AppWindow, app: &Shared) {
+    let a = app.borrow();
+    let (scanned, path) = a.tree.as_ref().map_or_else(Default::default, |t| (t.node(t.root()).size, t.path(t.root())));
+    let (volume_text, scanned_text, capacity) = volume_summary(&a.breakdown, scanned, &path);
+    ui.set_volume_text(volume_text.into());
+    ui.set_scanned_text(scanned_text.into());
+    ui.set_capacity(ModelRc::new(VecModel::from(capacity)));
+}
+
+/// The By kind card and the hidden total.
+fn show_kinds(ui: &AppWindow, app: &Shared) {
+    let a = app.borrow();
+    let (types, kinds) = type_rows(&a.breakdown);
+    ui.set_types(ModelRc::new(VecModel::from(types)));
+    ui.set_kinds(ModelRc::new(VecModel::from(kinds)));
+    ui.set_hidden_text(if a.hidden_bytes > 0 { format::bytes(a.hidden_bytes).into() } else { Default::default() });
 }
 
 /// Asks the Windows heap and OS memory manager to compact freed blocks and trim the working set.

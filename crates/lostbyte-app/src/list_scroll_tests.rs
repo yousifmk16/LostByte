@@ -48,18 +48,26 @@ impl FileList for Rows {
     fn show(&self, _: &Selection<u64>) {}
 }
 
-struct Page {
-    ui: AppWindow,
+pub struct Page {
+    pub ui: AppWindow,
     now: Rc<Cell<u64>>,
 }
 
 impl Page {
-    fn open() -> Page {
+    /// The window, not shown yet.
+    pub fn empty() -> Page {
         let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
         let now = Rc::new(Cell::new(0));
         slint::platform::set_platform(Box::new(TestPlatform { window: window.clone(), now: now.clone() })).unwrap();
         let ui = AppWindow::new().unwrap();
-        lists::connect(&ui);
+        window.set_size(PhysicalSize::new(1200, 800));
+        Page { ui, now }
+    }
+
+    fn open() -> Page {
+        let page = Page::empty();
+        let ui = &page.ui;
+        lists::connect(ui);
         lists::register(HISTORY, Rc::new(Rows));
         let state = ui.global::<HistoryState>();
         state.set_loaded(true);
@@ -67,14 +75,12 @@ impl Page {
         state.set_rows(ModelRc::new(VecModel::from(vec![HistoryRow::default(); ROWS])));
         ui.set_page(3);
         ui.show().unwrap();
-        window.set_size(PhysicalSize::new(1200, 800));
-        let page = Page { ui, now };
         page.wait(2000);
         page
     }
 
     /// Lets timers, animations and change handlers run.
-    fn wait(&self, ms: u64) {
+    pub fn wait(&self, ms: u64) {
         for _ in 0..ms.div_ceil(20) {
             self.now.set(self.now.get() + 20);
             update_timers_and_animations();
@@ -108,26 +114,30 @@ impl Page {
         self.send(WindowEvent::PointerReleased { position: Self::at(y), button: PointerEventButton::Left });
     }
 
-    fn wheel_down(&self, y: f32) {
+    pub fn wheel_down(&self, y: f32) {
         self.send(WindowEvent::PointerScrolled { position: Self::at(y), delta_x: 0.0, delta_y: -240.0 });
         self.wait(1000);
     }
 
     /// Clicks and tells which row was there.
     fn click(&self, y: f32) -> u64 {
+        self.click_in(HISTORY, y)
+    }
+
+    pub fn click_in(&self, list: i32, y: f32) -> u64 {
         self.press(y);
         self.release(y);
         self.wait(1000);
-        let picked = lists::selection(HISTORY);
+        let picked = lists::selection(list);
         assert_eq!(picked.len(), 1, "a click selects one row");
         picked[0].key
     }
 
-    fn hold(&self, key: Key) {
+    pub fn hold(&self, key: Key) {
         self.send(WindowEvent::KeyPressed { text: SharedString::from(key) });
     }
 
-    fn let_go(&self, key: Key) {
+    pub fn let_go(&self, key: Key) {
         self.send(WindowEvent::KeyReleased { text: SharedString::from(key) });
     }
 }

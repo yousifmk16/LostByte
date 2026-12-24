@@ -7,6 +7,7 @@ use std::time::Instant;
 use lostbyte_core::cache;
 use lostbyte_core::classify::Labels;
 use lostbyte_core::classify::store::{self, LabelTiming};
+use lostbyte_core::deleted;
 use lostbyte_core::scan::{self, Progress, ScanError, Source, Timed};
 use lostbyte_core::tree::{NodeId, Tree};
 use rayon::prelude::*;
@@ -14,40 +15,34 @@ use rayon::prelude::*;
 /// Everything the UI needs from one finished scan.
 pub struct Outcome {
     pub result: Result<Timed, ScanError>,
-    /// Bytes and file count per extension, largest first (computed off the UI thread).
-    pub breakdown: Vec<(String, u64, u64)>,
-    /// Main kind of every folder, by node id, for treemap colors (see `filetype::folder_kinds`).
-    pub kinds: Vec<u8>,
-    /// Time spent building the breakdown, for the spike's measurements.
-    pub breakdown_ms: f64,
+    /// What the pages show about its tree (computed off the UI thread).
+    pub derived: Derived,
     /// Where the result came from, for the status bar: "updated from the change journal ...",
     /// "last scan from ...", or why the cache was not used.
     pub note: Option<String>,
     /// Set when this is the saved result of an earlier scan shown at startup.
     pub cached_at: Option<i64>,
+}
+
+/// Totals, colors, labels and lists worked out from a tree.
+pub struct Derived {
+    /// Bytes and file count per extension, largest first.
+    pub breakdown: Vec<(String, u64, u64)>,
+    /// Main kind of every folder, by node id, for treemap colors (see `filetype::folder_kinds`).
+    pub kinds: Vec<u8>,
+    /// Time spent building the breakdown, for the spike's measurements.
+    pub breakdown_ms: f64,
     /// Deep scan labels of the tree (made before the tree is shown, so no delete is ever
     /// offered without them), and how long they took.
     pub labels: Labels,
     pub labels_timing: LabelTiming,
-    /// Total hidden bytes (precomputed off the UI thread).
+    /// Total hidden bytes.
     pub hidden_bytes: u64,
-    /// Precomputed visible sizes per node when the tree contains hidden items.
+    /// Visible sizes per node when the tree contains hidden items.
     pub visible_sizes: Option<Vec<u64>>,
-    /// Precomputed Biggest files lists for hidden off / hidden on.
+    /// Biggest files for hidden off / hidden on.
     pub biggest_visible: Vec<NodeId>,
     pub biggest_all: Vec<NodeId>,
-}
-
-struct Derived {
-    breakdown: Vec<(String, u64, u64)>,
-    kinds: Vec<u8>,
-    breakdown_ms: f64,
-    labels: Labels,
-    labels_timing: LabelTiming,
-    hidden_bytes: u64,
-    visible_sizes: Option<Vec<u64>>,
-    biggest_visible: Vec<NodeId>,
-    biggest_all: Vec<NodeId>,
 }
 
 impl Default for Derived {
@@ -66,14 +61,16 @@ impl Default for Derived {
     }
 }
 
-fn derive(tree: &Tree, path: &std::path::Path) -> Derived {
+/// Works out what the pages show about `tree`, a scan of `path`. The labels are kept in
+/// `cache_dir` for the next time.
+pub fn derive(tree: &Tree, path: &std::path::Path, cache_dir: &std::path::Path) -> Derived {
     let t = Instant::now();
     let ((breakdown, kinds), ((labels, labels_timing), (hidden_bytes, visible_sizes, biggest_visible, biggest_all))) =
         rayon::join(
             || rayon::join(|| tree.extension_breakdown(), || crate::filetype::folder_kinds(tree)),
             || {
                 rayon::join(
-                    || store::label_with_cache(tree, path, &cache::default_dir()),
+                    || store::label_with_cache(tree, path, cache_dir),
                     || {
                         let (hidden_files, hidden_bytes) = tree.hidden_total();
                         let (visible_sizes, (biggest_visible, biggest_all)) = rayon::join(
@@ -149,6 +146,16 @@ fn load_saved(path: &std::path::Path) -> Option<(lostbyte_core::scan::ScanResult
     Some((lostbyte_core::scan::ScanResult { tree, method, skipped }, saved_at, missing))
 }
 
+/// Takes what LostByte deleted since `tree` was saved out of it. A scan that ran while
+/// something was deleted may still list it, so this looks back an hour before the save.
+fn leave_out_deleted(tree: &mut Tree, saved_at: i64, cache_dir: &std::path::Path) {
+    let noted = deleted::noted_since(cache_dir, saved_at - 3600);
+    let gone = if noted.is_empty() { Default::default() } else { deleted::missing(tree, &noted) };
+    if !gone.is_empty() {
+        *tree = tree.without(&gone).0;
+    }
+}
+
 /// A scan that is running.
 pub struct Running {
     pub progress: Arc<Progress>,
@@ -186,23 +193,15 @@ pub fn spawn(
                 }
                 Err(e) => (Err(e), None),
             };
-            let d = match &result {
-                Ok(timed) => derive(&timed.result.tree, &path),
+            let derived = match &result {
+                Ok(timed) => derive(&timed.result.tree, &path, &cache::default_dir()),
                 Err(_) => Derived::default(),
             };
             deliver(Outcome {
                 result,
-                breakdown: d.breakdown,
-                kinds: d.kinds,
-                breakdown_ms: d.breakdown_ms,
+                derived,
                 note,
                 cached_at: None,
-                labels: d.labels,
-                labels_timing: d.labels_timing,
-                hidden_bytes: d.hidden_bytes,
-                visible_sizes: d.visible_sizes,
-                biggest_visible: d.biggest_visible,
-                biggest_all: d.biggest_all,
             });
         })?;
     Ok(Running {
@@ -221,14 +220,15 @@ pub fn spawn_cached(
         .name("lostbyte-cache".into())
         .spawn(move || {
             let path = expand(&path);
-            let Some((result, saved_at, missing)) = load_saved(&path) else {
+            let Some((mut result, saved_at, missing)) = load_saved(&path) else {
                 return;
             };
+            leave_out_deleted(&mut result.tree, saved_at, &cache::default_dir());
             let note = (!missing.is_empty()).then(|| {
                 let names: Vec<String> = missing.iter().map(|p| p.display().to_string()).collect();
                 format!("not in the saved scan yet: {}", names.join(", "))
             });
-            let d = derive(&result.tree, &path);
+            let derived = derive(&result.tree, &path, &cache::default_dir());
             let result = Ok(Timed {
                 result,
                 elapsed: std::time::Duration::ZERO,
@@ -236,17 +236,9 @@ pub fn spawn_cached(
             });
             deliver(Outcome {
                 result,
-                breakdown: d.breakdown,
-                kinds: d.kinds,
-                breakdown_ms: d.breakdown_ms,
+                derived,
                 note,
                 cached_at: Some(saved_at),
-                labels: d.labels,
-                labels_timing: d.labels_timing,
-                hidden_bytes: d.hidden_bytes,
-                visible_sizes: d.visible_sizes,
-                biggest_visible: d.biggest_visible,
-                biggest_all: d.biggest_all,
             });
         })?;
     Ok(())
@@ -303,7 +295,29 @@ mod tests {
         let outcome = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         let timed = outcome.result.unwrap();
         assert_eq!(timed.result.tree.node(timed.result.tree.root()).size, 4100);
-        assert_eq!(outcome.breakdown[0].0, "mp4");
+        assert_eq!(outcome.derived.breakdown[0].0, "mp4");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_saved_scan_does_not_bring_deleted_items_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, cache_dir) = (tmp.path().join("data"), tmp.path().join("cache"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.bin"), vec![0u8; 400]).unwrap();
+        std::fs::write(dir.join("sub").join("b.bin"), vec![0u8; 100]).unwrap();
+        scan::scan_with_cache_in(&dir, &Progress::default(), &cache_dir).unwrap();
+        scan::flush_cache_saves();
+        std::fs::remove_dir_all(dir.join("sub")).unwrap();
+        let size = |noted: bool| {
+            let (mut saved, header) = cache::load_result_in(&cache_dir, &dir).unwrap().unwrap();
+            if noted {
+                deleted::note(&cache_dir, &[dir.join("sub")], cache::now()).unwrap();
+            }
+            leave_out_deleted(&mut saved.tree, header.saved_at, &cache_dir);
+            saved.tree.node(saved.tree.root()).size
+        };
+        assert_eq!(size(false), 500, "the saved scan is as old as it was");
+        assert_eq!(size(true), 400);
     }
 }

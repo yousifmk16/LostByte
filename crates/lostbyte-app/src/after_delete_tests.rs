@@ -1,0 +1,265 @@
+//! After a delete the Analyze page must show what is on disk, without a new scan and without
+//! losing its place: drives the real window over a scan of real (temporary) files.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use lostbyte_core::scan::{Progress, scan};
+use lostbyte_core::tree::NodeId;
+use slint::platform::Key;
+use slint::{ComponentHandle, Model, ModelRc};
+
+use crate::list_scroll_tests::Page;
+use crate::lists::{self, BIGGEST, TREE};
+use crate::rows::TreeModel;
+use crate::scan_task::derive;
+use crate::{App, Shared, after_delete};
+
+const ON_TREE: f32 = 330.0;
+
+struct Scanned {
+    page: Page,
+    app: Shared,
+    tmp: tempfile::TempDir,
+}
+
+/// Three folders: "one" and "two" hold 40 files each, "three" holds a folder.
+fn files(dir: &Path) {
+    for (f, size) in [("one", 4000), ("two", 2000)] {
+        fs::create_dir_all(dir.join(f)).unwrap();
+        for i in 0..40 {
+            fs::write(dir.join(f).join(format!("{f} {i:02}.bin")), vec![0u8; size - i * 10]).unwrap();
+        }
+    }
+    fs::create_dir_all(dir.join("three").join("deep")).unwrap();
+    fs::write(dir.join("three").join("deep").join("last.log"), vec![0u8; 50]).unwrap();
+    fs::write(dir.join("three").join("other.log"), vec![0u8; 40]).unwrap();
+}
+
+impl Scanned {
+    fn open() -> Scanned {
+        let page = Page::empty();
+        let tmp = tempfile::tempdir().unwrap();
+        files(&tmp.path().join("data"));
+        let ui = &page.ui;
+        let model = Rc::new(TreeModel::default());
+        ui.set_rows(ModelRc::from(model.clone()));
+        let app = App::new(model.clone(), Default::default(), 0.0);
+        ui.set_biggest(ModelRc::from(app.borrow().biggest_model.clone()));
+        lists::connect(ui);
+        let biggest = app.borrow().biggest_model.clone();
+        crate::analyze_lists::register(ui, &app, biggest);
+        crate::connect(ui, &app);
+        let s = Scanned { page, app, tmp };
+        let tree = Arc::new(scan(&s.dir(), &Progress::default()).unwrap().result.tree);
+        {
+            let mut a = s.app.borrow_mut();
+            a.hold(tree.clone(), derive(&tree, &s.dir(), &s.cache()));
+            a.model.set_tree(Some(tree.clone()), a.kinds.clone(), a.labels.clone());
+            a.focus = tree.root();
+        }
+        crate::show_volume(&s.page.ui, &s.app);
+        crate::show_kinds(&s.page.ui, &s.app);
+        crate::show_biggest(&s.app, &tree, false);
+        s.page.ui.set_has_tree(true);
+        s.page.ui.set_page(0);
+        s.page.ui.show().unwrap();
+        s.page.wait(500);
+        s
+    }
+
+    fn dir(&self) -> PathBuf {
+        self.tmp.path().join("data")
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.tmp.path().join("cache")
+    }
+
+    /// Path below the scanned folder.
+    fn rel(&self, p: &Path) -> String {
+        p.strip_prefix(self.dir()).unwrap().to_string_lossy().replace('\\', "/")
+    }
+
+    fn toggle(&self, rel: &str) {
+        let (model, tree) = {
+            let a = self.app.borrow();
+            (a.model.clone(), a.tree.clone().unwrap())
+        };
+        let row = model.ids().iter().position(|&id| self.rel(&tree.path_buf(id)) == rel).unwrap();
+        self.page.ui.invoke_row_clicked(row as i32);
+        self.page.wait(200);
+    }
+
+    /// What a delete at these paths leads to, without the thread in between.
+    fn catch_up(&self, rels: &[&str]) -> bool {
+        let tree = self.app.borrow().tree.clone().unwrap();
+        let paths: Vec<PathBuf> = rels.iter().map(|r| self.dir().join(r)).collect();
+        let update = after_delete::look(&tree, &paths, &self.cache());
+        let some = update.is_some();
+        if let Some(u) = update {
+            after_delete::show(&self.page.ui, &self.app, u);
+        }
+        self.page.wait(500);
+        some
+    }
+
+    fn selected(&self, list: i32) -> Vec<String> {
+        lists::selection(list).iter().map(|i| self.rel(&i.path)).collect()
+    }
+
+    fn rows(&self) -> Vec<(String, bool)> {
+        let a = self.app.borrow();
+        let tree = a.tree.as_ref().unwrap();
+        (0..a.model.row_count()).filter_map(|i| a.model.entry(i)).map(|r| (self.rel(&tree.path_buf(r.id)), r.expanded)).collect()
+    }
+
+    /// The page shows the same as a new scan would.
+    fn assert_like_a_new_scan(&self) {
+        let new = scan(&self.dir(), &Progress::default()).unwrap().result.tree;
+        let a = self.app.borrow();
+        let tree = a.tree.as_ref().unwrap();
+        let all = |t: &lostbyte_core::tree::Tree| {
+            let mut v: Vec<_> = (0..t.len() as NodeId).map(|i| (t.path(i), t.node(i).size, t.node(i).files)).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(all(tree), all(&new));
+        assert_eq!(a.breakdown, new.extension_breakdown());
+        assert!(a.labels.fits(tree));
+        let total = lostbyte_core::format::bytes(new.node(new.root()).size);
+        assert!(self.page.ui.get_volume_text().starts_with(total.as_str()), "{}", self.page.ui.get_volume_text());
+        let biggest: Vec<String> = a.biggest.iter().map(|&id| tree.path(id)).collect();
+        let expected: Vec<String> =
+            crate::finder::biggest_files(&new, crate::finder::BIGGEST, false).iter().map(|&id| new.path(id)).collect();
+        assert_eq!(biggest, expected);
+        assert_eq!(self.page.ui.get_biggest().row_count(), expected.len());
+        assert_eq!(self.page.ui.get_rows().row_count(), a.model.ids().len());
+    }
+}
+
+#[test]
+fn a_deleted_file_leaves_and_the_page_keeps_its_place() {
+    let s = Scanned::open();
+    s.toggle("two");
+    s.toggle("one");
+    // Far down in "one".
+    for _ in 0..3 {
+        s.page.wheel_down(ON_TREE);
+    }
+    s.page.click_in(TREE, ON_TREE);
+    let picked = s.selected(TREE);
+    let [at] = picked.as_slice() else { panic!("{picked:?}") };
+    let number: usize = at.strip_prefix("one/one ").and_then(|n| n.strip_suffix(".bin")).unwrap_or_else(|| panic!("{at}")).parse().unwrap();
+    assert!(number > 3, "scrolled down to {at}");
+    fs::remove_file(s.dir().join(at)).unwrap();
+    assert!(s.catch_up(&[at]));
+    s.assert_like_a_new_scan();
+    let next = format!("one/one {:02}.bin", number + 1);
+    assert_eq!(s.selected(TREE), std::slice::from_ref(&next), "the next file is selected");
+    assert!(s.page.ui.get_selection_text().starts_with(&next[4..]), "{}", s.page.ui.get_selection_text());
+    s.page.click_in(TREE, ON_TREE);
+    assert_eq!(s.selected(TREE), [next], "and is where the deleted one was");
+    let open: Vec<String> = s.rows().into_iter().filter(|r| r.1).map(|r| r.0).collect();
+    assert_eq!(open, ["", "one", "two"], "open folders stay open");
+}
+
+#[test]
+fn the_list_has_the_keyboard_again_after_the_dialog() {
+    let s = Scanned::open();
+    s.toggle("one");
+    s.page.click_in(TREE, ON_TREE);
+    let state = s.page.ui.global::<crate::TempFilesState>();
+    let press = |k: Key| {
+        s.page.hold(k);
+        s.page.let_go(k);
+        s.page.wait(200);
+    };
+    press(Key::Home);
+    let top = s.selected(TREE);
+    state.set_confirm_open(true);
+    s.page.wait(500);
+    press(Key::DownArrow);
+    assert_eq!(s.selected(TREE), top, "the dialog has the keyboard");
+    state.set_confirm_open(false);
+    s.page.wait(500);
+    press(Key::DownArrow);
+    assert_ne!(s.selected(TREE), top);
+}
+
+#[test]
+fn the_arrow_keys_go_on_from_a_search_result() {
+    let s = Scanned::open();
+    let found = {
+        let a = s.app.borrow();
+        let tree = a.tree.clone().unwrap();
+        crate::finder::search(&tree, "one 05", 10, false)
+    };
+    let tree = s.app.borrow().tree.clone().unwrap();
+    s.app.borrow_mut().found = found.clone();
+    crate::show_found(&s.page.ui, &s.app, &tree, &found);
+    s.page.ui.invoke_open_search();
+    s.page.wait(300);
+    for k in [Key::Return, Key::DownArrow] {
+        s.page.hold(k);
+        s.page.let_go(k);
+        s.page.wait(500);
+    }
+    assert_eq!(s.selected(TREE), ["one/one 06.bin"]);
+}
+
+#[test]
+fn several_files_and_a_folder() {
+    let s = Scanned::open();
+    s.toggle("three");
+    s.toggle("one");
+    let id = |rel: &str| {
+        let a = s.app.borrow();
+        let tree = a.tree.clone().unwrap();
+        u64::from((0..tree.len() as NodeId).find(|&i| s.rel(&tree.path_buf(i)) == rel).unwrap())
+    };
+    // The last files of a folder: the one before them is next.
+    let gone = ["one/one 37.bin", "one/one 38.bin", "one/one 39.bin"];
+    lists::select_only(TREE, id(gone[0]));
+    s.page.ui.global::<crate::ListSel>().invoke_key(TREE, "down".into(), false, true);
+    s.page.ui.global::<crate::ListSel>().invoke_key(TREE, "down".into(), false, true);
+    assert_eq!(s.selected(TREE), gone);
+    lists::select_only(BIGGEST, id("one/one 00.bin"));
+    for g in gone.iter().chain(&["one/one 00.bin"]) {
+        fs::remove_file(s.dir().join(g)).unwrap();
+    }
+    assert!(s.catch_up(&[gone[0], gone[1], gone[2], "one/one 00.bin"]));
+    s.assert_like_a_new_scan();
+    assert_eq!(s.selected(TREE), ["one/one 36.bin"]);
+    assert_eq!(s.selected(BIGGEST), ["one/one 01.bin"]);
+
+    // The treemap shows a folder that goes away: it goes up to the one around it.
+    s.toggle("three/deep");
+    assert_eq!(s.page.ui.get_focus_path(), s.dir().join("three").join("deep").to_string_lossy().as_ref());
+    fs::remove_dir_all(s.dir().join("three")).unwrap();
+    assert!(s.catch_up(&["three"]));
+    s.assert_like_a_new_scan();
+    assert_eq!(s.page.ui.get_focus_path(), s.dir().to_string_lossy().as_ref());
+    assert!(s.rows().iter().all(|r| !r.0.starts_with("three")));
+}
+
+#[test]
+fn what_could_not_be_deleted_stays() {
+    let s = Scanned::open();
+    s.toggle("one");
+    lists::select_only(TREE, u64::from(s.app.borrow().model.ids()[1]));
+    assert_eq!(s.selected(TREE), ["one"]);
+    // Nothing went.
+    assert!(!s.catch_up(&["one"]));
+    assert_eq!(s.selected(TREE), ["one"]);
+    // Only part of it went.
+    for i in 0..39 {
+        fs::remove_file(s.dir().join(format!("one/one {i:02}.bin"))).unwrap();
+    }
+    assert!(s.catch_up(&["one"]));
+    s.assert_like_a_new_scan();
+    assert_eq!(s.selected(TREE), ["one"], "still there, still selected");
+    assert!(s.rows().contains(&("one/one 39.bin".into(), false)));
+}
