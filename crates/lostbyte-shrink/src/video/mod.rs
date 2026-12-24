@@ -1,5 +1,5 @@
 //! Video shrinker: re-encodes to AV1 (SVT-AV1, or a GPU AV1 encoder for "Fast") + Opus, or to
-//! hardware H.264 for "Plays everywhere", by running a separately shipped LGPL FFmpeg build as a child process.
+//! hardware H.264 or H.265, by running a separately shipped LGPL FFmpeg build as a child process.
 //! FFmpeg is never linked, and no GPL encoder (libx264/libx265) is ever used.
 
 pub mod encode;
@@ -10,13 +10,13 @@ pub mod segments;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use crate::{Candidate, Shrinker, Skip};
 
-pub use encode::{EncodeError, EncoderSupport, FfmpegTools, Progress, ProgressParser, encoders_available};
-pub use presets::{Container, EncodePlan, ExpertVideo, HwAv1, HwH264, HwHevc, PlanOptions, Preset, VIDEO_EXTENSIONS, VideoTradeoff, analyze_video};
+pub use encode::{EncodeError, FfmpegTools, Progress};
+pub use presets::{EncodePlan, ExpertVideo, HwEncoder, PlanOptions, Preset, VideoCodec};
 pub use probe::{ProbeInfo, StreamInfo, StreamKind};
 
 /// Settings for [`VideoShrinker`].
@@ -76,20 +76,13 @@ pub const DEFAULT_SEGMENT_SECONDS: f64 = 300.0;
 /// Room a segmented encode wants on the work folder's drive beyond half the input's size.
 const WORK_MARGIN: u64 = 256 * 1024 * 1024;
 
-/// Progress callback: the file being encoded and how far along it is.
-pub type ProgressFn = dyn Fn(&Path, Progress) + Send + Sync;
-
 /// The FFmpeg-based [`Shrinker`].
 pub struct VideoShrinker {
     config: VideoConfig,
     tools: OnceLock<Option<FfmpegTools>>,
     encoders: OnceLock<Vec<String>>,
     filters: OnceLock<Vec<String>>,
-    hw_h264: OnceLock<Option<HwH264>>,
-    hw_hevc: OnceLock<Option<HwHevc>>,
-    hw_av1: OnceLock<Option<HwAv1>>,
-    cancel: Arc<AtomicBool>,
-    progress: Option<Arc<ProgressFn>>,
+    hw: OnceLock<Option<HwEncoder>>,
 }
 
 impl Default for VideoShrinker {
@@ -105,27 +98,12 @@ impl VideoShrinker {
             tools: OnceLock::new(),
             encoders: OnceLock::new(),
             filters: OnceLock::new(),
-            hw_h264: OnceLock::new(),
-            hw_hevc: OnceLock::new(),
-            hw_av1: OnceLock::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            progress: None,
+            hw: OnceLock::new(),
         }
-    }
-
-    /// Reports encode progress through `f` (called from the encoding thread, ~2× a second).
-    pub fn with_progress(mut self, f: impl Fn(&Path, Progress) + Send + Sync + 'static) -> Self {
-        self.progress = Some(Arc::new(f));
-        self
     }
 
     pub fn config(&self) -> &VideoConfig {
         &self.config
-    }
-
-    /// Setting this flag kills the running encode (and every later one until it is cleared).
-    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
     }
 
     /// The located ffmpeg/ffprobe, found once and cached.
@@ -137,8 +115,12 @@ impl VideoShrinker {
         self.tools().ok_or_else(|| Skip::Failed("ffmpeg/ffprobe not found next to LostByte, in settings or on PATH".into()))
     }
 
+    fn encoders(&self, tools: &FfmpegTools) -> &[String] {
+        self.encoders.get_or_init(|| encode::list_encoders(&tools.ffmpeg))
+    }
+
     fn has_encoder(&self, tools: &FfmpegTools, name: &str) -> bool {
-        self.encoders.get_or_init(|| encode::list_encoders(&tools.ffmpeg)).iter().any(|e| e == name)
+        self.encoders(tools).iter().any(|e| e == name)
     }
 
     /// Whether the located ffmpeg has the libvmaf filter for the quality check.
@@ -148,25 +130,15 @@ impl VideoShrinker {
         })
     }
 
-    /// The working hardware H.264 encoder, detected once (tries a tiny encode on each).
-    pub fn hw_h264(&self) -> Option<HwH264> {
-        *self.hw_h264.get_or_init(|| self.tools().and_then(|t| encode::detect_hw_h264(&t.ffmpeg)))
-    }
-
-    /// The working hardware H.265 (HEVC) encoder, detected once (tries a tiny encode on each).
-    pub fn hw_hevc(&self) -> Option<HwHevc> {
-        *self.hw_hevc.get_or_init(|| self.tools().and_then(|t| encode::detect_hw_hevc(&t.ffmpeg)))
-    }
-
-    /// The working hardware AV1 encoder for [`Preset::FastAv1`] / [`Preset::Av1Fast`], detected once.
-    pub fn hw_av1(&self) -> Option<HwAv1> {
-        *self.hw_av1.get_or_init(|| self.tools().and_then(|t| encode::detect_hw_av1(&t.ffmpeg)))
-    }
-
-    /// Which encoders the located ffmpeg offers (listed, not test-encoded); `None` without
-    /// ffmpeg. See [`encoders_available`].
-    pub fn encoder_support(&self) -> Option<EncoderSupport> {
-        self.tools().map(encoders_available)
+    /// The working GPU encoder for the preset, detected once (tries a tiny encode on each);
+    /// AV1 Slow always runs on the CPU.
+    fn hw(&self) -> Option<HwEncoder> {
+        if self.config.preset == Preset::KeepQuality {
+            return None;
+        }
+        *self.hw.get_or_init(|| {
+            self.tools().and_then(|t| encode::detect_hw(&t.ffmpeg, self.encoders(t), self.config.preset.codec()))
+        })
     }
 
     /// Runs ffprobe on `path`.
@@ -180,7 +152,7 @@ impl VideoShrinker {
     pub fn accepts_any_video(path: &Path) -> bool {
         path.extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| VIDEO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
+            .is_some_and(|e| presets::VIDEO_EXTENSIONS.iter().any(|x| x.eq_ignore_ascii_case(e)))
     }
 
     /// Threads for an ffmpeg started now: the fixed cap, or what the live limit allows.
@@ -194,9 +166,7 @@ impl VideoShrinker {
     fn plan_options(&self) -> PlanOptions {
         PlanOptions {
             preset: self.config.preset,
-            hw_h264: if self.config.preset.is_h264() { self.hw_h264() } else { None },
-            hw_hevc: if self.config.preset.is_hevc() { self.hw_hevc() } else { None },
-            hw_av1: if self.config.preset == Preset::Av1Fast { self.hw_av1() } else { None },
+            hw: self.hw(),
             expert: self.config.expert,
             drop_data_streams: self.config.drop_data_streams,
             allow_lossy_features: self.config.allow_lossy_features,
@@ -216,18 +186,7 @@ impl VideoShrinker {
         presets::build_plan(input, output, info, &self.plan_options()).map_err(Skip::NotWorthIt)
     }
 
-    /// [`Shrinker::shrink`] with an explicit progress callback and cancel flag.
-    pub fn shrink_with(
-        &self,
-        input: &Path,
-        output: &Path,
-        on_progress: &dyn Fn(Progress),
-        cancel: &AtomicBool,
-    ) -> Result<Candidate, Skip> {
-        self.shrink_resumable(input, output, None, on_progress, &|_, _| {}, cancel)
-    }
-
-    /// [`VideoShrinker::shrink_with`] that can stop and pick up again: with `work_root`, a
+    /// [`Shrinker::shrink`] that can be cancelled, stop and pick up again: with `work_root`, a
     /// long SVT-AV1 encode runs in segments kept in a folder under it (see [`segments`]), so
     /// a cancelled encode resumes at the first missing segment next time. `on_segments`
     /// gets (kept, total). The caller removes the work folder ([`segments::work_dir`]) once
@@ -301,15 +260,44 @@ impl VideoShrinker {
             let _ = std::fs::remove_file(output);
             return Err(Skip::NotWorthIt(format!(
                 "re-encode was not smaller ({} vs {})",
-                Self::fmt_bytes(out_len),
-                Self::fmt_bytes(in_len)
+                fmt_bytes(out_len),
+                fmt_bytes(in_len)
             )));
         }
         Ok(Candidate { output: output.to_path_buf(), lossy: true, target_extension })
     }
 
-    /// Compact human-readable byte size for skip/error messages.
-pub fn fmt_bytes(bytes: u64) -> String {
+    /// Checks `candidate` against `original` ([`verify_probes`]), decodes it in full with
+    /// `full_decode_check`, and scores it with `vmaf_min`.
+    pub fn verify_with_cancel(&self, original: &Path, candidate: &Path, cancel: &AtomicBool) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let tools = self.tools().ok_or("ffprobe not found")?;
+        let a = probe::probe(tools, original)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        let b = probe::probe(tools, candidate).map_err(|e| format!("output unreadable: {e}"))?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        verify_probes(&a, &b, !self.config.allow_lossy_features)?;
+        if self.config.full_decode_check {
+            encode::full_decode_check(&tools.ffmpeg, candidate, cancel)?;
+        }
+        if let (Some(min), Some(v)) = (self.config.vmaf_min, b.main_videos().next())
+            && self.has_vmaf()
+        {
+            let score = quality::vmaf_score(&tools.ffmpeg, candidate, original, v.width, v.height, self.threads(), cancel)?;
+            quality::check_score(score, min)?;
+        }
+        Ok(())
+    }
+}
+
+/// Compact human-readable byte size for skip/error messages.
+fn fmt_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = 1024.0 * KB;
     const GB: f64 = 1024.0 * MB;
@@ -325,51 +313,6 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
-/// Checks `candidate` against `original`; see [`verify_probes`]. With `full_decode` the
-    /// whole candidate is also decoded and must produce no errors.
-    pub fn verify_files(&self, original: &Path, candidate: &Path, full_decode: bool) -> Result<(), String> {
-        self.verify_files_cancel(original, candidate, full_decode, &AtomicBool::new(false))
-    }
-
-    /// Cancellable [`verify_files`] using this shrinker's `full_decode_check` setting.
-    pub fn verify_with_cancel(&self, original: &Path, candidate: &Path, cancel: &AtomicBool) -> Result<(), String> {
-        self.verify_files_cancel(original, candidate, self.config.full_decode_check, cancel)
-    }
-
-    /// Cancellable [`verify_files`].
-    pub fn verify_files_cancel(
-        &self,
-        original: &Path,
-        candidate: &Path,
-        full_decode: bool,
-        cancel: &AtomicBool,
-    ) -> Result<(), String> {
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let tools = self.tools().ok_or("ffprobe not found")?;
-        let a = probe::probe(tools, original)?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        let b = probe::probe(tools, candidate).map_err(|e| format!("output unreadable: {e}"))?;
-        if cancel.load(Ordering::Relaxed) {
-            return Err("cancelled".into());
-        }
-        verify_probes_mode(&a, &b, !self.config.allow_lossy_features)?;
-        if full_decode {
-            encode::full_decode_check_cancel(&tools.ffmpeg, candidate, cancel)?;
-        }
-        if let (Some(min), Some(v)) = (self.config.vmaf_min, b.main_videos().next())
-            && self.has_vmaf()
-        {
-            let score = quality::vmaf_score_cancel(&tools.ffmpeg, candidate, original, v.width, v.height, self.threads(), cancel)?;
-            quality::check_score(score, min)?;
-        }
-        Ok(())
-    }
-}
-
 /// Whether the drive of `root` has room for the segments of `input` (they are smaller than
 /// the input; half of it plus a margin is asked for).
 fn room_for_segments(root: &Path, input: &Path) -> bool {
@@ -382,14 +325,9 @@ const VOLATILE_TAGS: &[&str] = &["major_brand", "minor_version", "compatible_bra
 
 /// Compares the probes of the original and the re-encoded file: duration within 0.5 s or
 /// 0.5 %, same number of video and audio streams, same picture size (an odd last row/column
-/// may be cropped) and rotation, and every container tag (creation time, location, ...) kept.
-pub fn verify_probes(a: &ProbeInfo, b: &ProbeInfo) -> Result<(), String> {
-    verify_probes_mode(a, b, true)
-}
-
-/// Like [`verify_probes`], optionally relaxing chapter/tag checks when the user opted in to
-/// converting containers or dropping incompatible streams.
-pub fn verify_probes_mode(a: &ProbeInfo, b: &ProbeInfo, strict_metadata: bool) -> Result<(), String> {
+/// may be cropped) and rotation, and with
+/// `strict_metadata` every chapter and container tag (creation time, location, ...) kept.
+pub fn verify_probes(a: &ProbeInfo, b: &ProbeInfo, strict_metadata: bool) -> Result<(), String> {
     let tolerance = (a.duration * 0.005).max(0.5);
     if (a.duration - b.duration).abs() > tolerance {
         return Err(format!("duration changed: {:.3} s → {:.3} s", a.duration, b.duration));
@@ -432,11 +370,10 @@ pub fn verify_probes_mode(a: &ProbeInfo, b: &ProbeInfo, strict_metadata: bool) -
 impl Shrinker for VideoShrinker {
     fn name(&self) -> &'static str {
         match self.config.preset {
-            Preset::PlaysEverywhere | Preset::H264Fast | Preset::H264Slow => "video (hardware H.264)",
+            Preset::H264Fast | Preset::H264Slow => "video (hardware H.264)",
             Preset::HevcFast | Preset::HevcSlow => "video (hardware H.265 + Opus)",
-            Preset::FastAv1(_) => "video (GPU AV1 + Opus)",
             Preset::Av1Fast => "video (AV1 Fast + Opus)",
-            Preset::KeepQuality | Preset::SaveMore => "video (SVT-AV1 + Opus)",
+            Preset::KeepQuality => "video (SVT-AV1 + Opus)",
         }
     }
 
@@ -468,25 +405,17 @@ impl Shrinker for VideoShrinker {
             } else if probe::check_worth_it(&info).is_err() {
                 return 1.0;
             }
-            return presets::estimate_ratio_with_expert(&info, self.config.preset, self.config.expert);
+            return presets::estimate_ratio(&info, self.config.preset, self.config.expert);
         }
-        presets::fallback_ratio_with_expert("", self.config.preset, self.config.expert)
+        presets::fallback_ratio("", self.config.preset, self.config.expert)
     }
 
     fn shrink(&self, input: &Path, output: &Path) -> Result<Candidate, Skip> {
-        let cb = |p: Progress| {
-            if let Some(f) = &self.progress {
-                f(input, p);
-            }
-        };
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(Skip::Failed("cancelled".into()));
-        }
-        self.shrink_with(input, output, &cb, &self.cancel)
+        self.shrink_resumable(input, output, None, &|_| {}, &|_, _| {}, &AtomicBool::new(false))
     }
 
     fn verify(&self, original: &Path, candidate: &Path) -> Result<(), String> {
-        self.verify_files(original, candidate, self.config.full_decode_check)
+        self.verify_with_cancel(original, candidate, &AtomicBool::new(false))
     }
 }
 

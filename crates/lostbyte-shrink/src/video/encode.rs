@@ -1,6 +1,5 @@
 //! Finding and running the FFmpeg sidecar: locating ffmpeg/ffprobe, spawning them quietly at
-//! low priority, parsing `-progress pipe:1`, cancelling, and detecting encoders (hardware H.264
-//! and AV1, and which ones a build offers).
+//! low priority, parsing `-progress pipe:1`, cancelling, and detecting working GPU encoders.
 
 use std::ffi::{OsStr, OsString};
 use std::io::{BufRead, BufReader, Read};
@@ -10,9 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use std::sync::Mutex;
-
-use super::presets::{HwAv1, HwH264, HwHevc};
+use super::presets::{HwEncoder, VideoCodec};
 
 /// Paths of the two FFmpeg programs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -496,7 +493,7 @@ fn last_lines(s: &str, n: usize) -> String {
     lines[lines.len().saturating_sub(n)..].join(" | ")
 }
 
-// ---- hardware H.264 detection -----------------------------------------------------------
+// ---- encoder detection -----------------------------------------------------------------
 
 /// Encoder names listed by `ffmpeg -encoders`.
 pub fn parse_encoder_list(text: &str) -> Vec<String> {
@@ -518,90 +515,6 @@ pub fn list_encoders(ffmpeg: &Path) -> Vec<String> {
     run_capture(ffmpeg, &args).map(|c| parse_encoder_list(&c.stdout)).unwrap_or_default()
 }
 
-/// Which encoders LostByte cares about this ffmpeg build lists. "Listed" is not "works": a
-/// build lists the NVENC/QSV/AMF encoders even without such a GPU; use [`detect_hw_av1`] /
-/// [`detect_hw_h264`] (which test-encode) before relying on a hardware one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct EncoderSupport {
-    /// `libsvtav1` (Keep quality / Save more).
-    pub svtav1: bool,
-    /// `libopus` (audio for the AV1 presets).
-    pub libopus: bool,
-    /// `aac` (audio for Plays everywhere).
-    pub aac: bool,
-    pub av1_nvenc: bool,
-    pub av1_qsv: bool,
-    pub av1_amf: bool,
-    pub h264_nvenc: bool,
-    pub h264_qsv: bool,
-    pub h264_amf: bool,
-    pub hevc_nvenc: bool,
-    pub hevc_qsv: bool,
-    pub hevc_amf: bool,
-}
-
-impl EncoderSupport {
-    /// From the names [`list_encoders`] returns.
-    pub fn from_names<S: AsRef<str>>(names: &[S]) -> EncoderSupport {
-        let has = |n: &str| names.iter().any(|x| x.as_ref() == n);
-        EncoderSupport {
-            svtav1: has("libsvtav1"),
-            libopus: has("libopus"),
-            aac: has("aac"),
-            av1_nvenc: has(HwAv1::Nvenc.encoder()),
-            av1_qsv: has(HwAv1::Qsv.encoder()),
-            av1_amf: has(HwAv1::Amf.encoder()),
-            h264_nvenc: has(HwH264::Nvenc.encoder()),
-            h264_qsv: has(HwH264::Qsv.encoder()),
-            h264_amf: has(HwH264::Amf.encoder()),
-            hevc_nvenc: has(HwHevc::Nvenc.encoder()),
-            hevc_qsv: has(HwHevc::Qsv.encoder()),
-            hevc_amf: has(HwHevc::Amf.encoder()),
-        }
-    }
-
-    /// The software AV1 presets (Keep quality, Save more) can run.
-    pub fn software_av1(&self) -> bool {
-        self.svtav1 && self.libopus
-    }
-
-    /// Listed hardware AV1 encoders, in the order they are tried.
-    pub fn hw_av1_listed(&self) -> Vec<HwAv1> {
-        let flags = [self.av1_nvenc, self.av1_qsv, self.av1_amf];
-        HwAv1::ALL.into_iter().zip(flags).filter_map(|(h, ok)| ok.then_some(h)).collect()
-    }
-
-    /// Listed hardware H.264 encoders, in the order they are tried.
-    pub fn hw_h264_listed(&self) -> Vec<HwH264> {
-        let flags = [self.h264_nvenc, self.h264_qsv, self.h264_amf];
-        HwH264::ALL.into_iter().zip(flags).filter_map(|(h, ok)| ok.then_some(h)).collect()
-    }
-
-    /// Listed hardware H.265 (HEVC) encoders, in the order they are tried.
-    pub fn hw_hevc_listed(&self) -> Vec<HwHevc> {
-        let flags = [self.hevc_nvenc, self.hevc_qsv, self.hevc_amf];
-        HwHevc::ALL.into_iter().zip(flags).filter_map(|(h, ok)| ok.then_some(h)).collect()
-    }
-}
-
-static ENCODER_CACHE: Mutex<Vec<(PathBuf, EncoderSupport)>> = Mutex::new(Vec::new());
-
-/// What `tools.ffmpeg` offers, from `ffmpeg -encoders` (run once per ffmpeg path per process,
-/// then cached). An ffmpeg that fails to run reports nothing (and is asked again next time).
-pub fn encoders_available(tools: &FfmpegTools) -> EncoderSupport {
-    if let Some((_, s)) =
-        ENCODER_CACHE.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| *p == tools.ffmpeg)
-    {
-        return *s;
-    }
-    let names = list_encoders(&tools.ffmpeg);
-    let support = EncoderSupport::from_names(&names);
-    if !names.is_empty() {
-        ENCODER_CACHE.lock().unwrap_or_else(|e| e.into_inner()).push((tools.ffmpeg.clone(), support));
-    }
-    support
-}
-
 /// Tries a tiny encode with `encoder` (and its real quality settings) to see the GPU takes it.
 fn test_encode(ffmpeg: &Path, encoder: &str, pix_fmt: &str, extra: &[&str]) -> bool {
     let mut args: Vec<OsString> = [
@@ -616,66 +529,23 @@ fn test_encode(ffmpeg: &Path, encoder: &str, pix_fmt: &str, extra: &[&str]) -> b
     run_capture(ffmpeg, &args).is_ok_and(|c| c.success)
 }
 
-/// The first hardware AV1 encoder that is both built in and actually works on this machine
-/// with the settings [`HwAv1::quality_args`] uses (each listed one is tried on a tiny clip).
-pub fn detect_hw_av1(ffmpeg: &Path) -> Option<HwAv1> {
-    let listed = EncoderSupport::from_names(&list_encoders(ffmpeg)).hw_av1_listed();
-    listed.into_iter().find(|hw| test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args()))
-}
-
-/// The first hardware H.264 encoder that is both built in and actually works on this machine
-/// (a build lists h264_nvenc even without an NVIDIA GPU, so each one is tried on a tiny clip).
-pub fn detect_hw_h264(ffmpeg: &Path) -> Option<HwH264> {
-    let listed = EncoderSupport::from_names(&list_encoders(ffmpeg)).hw_h264_listed();
-    listed.into_iter().find(|hw| test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(), hw.quality_args()))
-}
-
-/// The first hardware H.265 (HEVC) encoder that is both built in and actually works on this machine.
-pub fn detect_hw_hevc(ffmpeg: &Path) -> Option<HwHevc> {
-    let listed = EncoderSupport::from_names(&list_encoders(ffmpeg)).hw_hevc_listed();
-    listed.into_iter().find(|hw| test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args(false)))
-}
-
-/// Detects the first working hardware H.264, H.265 (HEVC), and AV1 encoder in one pass:
-/// takes an already-fetched encoder list (avoiding duplicate `ffmpeg -encoders` calls) and
-/// runs the tiny probe encodes in parallel.
-pub fn detect_hw_all(ffmpeg: &Path, encoders: &[String]) -> (Option<HwH264>, Option<HwHevc>, Option<HwAv1>) {
-    let support = EncoderSupport::from_names(encoders);
-    let h264_list = support.hw_h264_listed();
-    let hevc_list = support.hw_hevc_listed();
-    let av1_list = support.hw_av1_listed();
-
+/// The first GPU encoder for `codec` that is both in `encoders` (from [`list_encoders`]) and
+/// works on this machine: a build lists h264_nvenc even without an NVIDIA GPU, so each one
+/// is tried on a tiny clip, all at once.
+pub fn detect_hw(ffmpeg: &Path, encoders: &[String], codec: VideoCodec) -> Option<HwEncoder> {
+    let listed = HwEncoder::ALL.into_iter().filter(|hw| encoders.iter().any(|e| e == hw.encoder(codec)));
     std::thread::scope(|s| {
-        let h264_handles: Vec<_> = h264_list
-            .iter()
-            .copied()
-            .map(|hw| s.spawn(move || test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(), hw.quality_args()).then_some(hw)))
+        let tests: Vec<_> = listed
+            .map(|hw| s.spawn(move || {
+                test_encode(ffmpeg, hw.encoder(codec), hw.pix_fmt(codec, false), hw.quality_args(codec, false)).then_some(hw)
+            }))
             .collect();
-        let hevc_handles: Vec<_> = hevc_list
-            .iter()
-            .copied()
-            .map(|hw| s.spawn(move || test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args(false)).then_some(hw)))
-            .collect();
-        let av1_handles: Vec<_> = av1_list
-            .iter()
-            .copied()
-            .map(|hw| s.spawn(move || test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args()).then_some(hw)))
-            .collect();
-
-        let h264 = h264_handles.into_iter().find_map(|h| h.join().ok().flatten());
-        let hevc = hevc_handles.into_iter().find_map(|h| h.join().ok().flatten());
-        let av1 = av1_handles.into_iter().find_map(|h| h.join().ok().flatten());
-        (h264, hevc, av1)
+        tests.into_iter().find_map(|t| t.join().ok().flatten())
     })
 }
 
 /// `-v error -i file -f null -` full decode; Ok when ffmpeg exits cleanly with no errors.
-pub fn full_decode_check(ffmpeg: &Path, file: &Path) -> Result<(), String> {
-    full_decode_check_cancel(ffmpeg, file, &AtomicBool::new(false))
-}
-
-/// Cancellable [`full_decode_check`].
-pub fn full_decode_check_cancel(ffmpeg: &Path, file: &Path, cancel: &AtomicBool) -> Result<(), String> {
+pub fn full_decode_check(ffmpeg: &Path, file: &Path, cancel: &AtomicBool) -> Result<(), String> {
     let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-v", "error", "-i"].iter().map(OsString::from).collect();
     args.push(crate::path_arg(file));
     for a in ["-map", "0:v?", "-map", "0:a?", "-f", "null", "-"] {
@@ -742,32 +612,13 @@ mod tests {
     }
 
     #[test]
-    fn encoder_support_from_names() {
-        let text = " V....D libsvtav1  SVT-AV1\n V....D av1_qsv  QSV AV1\n V....D av1_amf  AMD AV1\n V....D h264_nvenc  NVENC\n V....D hevc_nvenc  NVENC HEVC\n V....D hevc_qsv  QSV HEVC\n A....D aac  AAC\n A....D libopus  Opus\n";
-        let s = EncoderSupport::from_names(&parse_encoder_list(text));
-        assert!(s.svtav1 && s.libopus && s.aac && s.software_av1());
-        assert!(!s.av1_nvenc && s.av1_qsv && s.av1_amf);
-        assert!(s.h264_nvenc && !s.h264_qsv && !s.h264_amf);
-        assert!(s.hevc_nvenc && s.hevc_qsv && !s.hevc_amf);
-        assert_eq!(s.hw_av1_listed(), vec![HwAv1::Qsv, HwAv1::Amf]);
-        assert_eq!(s.hw_h264_listed(), vec![HwH264::Nvenc]);
-        assert_eq!(s.hw_hevc_listed(), vec![HwHevc::Nvenc, HwHevc::Qsv]);
-        let none = EncoderSupport::from_names::<&str>(&[]);
-        assert_eq!(none, EncoderSupport::default());
-        assert!(!none.software_av1() && none.hw_av1_listed().is_empty() && none.hw_hevc_listed().is_empty());
-    }
-
-    #[test]
-    fn encoders_available_caches_and_tolerates_missing_ffmpeg() {
-        let missing = FfmpegTools { ffmpeg: "/no/such/ffmpeg".into(), ffprobe: "/no/such/ffprobe".into() };
-        assert_eq!(encoders_available(&missing), EncoderSupport::default());
-        assert!(detect_hw_av1(&missing.ffmpeg).is_none());
-        if let Some(tools) = FfmpegTools::locate(None) {
-            let a = encoders_available(&tools);
-            assert_eq!(a, encoders_available(&tools));
-            assert_eq!(a, EncoderSupport::from_names(&list_encoders(&tools.ffmpeg)));
-        } else {
-            eprintln!("skipped the real-ffmpeg part: ffmpeg not found");
+    fn a_missing_ffmpeg_has_no_encoders() {
+        let missing = Path::new("/no/such/ffmpeg");
+        assert!(list_encoders(missing).is_empty());
+        for codec in [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1] {
+            let listed = HwEncoder::ALL.map(|hw| hw.encoder(codec).to_string());
+            assert_eq!(detect_hw(missing, &listed, codec), None);
+            assert_eq!(detect_hw(missing, &[], codec), None);
         }
     }
 

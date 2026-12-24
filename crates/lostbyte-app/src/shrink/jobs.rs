@@ -259,8 +259,6 @@ pub fn step_label(kind: Kind, preset: Preset) -> &'static str {
             Preset::HevcSlow => "encoding to H.265 (Slow)",
             Preset::H264Fast => "encoding to H.264 (Fast)",
             Preset::H264Slow => "encoding to H.264 (Slow)",
-            Preset::PlaysEverywhere => "encoding to H.264 on the graphics card",
-            Preset::SaveMore | Preset::FastAv1(_) => "encoding to AV1",
         },
         Kind::Jpeg => "optimizing JPEG",
         Kind::Png => "optimizing PNG (lossless)",

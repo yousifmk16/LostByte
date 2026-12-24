@@ -9,9 +9,9 @@ pub fn free_and_total(path: &Path) -> Option<(u64, u64)> {
     if let Some(text) = path.to_str()
         && text.contains(';')
     {
-        return sum_parts(text, imp::free_and_total);
+        return sum_parts(text, read);
     }
-    imp::free_and_total(path)
+    read(path)
 }
 
 /// Adds up `read` over the `;`-separated paths of `text`; unreadable ones are left out.
@@ -23,48 +23,9 @@ fn sum_parts(text: &str, read: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(
         .reduce(|(f, t), (f2, t2)| (f.saturating_add(f2), t.saturating_add(t2)))
 }
 
-#[cfg(windows)]
-mod imp {
-    use std::os::windows::ffi::OsStrExt;
-    use std::path::Path;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(
-            dir: *const u16,
-            avail: *mut u64,
-            total: *mut u64,
-            free: *mut u64,
-        ) -> i32;
-    }
-
-    pub fn free_and_total(path: &Path) -> Option<(u64, u64)> {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
-        // SAFETY: `wide` is NUL-terminated and the out pointers point at live u64s.
-        let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) };
-        (ok != 0).then_some((avail, total))
-    }
-}
-
-#[cfg(not(windows))]
-mod imp {
-    use std::path::Path;
-
-    /// Asks POSIX `df` (no libc dependency in this crate).
-    pub fn free_and_total(path: &Path) -> Option<(u64, u64)> {
-        let out = std::process::Command::new("df")
-            .arg("-Pk")
-            .arg(path)
-            .output()
-            .ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        let line = text.lines().nth(1)?;
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        let total: u64 = cols.get(1)?.parse().ok()?;
-        let avail: u64 = cols.get(3)?.parse().ok()?;
-        Some((avail * 1024, total * 1024))
-    }
+/// What the current user can write, and the capacity. `None` for a drive that is not there.
+fn read(path: &Path) -> Option<(u64, u64)> {
+    path.exists().then(|| lostbyte_core::space::volume_space(path).ok()).flatten().map(|s| (s.available_to_user, s.total))
 }
 
 #[cfg(test)]

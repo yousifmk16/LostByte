@@ -65,18 +65,6 @@ pub fn vmaf_score(
     width: u32,
     height: u32,
     threads: usize,
-) -> Result<f64, String> {
-    vmaf_score_cancel(ffmpeg, candidate, original, width, height, threads, &AtomicBool::new(false))
-}
-
-/// Cancellable [`vmaf_score`].
-pub fn vmaf_score_cancel(
-    ffmpeg: &Path,
-    candidate: &Path,
-    original: &Path,
-    width: u32,
-    height: u32,
-    threads: usize,
     cancel: &AtomicBool,
 ) -> Result<f64, String> {
     let out = run_capture_cancel(ffmpeg, &vmaf_args(candidate, original, width, height, 5, threads), cancel)?;

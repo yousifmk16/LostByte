@@ -71,7 +71,7 @@ fn demo_folder_end_to_end() {
     let opts = Options::default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
     let tree = scan(&work);
-    let groups = plan::estimate(plan::collect(&tree, &lostbyte_core::classify::label_tree(&tree, &lostbyte_core::classify::Context::this_pc()), &opts), &caps, &opts, &|_, _| {});
+    let groups = plan::estimate(plan::collect(&tree, &lostbyte_core::classify::label_tree(&tree, &lostbyte_core::classify::Context::this_pc()), &opts), &caps, &opts, Preset::KeepQuality, None, false);
     for g in &groups {
         println!("plan {:?}: {} files, {} -> {} bytes, {} already small", g.kind, g.items.len(), g.size(), g.after(), g.already_small);
     }
@@ -162,7 +162,7 @@ fn matrix() {
     let caps = Capabilities::detect();
     println!("caps {caps:?}");
     let preset = plan::video_preset(mode);
-    let mut groups = plan::estimate_dropped(plan::collect_paths(std::slice::from_ref(&work), &opts), &caps, &opts, preset, expert, &|_, _| {});
+    let mut groups = plan::estimate(plan::collect_paths(std::slice::from_ref(&work), &opts), &caps, &opts, preset, expert, true);
     for g in &mut groups {
         println!("group {:?} selected={} unavailable={:?} already_small={}", g.kind, g.selected, g.unavailable, g.already_small);
         for i in &mut g.items {

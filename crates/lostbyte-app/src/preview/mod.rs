@@ -60,7 +60,7 @@ pub fn kind_of(path: &Path) -> Kind {
         Kind::Picture
     } else if ext == "pdf" {
         Kind::Pdf
-    } else if lostbyte_shrink::video::VIDEO_EXTENSIONS.contains(&ext) || MORE_VIDEOS.contains(&ext) {
+    } else if lostbyte_shrink::video::presets::VIDEO_EXTENSIONS.contains(&ext) || MORE_VIDEOS.contains(&ext) {
         Kind::Video
     } else {
         Kind::Other
