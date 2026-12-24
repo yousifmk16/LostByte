@@ -2,6 +2,7 @@
 //! hardware H.264 for "Plays everywhere", by running a separately shipped LGPL FFmpeg build as a child process.
 //! FFmpeg is never linked, and no GPL encoder (libx264/libx265) is ever used.
 
+pub mod auto;
 pub mod encode;
 pub mod presets;
 pub mod probe;
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use crate::{Candidate, Shrinker, Skip};
 
+pub use auto::{Quality, Tuning, VideoKind};
 pub use encode::{EncodeError, EncoderSupport, FfmpegTools, Progress, ProgressParser, encoders_available};
 pub use presets::{Container, EncodePlan, ExpertVideo, HwAv1, HwH264, HwHevc, PlanOptions, Preset, VIDEO_EXTENSIONS, VideoTradeoff, analyze_video};
 pub use probe::{ProbeInfo, StreamInfo, StreamKind};
@@ -25,6 +27,11 @@ pub struct VideoConfig {
     pub preset: Preset,
     /// Optional manual Expert Mode overrides (CRF, speed preset, audio bitrate).
     pub expert: Option<ExpertVideo>,
+    /// Kind of video, wanted quality and frame rate.
+    pub tuning: Tuning,
+    /// The smallest worthwhile saving (0.1 = 10 %): when the samples promise less, the file is
+    /// left alone.
+    pub min_saving: f64,
     /// Folder holding ffmpeg/ffprobe (or ffmpeg's own path), tried after the app's folder.
     pub ffmpeg_path: Option<PathBuf>,
     /// Drop data/timecode/telemetry streams instead of skipping such files.
@@ -57,6 +64,8 @@ impl Default for VideoConfig {
         VideoConfig {
             preset: Preset::KeepQuality,
             expert: None,
+            tuning: Tuning::default(),
+            min_saving: 0.0,
             ffmpeg_path: None,
             drop_data_streams: false,
             allow_lossy_features: false,
@@ -88,6 +97,7 @@ pub struct VideoShrinker {
     hw_h264: OnceLock<Option<HwH264>>,
     hw_hevc: OnceLock<Option<HwHevc>>,
     hw_av1: OnceLock<Option<HwAv1>>,
+    nv_uhq: OnceLock<bool>,
     cancel: Arc<AtomicBool>,
     progress: Option<Arc<ProgressFn>>,
 }
@@ -108,6 +118,7 @@ impl VideoShrinker {
             hw_h264: OnceLock::new(),
             hw_hevc: OnceLock::new(),
             hw_av1: OnceLock::new(),
+            nv_uhq: OnceLock::new(),
             cancel: Arc::new(AtomicBool::new(false)),
             progress: None,
         }
@@ -192,12 +203,20 @@ impl VideoShrinker {
     }
 
     fn plan_options(&self) -> PlanOptions {
+        let hw_av1 = if self.config.preset == Preset::Av1Fast { self.hw_av1() } else { self.config.preset.hw_av1() };
+        let nv_uhq = || *self.nv_uhq.get_or_init(|| self.tools().is_some_and(|t| encode::nv_uhq_works(&t.ffmpeg)));
         PlanOptions {
             preset: self.config.preset,
             hw_h264: if self.config.preset.is_h264() { self.hw_h264() } else { None },
             hw_hevc: if self.config.preset.is_hevc() { self.hw_hevc() } else { None },
-            hw_av1: if self.config.preset == Preset::Av1Fast { self.hw_av1() } else { None },
+            hw_av1,
             expert: self.config.expert,
+            crf: match self.config.tuning.quality {
+                Quality::Fixed(q) => Some(q),
+                _ => None,
+            },
+            lower_fps: self.config.tuning.lower_fps,
+            nv_uhq: hw_av1 == Some(HwAv1::Nvenc) && nv_uhq(),
             drop_data_streams: self.config.drop_data_streams,
             allow_lossy_features: self.config.allow_lossy_features,
             threads: self.threads(),
@@ -214,6 +233,30 @@ impl VideoShrinker {
             probe::check_worth_it(info).map_err(Skip::NotWorthIt)?;
         }
         presets::build_plan(input, output, info, &self.plan_options()).map_err(Skip::NotWorthIt)
+    }
+
+    /// `opts` with the quality number for this video: the one the samples lead to, else the
+    /// typical one of its kind.
+    fn tuned(&self, tools: &FfmpegTools, input: &Path, info: &ProbeInfo, opts: PlanOptions, resuming: bool, cancel: &AtomicBool) -> Result<PlanOptions, Skip> {
+        let (Some(main), None) = (info.video(), opts.crf) else { return Ok(opts) };
+        let tuning = self.config.tuning;
+        // Intel and AMD encoders have no measured range to search. Kept segments were encoded
+        // with their own number.
+        let found = if resuming || presets::quality_range(&opts, main).is_none() || !self.has_vmaf() {
+            Err(String::new())
+        } else {
+            auto::find_quality(tools, input, info, &opts, tuning, self.config.min_saving, cancel)
+        };
+        match found {
+            _ if cancel.load(Ordering::Relaxed) => Err(Skip::Failed("encode cancelled".into())),
+            Ok(auto::Found::Use(q)) => Ok(PlanOptions { crf: Some(q), ..opts }),
+            Ok(auto::Found::LittleToGain(ratio)) => Err(Skip::NotWorthIt(if ratio >= 1.0 {
+                "already as small as it gets at this quality".into()
+            } else {
+                format!("would only save about {:.0}% at this quality", (1.0 - ratio) * 100.0)
+            })),
+            Err(_) => Ok(PlanOptions { crf: Some(presets::start_quality(&opts, main, tuning)), ..opts }),
+        }
     }
 
     /// [`Shrinker::shrink`] with an explicit progress callback and cancel flag.
@@ -255,7 +298,9 @@ impl VideoShrinker {
         if encodes_audio && !self.has_encoder(tools, audio_encoder) {
             return Err(Skip::Failed(format!("this ffmpeg build has no {audio_encoder} encoder")));
         }
-        let opts = self.plan_options();
+        let resuming = work_root.and_then(|root| segments::Manifest::progress_of(root, input)).is_some_and(|(kept, _)| kept > 0);
+        let opts = self.tuned(tools, input, &info, self.plan_options(), resuming, cancel)?;
+        let plan = presets::build_plan(input, output, &info, &opts).map_err(Skip::NotWorthIt)?;
         let every = self.config.segment_seconds;
         let segmented = work_root.filter(|root| {
             every > 0.0 && info.duration >= 2.0 * every && presets::segmentable(&info, &opts) && room_for_segments(root, input)
@@ -468,7 +513,7 @@ impl Shrinker for VideoShrinker {
             } else if probe::check_worth_it(&info).is_err() {
                 return 1.0;
             }
-            return presets::estimate_ratio_with_expert(&info, self.config.preset, self.config.expert);
+            return presets::estimate_ratio_with(&info, self.config.preset, self.config.expert, self.config.tuning);
         }
         presets::fallback_ratio_with_expert("", self.config.preset, self.config.expert)
     }

@@ -620,7 +620,13 @@ fn test_encode(ffmpeg: &Path, encoder: &str, pix_fmt: &str, extra: &[&str]) -> b
 /// with the settings [`HwAv1::quality_args`] uses (each listed one is tried on a tiny clip).
 pub fn detect_hw_av1(ffmpeg: &Path) -> Option<HwAv1> {
     let listed = EncoderSupport::from_names(&list_encoders(ffmpeg)).hw_av1_listed();
-    listed.into_iter().find(|hw| test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args()))
+    listed.into_iter().find(|hw| test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args(false)))
+}
+
+/// Whether NVENC AV1 takes `-tune uhq` here (needs a recent driver and ffmpeg).
+pub fn nv_uhq_works(ffmpeg: &Path) -> bool {
+    let hw = HwAv1::Nvenc;
+    test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(true), hw.quality_args(true))
 }
 
 /// The first hardware H.264 encoder that is both built in and actually works on this machine
@@ -659,7 +665,7 @@ pub fn detect_hw_all(ffmpeg: &Path, encoders: &[String]) -> (Option<HwH264>, Opt
         let av1_handles: Vec<_> = av1_list
             .iter()
             .copied()
-            .map(|hw| s.spawn(move || test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args()).then_some(hw)))
+            .map(|hw| s.spawn(move || test_encode(ffmpeg, hw.encoder(), hw.pix_fmt(false), hw.quality_args(false)).then_some(hw)))
             .collect();
 
         let h264 = h264_handles.into_iter().find_map(|h| h.join().ok().flatten());

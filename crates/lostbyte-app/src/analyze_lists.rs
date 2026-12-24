@@ -3,14 +3,17 @@
 //! treemap and the action bar) and Biggest files.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use lostbyte_core::format;
-use lostbyte_core::tree::NodeId;
+use lostbyte_core::classify::Labels;
+use lostbyte_core::tree::{NodeId, Tree};
 use slint::{ComponentHandle, Model, VecModel, Weak};
 
 use crate::lists::{self, Extra, FileList, Item};
 use crate::selection::Selection;
+use crate::temp_files_view::Warning;
 use crate::{AppWindow, FileItem, Shared};
 
 fn item_of(app: &Shared, id: NodeId) -> Option<Item> {
@@ -52,7 +55,7 @@ pub fn total_size(items: &[Item]) -> u64 {
     top_items(items).iter().map(|i| i.size).sum()
 }
 
-fn recycle_extra(items: &[Item], root: Option<u64>) -> Vec<Extra> {
+pub fn recycle_extra(items: &[Item], root: Option<u64>) -> Vec<Extra> {
     if items.iter().any(|i| Some(i.key) == root) {
         return Vec::new();
     }
@@ -73,8 +76,7 @@ pub fn recycle(app: &Shared, items: &[Item]) {
         let Some(tree) = a.tree.as_ref() else { return };
         let top = top_items(items);
         let ids: Vec<NodeId> = top.iter().filter_map(|i| NodeId::try_from(i.key).ok()).filter(|&id| id != tree.root()).collect();
-        let warnings: Vec<_> = ids.iter().filter_map(|&id| crate::deep_scan::warning(tree, &a.labels, id)).collect();
-        let warning = warnings.iter().find(|w| w.danger).or(warnings.first()).cloned();
+        let warning = strongest_warning(tree, &a.labels, &ids);
         let picked: Vec<_> = ids
             .iter()
             .map(|&id| {
@@ -84,6 +86,35 @@ pub fn recycle(app: &Shared, items: &[Item]) {
             .collect();
         (picked, warning)
     };
+    ask(picked, warning);
+}
+
+fn strongest_warning(tree: &Tree, labels: &Labels, ids: &[NodeId]) -> Option<Warning> {
+    let warnings: Vec<_> = ids.iter().filter_map(|&id| crate::deep_scan::warning(tree, labels, id)).collect();
+    warnings.iter().find(|w| w.danger).or(warnings.first()).cloned()
+}
+
+/// Asks to move files of another page (Shrink, the preview) to the Recycle Bin.
+pub fn recycle_files(paths: &[PathBuf]) {
+    let picked = paths
+        .iter()
+        .filter_map(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            let modified = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            Some((p.clone(), m.len(), modified, m.is_dir()))
+        })
+        .collect();
+    let mut warning = None;
+    crate::after_delete::with(|_, app| {
+        let a = app.borrow();
+        if let Some(tree) = &a.tree {
+            warning = strongest_warning(tree, &a.labels, &lostbyte_core::deleted::locate(tree, paths));
+        }
+    });
+    ask(picked, warning);
+}
+
+fn ask(picked: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>) {
     match picked.len() {
         0 => {}
         1 => {

@@ -3,6 +3,8 @@
 // Space, double-click or the right-click menu opens it; Esc closes. Logic in src/preview/.
 
 import { Theme, ThemedButton, Shimmer } from "theme.slint";
+import { IconButton } from "widgets.slint";
+import { TempFilesState } from "temp_files.slint";
 
 export global PreviewState {
     in-out property <bool> open;
@@ -30,42 +32,12 @@ export global PreviewState {
     callback close();
     callback open-file();
     callback open-folder();
+    callback delete-file();
     callback page-step(int);
     callback play-toggle();
     callback seek(float);
     callback scrub(float);
     callback step(int);
-}
-
-component IconButton inherits Rectangle {
-    in property <string> commands;
-    in property <string> label;
-    in property <bool> enabled: true;
-    callback clicked();
-    width: 34px;
-    height: 34px;
-    border-radius: Theme.radius;
-    background: !root.enabled ? transparent : ta.pressed ? Theme.track : ta.has-hover ? Theme.hover : transparent;
-    opacity: root.enabled ? 1 : 0.4;
-    animate background { duration: Theme.anim-fast; }
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
-    ta := TouchArea {
-        enabled: root.enabled;
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-    Path {
-        width: 16px;
-        height: 16px;
-        viewbox-width: 24;
-        viewbox-height: 24;
-        commands: root.commands;
-        stroke: Theme.text-soft;
-        stroke-width: 2px;
-        fill: transparent;
-    }
 }
 
 component SeekBar inherits Rectangle {
@@ -131,6 +103,11 @@ export component PreviewOverlay inherits Rectangle {
         shown = true;
         keys.focus();
     }
+    // The keyboard comes back after the delete question.
+    property <bool> asking: TempFilesState.confirm-open;
+    changed asking => {
+        if (!root.asking) { keys.focus(); }
+    }
     background: Theme.c.canvas.with-alpha(shown ? 0.78 : 0);
     animate background { duration: Theme.anim-fast; }
     TouchArea {
@@ -147,6 +124,7 @@ export component PreviewOverlay inherits Rectangle {
                 if (PreviewState.can-play) { PreviewState.play-toggle(); } else { PreviewState.close(); }
                 return accept;
             }
+            if (e.text == Key.Delete) { PreviewState.delete-file(); return accept; }
             if (e.text == Key.Return) { PreviewState.open-file(); return accept; }
             reject
         }
@@ -225,6 +203,16 @@ export component PreviewOverlay inherits Rectangle {
                             height: 32px;
                             text: "Open in Explorer";
                             clicked => { PreviewState.open-folder(); }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            width: self.min-width;
+                            height: 32px;
+                            text: "Delete";
+                            accessible-name: "Move to Recycle Bin";
+                            clicked => { PreviewState.delete-file(); }
                         }
                     }
                     VerticalLayout {

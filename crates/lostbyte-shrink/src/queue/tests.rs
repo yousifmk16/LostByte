@@ -1325,12 +1325,14 @@ fn cancel_job_persists_to_saved_run() {
 
 #[test]
 fn non_cancel_failure_with_cancelled_filename_is_not_masked_as_stopped() {
-    struct FailNamed;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct FailNamed(Arc<AtomicBool>);
     impl Shrinker for FailNamed {
         fn name(&self) -> &'static str { "failnamed" }
         fn accepts(&self, p: &Path) -> bool { p.extension().and_then(|e| e.to_str()) == Some("f") }
         fn estimate_ratio(&self, _: &Path) -> f64 { 0.5 }
         fn shrink(&self, p: &Path, _: &Path) -> Result<Candidate, Skip> {
+            self.0.store(true, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(80));
             Err(Skip::Failed(format!("broken file {}", p.display())))
         }
@@ -1338,12 +1340,15 @@ fn non_cancel_failure_with_cancelled_filename_is_not_masked_as_stopped() {
     }
     let env = Env::new();
     let mut reg = Registry::empty();
-    reg.add(Arc::new(FailNamed), Lossy::Never);
+    let started = Arc::new(AtomicBool::new(false));
+    reg.add(Arc::new(FailNamed(started.clone())), Lossy::Never);
     let paths = [env.file("cancelled_clip.f", 2000), env.file("other.f", 2000)];
     let mut opts = saving_options(&env);
     opts.workers = 1;
     let q = Queue::start(reg.plan(&paths), opts).unwrap();
-    std::thread::sleep(Duration::from_millis(20));
+    while !started.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(1));
+    }
     q.stop();
     let s = q.wait_timeout(WAIT).unwrap();
     assert!(matches!(s.jobs[0].state, JobState::Failed { .. }), "{:?}", s.jobs[0].state);

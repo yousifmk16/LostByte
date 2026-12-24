@@ -29,19 +29,25 @@ pub fn parse_filter_list(text: &str) -> Vec<String> {
 /// Every `subsample`-th frame is scored; 1 scores them all.
 /// `threads` caps libvmaf's threads (0 = up to 8).
 pub fn vmaf_args(candidate: &Path, original: &Path, width: u32, height: u32, subsample: u32, threads: usize) -> Vec<OsString> {
-    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-noautorotate", "-i"].iter().map(OsString::from).collect();
-    args.push(crate::path_arg(candidate));
-    args.extend(["-noautorotate", "-i"].iter().map(OsString::from));
-    args.push(crate::path_arg(original));
     let threads = match threads {
         0 => std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 8)),
         n => n.min(8),
     };
+    compare_args(candidate, original, width, height, &format!("libvmaf=n_subsample={}:n_threads={threads}", subsample.max(1)))
+}
+
+/// ffmpeg arguments that run `filter` on the two videos, frame against frame. Each frame meets
+/// the latest one of the original up to its time, and MKV rounds times to milliseconds: the
+/// original runs 2 ms ahead, or a third of the frames would meet the one before theirs.
+fn compare_args(candidate: &Path, original: &Path, width: u32, height: u32, filter: &str) -> Vec<OsString> {
+    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-noautorotate", "-i"].iter().map(OsString::from).collect();
+    args.push(crate::path_arg(candidate));
+    args.extend(["-noautorotate", "-i"].iter().map(OsString::from));
+    args.push(crate::path_arg(original));
     let graph = format!(
         "[0:V:0]setpts=PTS-STARTPTS,format=yuv420p[d];\
-         [1:V:0]setpts=PTS-STARTPTS,crop=min(iw\\,{width}):min(ih\\,{height}):0:0,scale={width}:{height}:flags=bicubic,format=yuv420p[r];\
-         [d][r]libvmaf=n_subsample={}:n_threads={threads}",
-        subsample.max(1)
+         [1:V:0]setpts=PTS-STARTPTS-0.002/TB,crop=min(iw\\,{width}):min(ih\\,{height}):0:0,scale={width}:{height}:flags=bicubic,format=yuv420p[r];\
+         [d][r]{filter}"
     );
     for a in ["-lavfi", graph.as_str(), "-f", "null", "-"] {
         args.push(OsStr::new(a).to_owned());
@@ -89,6 +95,21 @@ pub fn vmaf_score_cancel(
     }
 }
 
+/// Mean PSNR of the brightness, in dB.
+pub fn psnr_cancel(ffmpeg: &Path, candidate: &Path, original: &Path, width: u32, height: u32, threads: usize, cancel: &AtomicBool) -> Result<f64, String> {
+    let mut args = compare_args(candidate, original, width, height, "psnr");
+    if threads > 0 {
+        args.splice(0..0, ["-filter_threads".into(), threads.to_string().into()]);
+    }
+    let out = run_capture_cancel(ffmpeg, &args, cancel)?;
+    parse_psnr(&out.stderr).ok_or_else(|| "quality check could not run".into())
+}
+
+/// From "... PSNR y:46.12 u:50.01 ..."; the same picture gives infinity.
+fn parse_psnr(log: &str) -> Option<f64> {
+    log.lines().rev().find_map(|l| l.split_once("PSNR y:")?.1.split_whitespace().next()?.parse().ok())
+}
+
 /// Fails when `score` is under `min`.
 pub fn check_score(score: f64, min: f64) -> Result<(), String> {
     if score + 1e-9 < min {
@@ -101,6 +122,13 @@ pub fn check_score(score: f64, min: f64) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn psnr_line() {
+        assert_eq!(parse_psnr("x\n[Parsed_psnr_4 @ 01] PSNR y:46.12 u:50.0 v:51.0 average:47.0"), Some(46.12));
+        assert_eq!(parse_psnr("PSNR y:inf u:inf"), Some(f64::INFINITY));
+        assert_eq!(parse_psnr("nothing"), None);
+    }
 
     #[test]
     fn parses_the_score_line() {
