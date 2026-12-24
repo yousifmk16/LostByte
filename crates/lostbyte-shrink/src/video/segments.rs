@@ -84,12 +84,6 @@ impl Manifest {
         drop(f);
         fs::rename(&tmp, dir.join(MANIFEST))
     }
-
-    /// Kept segments of the work folder of `input`, as (kept, total), if it has any.
-    pub fn progress_of(root: &Path, input: &Path) -> Option<(usize, usize)> {
-        let m = Manifest::load(&work_dir(root, input))?;
-        Some((m.kept(), m.segments.len()))
-    }
 }
 
 /// `(pts seconds, keyframe)` of each video packet, from ffprobe's CSV
@@ -233,13 +227,10 @@ fn max_audio_gap(tools: &FfmpegTools, file: &Path, cancel: &AtomicBool) -> Resul
     Ok(worst)
 }
 
-/// Checks the joined file at every seam: exactly `frames` video frames with decode times
-/// that always increase, and audio with no gaps or steps back.
-pub fn check_seams(tools: &FfmpegTools, file: &Path, frames: u64) -> Result<(), String> {
-    check_seams_with(tools, None, file, frames, 0, &AtomicBool::new(false))
-}
-
-fn check_seams_with(
+/// Checks the joined file at every seam: `frames` video frames (give or take `frame_tol`) with
+/// decode times that always increase, and audio with no steps back and no gaps bigger than
+/// `source` has.
+pub(crate) fn check_seams(
     tools: &FfmpegTools,
     source: Option<&Path>,
     file: &Path,
@@ -325,7 +316,7 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
         format!("{:016x}-{}", fnv(text.join("\u{1f}").as_bytes()), run.every)
     };
     let source = PathBuf::from(crate::path_arg(input));
-    let family = presets::preset_family(run.opts.preset);
+    let family = run.opts.preset.codec().name();
     let mut manifest = match Manifest::load(&dir).filter(|m| can_reuse_manifest(m, &source, &meta, &key, family)) {
         Some(m) => m,
         None => {
@@ -422,7 +413,7 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
     }
     let frames: u64 = manifest.segments.iter().map(|s| s.frames).sum();
     let frame_tol = (total as u64).saturating_mul(4).max(4);
-    if let Err(e) = check_seams_with(run.tools, Some(input), output, frames, frame_tol, run.cancel) {
+    if let Err(e) = check_seams(run.tools, Some(input), output, frames, frame_tol, run.cancel) {
         return fail(if run.cancel.load(Ordering::Relaxed) {
             SegError::Cancelled
         } else {
@@ -462,7 +453,7 @@ fn plan(run: &Run<'_>, input: &Path, info: &ProbeInfo, meta: &fs::Metadata, sour
     }
     let first = packets.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
     let encoder_args = presets::segment_encoder_args(info, &run.opts).ok();
-    let preset_family = Some(presets::preset_family(run.opts.preset).to_string());
+    let preset_family = Some(run.opts.preset.codec().name().to_string());
     Ok(Manifest {
         source,
         size: meta.len(),

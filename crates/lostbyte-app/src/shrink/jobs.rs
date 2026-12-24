@@ -2,6 +2,7 @@
 //! settings both the Shrink and History pages share: where the change log lives and where
 //! originals go. The queue does the running (workers, pause, cancel, free-space check).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,11 +10,13 @@ use lostbyte_shrink::Shrinker;
 use lostbyte_shrink::pdf::PdfShrinker;
 use lostbyte_shrink::pipeline::{FolderRecycler, Recycler, TrashRecycler};
 use lostbyte_shrink::queue::{Action, CpuLimit, PlannedJob, QueueOptions, SavedRun};
-use lostbyte_shrink::video::{ExpertVideo, Preset, VideoConfig, VideoShrinker};
+use lostbyte_shrink::video::{Preset, VideoConfig, VideoShrinker};
+
+use serde::Deserialize;
 
 use super::modes::{self, Mode};
-use super::options::Options;
-use super::plan::{Job, Kind};
+use super::options::{Options, VideoSettings};
+use super::plan::{self, Job, Kind};
 
 /// Demo and test hook: use this change log instead of the real one, and keep originals in a
 /// `bin` folder next to it instead of the system Recycle Bin.
@@ -103,13 +106,16 @@ pub fn mode_from_tag(tag: &str) -> Option<Mode> {
 }
 
 /// What a saved run needs to be rebuilt after a restart: the options that change how files
-/// are shrunk, the video mode (0..=5), expert mode settings, and the scanned root.
+/// are shrunk, the video mode (0..=5), expert mode settings, the scanned root, and how each
+/// video of `jobs` is encoded.
 pub fn run_settings(
     opts: &Options,
     video_mode: usize,
     expert_enabled: bool,
     root: Option<&Path>,
+    jobs: &[Job],
 ) -> serde_json::Value {
+    let videos: HashMap<_, _> = jobs.iter().filter_map(|j| Some((j.path.to_string_lossy(), j.video?))).collect();
     serde_json::json!({
         "schema": super::options::OPTIONS_SCHEMA,
         "jpeg": opts.jpeg,
@@ -124,6 +130,7 @@ pub fn run_settings(
         "expert_speed": opts.expert_speed,
         "expert_audio": opts.expert_audio,
         "root": root.map(|r| r.to_string_lossy().into_owned()),
+        "videos": videos,
     })
 }
 
@@ -167,8 +174,13 @@ pub fn drop_unknown_jobs(run: &mut SavedRun) {
     run.jobs.retain(|j| kind_from_tag(&j.tag).is_some());
 }
 
-/// The page's jobs of a saved run, in its order. Call [`drop_unknown_jobs`] first.
-pub fn saved_jobs(run: &SavedRun, root: Option<&Path>) -> Vec<Job> {
+/// The page's jobs of a saved run, in its order; `page` is for videos of runs saved before
+/// each had its own settings. Call [`drop_unknown_jobs`] first.
+pub fn saved_jobs(run: &SavedRun, root: Option<&Path>, page: VideoSettings) -> Vec<Job> {
+    let video = |path: &Path| {
+        let own = run.settings.get("videos")?.get(path.to_string_lossy().as_ref())?;
+        VideoSettings::deserialize(own).ok()
+    };
     run.jobs
         .iter()
         .filter_map(|j| {
@@ -185,6 +197,7 @@ pub fn saved_jobs(run: &SavedRun, root: Option<&Path>) -> Vec<Job> {
                 size: j.size,
                 after: j.size.saturating_sub(j.estimated_saving),
                 mode: mode_from_tag(&j.tag),
+                video: (kind == Kind::Video).then(|| video(&j.path).unwrap_or(page)),
             })
         })
         .collect()
@@ -199,15 +212,17 @@ fn demo_segment_seconds() -> Option<f64> {
 
 /// The plan's jobs as queue jobs, in the same order (queue job id = index in `jobs`).
 /// The action follows the page's group, not the file extension.
-/// The video shrinker gets no thread cap of its own: each encode takes its threads from the
+/// Videos with the same settings share a shrinker. It gets no thread cap of its own: each encode takes its threads from the
 /// run's live CPU limit when it starts, so raising the limit speeds up the rest of the run.
-pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &Options) -> Vec<PlannedJob> {
+pub fn planned(jobs: &[Job], opts: &Options) -> Vec<PlannedJob> {
     let png: Arc<dyn Shrinker> = Arc::new(opts.png_shrinker());
     let jpeg: Arc<dyn Shrinker> = Arc::new(opts.jpeg_shrinker());
     let pdf: Arc<dyn Shrinker> = Arc::new(PdfShrinker::lossless());
-    let video = Arc::new(VideoShrinker::new(VideoConfig {
-        preset: video,
-        expert,
+    let shrinker = |s: VideoSettings| Arc::new(VideoShrinker::new(VideoConfig {
+        preset: plan::video_preset(s.mode),
+        expert: s.expert,
+        tuning: s.tuning,
+        min_saving: opts.min_saving(),
         drop_data_streams: true,
         allow_lossy_features: true,
         probe_for_estimate: false,
@@ -215,6 +230,11 @@ pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &
         segment_seconds: demo_segment_seconds().unwrap_or(lostbyte_shrink::video::DEFAULT_SEGMENT_SECONDS),
         ..VideoConfig::default()
     }));
+    let mut shrinkers = HashMap::new();
+    let mut video = |j: &Job| {
+        let settings = j.video.unwrap_or_else(|| opts.video(false));
+        Action::Video(Arc::clone(shrinkers.entry(settings).or_insert_with(|| shrinker(settings))))
+    };
     jobs.iter()
         .map(|j| {
             let ratio = if j.size > 0 {
@@ -224,13 +244,13 @@ pub fn planned(jobs: &[Job], video: Preset, expert: Option<ExpertVideo>, opts: &
             };
             let picked = j.mode.filter(|m| m.applies(j.kind)).and_then(|m| {
                 let action = match j.kind {
-                    Kind::Video => Action::Video(Arc::clone(&video)),
+                    Kind::Video => video(j),
                     k => Action::Shrink(modes::shrinker(k, m, opts)?),
                 };
                 Some((action, m.lossy(j.kind)))
             });
             let (action, lossy) = if let Some(p) = picked { p } else { match j.kind {
-                Kind::Video => (Action::Video(Arc::clone(&video)), true),
+                Kind::Video => (video(j), true),
                 Kind::Jpeg => (Action::Shrink(Arc::clone(&jpeg)), opts.jpeg_lossy() && ratio < JPEG_LOSSY_BELOW),
                 Kind::Png => (Action::Shrink(Arc::clone(&png)), false),
                 Kind::Pdf => (Action::Shrink(Arc::clone(&pdf)), false),
@@ -259,8 +279,6 @@ pub fn step_label(kind: Kind, preset: Preset) -> &'static str {
             Preset::HevcSlow => "encoding to H.265 (Slow)",
             Preset::H264Fast => "encoding to H.264 (Fast)",
             Preset::H264Slow => "encoding to H.264 (Slow)",
-            Preset::PlaysEverywhere => "encoding to H.264 on the graphics card",
-            Preset::SaveMore | Preset::FastAv1(_) => "encoding to AV1",
         },
         Kind::Jpeg => "optimizing JPEG",
         Kind::Png => "optimizing PNG (lossless)",
@@ -344,6 +362,7 @@ pub(crate) mod tests {
             size,
             after: size / 2,
             mode: None,
+            video: None,
         }
     }
 
@@ -363,21 +382,21 @@ pub(crate) mod tests {
             job(Kind::Pdf, "b.pdf".into(), 100),
             job(Kind::Jpeg, "c.jpg".into(), 100),
         ];
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
+        let p = planned(&jobs, &Options::default());
         assert_eq!(p.len(), 3);
         assert!(p[1].label.to_lowercase().contains("pdf"), "{}", p[1].label);
         assert!(p[2].lossy, "ratio 0.5 is a re-encode");
         assert!(!p[0].lossy && !p[1].lossy);
         assert_eq!(p[0].estimated_saving, 50);
         let lossless = Options { jpeg: 3, ..Options::default() };
-        let p = planned(&jobs, Preset::KeepQuality, None, &lossless);
+        let p = planned(&jobs, &lossless);
         assert!(!p[2].lossy, "lossless only never re-encodes");
     }
 
     #[test]
     fn a_saved_run_rebuilds_the_same_jobs_and_settings() {
         let root = PathBuf::from(if cfg!(windows) { r"D:\media" } else { "/media" });
-        let jobs = vec![
+        let mut jobs = vec![
             job(Kind::Video, root.join("trip").join("a.mp4"), 1000),
             job(Kind::Jpeg, root.join("b.jpg"), 400),
             job(Kind::Pdf, root.join("c.pdf"), 300),
@@ -394,8 +413,10 @@ pub(crate) mod tests {
             expert_audio: 2,
             ..Options::default()
         };
-        let settings = run_settings(&opts, 3, true, Some(&root));
-        let planned_jobs = planned(&jobs, Preset::HevcSlow, opts.expert_video(true), &opts);
+        let own = VideoSettings { mode: 0, ..opts.video(true) };
+        jobs[0].video = Some(own);
+        let settings = run_settings(&opts, 3, true, Some(&root), &jobs);
+        let planned_jobs = planned(&jobs, &opts);
         assert_eq!(planned_jobs[0].tag, "video");
         let saved = SavedRun::new(&planned_jobs, settings);
         let text = serde_json::to_string(&saved).unwrap();
@@ -408,7 +429,8 @@ pub(crate) mod tests {
         // Legacy saved run without video_mode falls back from video_preset.
         let (_, legacy_mode, legacy_ex, _) = settings_of(&serde_json::json!({"video_preset": 2}), &Options::default());
         assert_eq!((legacy_mode, legacy_ex), (4, false));
-        let again = saved_jobs(&back, r.as_deref());
+        let again = saved_jobs(&back, r.as_deref(), o.video(true));
+        assert_eq!((again[0].video, again[1].video), (Some(own), None));
         assert_eq!(again.iter().map(|j| j.kind).collect::<Vec<_>>(), vec![Kind::Video, Kind::Jpeg, Kind::Pdf]);
         assert_eq!(again[0].rel, Path::new("trip").join("a.mp4").to_string_lossy());
         assert_eq!((again[1].size, again[1].after), (jobs[1].size, jobs[1].after));
@@ -417,7 +439,7 @@ pub(crate) mod tests {
         back.jobs[1].tag = "wof".into();
         drop_unknown_jobs(&mut back);
         assert_eq!(back.jobs.len(), 2);
-        assert_eq!(saved_jobs(&back, r.as_deref()).iter().map(|j| j.kind).collect::<Vec<_>>(), vec![Kind::Video, Kind::Pdf]);
+        assert_eq!(saved_jobs(&back, r.as_deref(), o.video(true)).iter().map(|j| j.kind).collect::<Vec<_>>(), vec![Kind::Video, Kind::Pdf]);
     }
 
     #[test]
@@ -434,7 +456,7 @@ pub(crate) mod tests {
         jobs[2].mode = Some(Mode::Encode);
         jobs[3].mode = Some(Mode::Both);
         jobs[4].mode = Some(Mode::Both);
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
+        let p = planned(&jobs, &Options::default());
         assert!(p[0].lossy && !p[1].lossy);
         assert_eq!(p[2].label, "pdf (images)");
         assert!(p[2].lossy && !p[3].lossy && p[4].lossy && p[4].action.is_video());
@@ -443,7 +465,7 @@ pub(crate) mod tests {
         let mut saved = SavedRun::new(&p, serde_json::json!({}));
         drop_unknown_jobs(&mut saved);
         assert_eq!(saved.jobs.len(), 5);
-        let back = saved_jobs(&saved, None);
+        let back = saved_jobs(&saved, None, Options::default().video(false));
         assert_eq!(back.iter().map(|j| j.mode).collect::<Vec<_>>(), jobs.iter().map(|j| j.mode).collect::<Vec<_>>());
         assert_eq!(kind_from_tag("jpeg+nope"), None);
         assert_eq!(kind_from_tag("pdf+compress"), Some(Kind::Pdf));
@@ -464,7 +486,7 @@ pub(crate) mod tests {
         cpu.set(5);
         assert_eq!(o.cpu.percent(), 5, "the queue shares the page's limit");
         let jobs = vec![job(Kind::Video, "a.mp4".into(), 100)];
-        let p = planned(&jobs, Preset::KeepQuality, None, &Options::default());
+        let p = planned(&jobs, &Options::default());
         let Action::Video(v) = &p[0].action else {
             panic!("video job expected");
         };
@@ -485,7 +507,7 @@ pub(crate) mod tests {
             job(Kind::Png, bad.clone(), 100_000),
         ];
         let q = Queue::start(
-            planned(&jobs, Preset::KeepQuality, None, &Options::default()),
+            planned(&jobs, &Options::default()),
             test_options(&dir),
         )
         .unwrap();

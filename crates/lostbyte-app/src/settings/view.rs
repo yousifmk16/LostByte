@@ -158,7 +158,6 @@ pub fn theme_colors(s: &Settings) -> ThemeColors {
     ThemeColors {
         dark: t.dark,
         canvas: color(t.canvas),
-        chrome: color(t.chrome),
         surface: color(t.surface),
         panel: color(t.panel),
         control: color(t.control),

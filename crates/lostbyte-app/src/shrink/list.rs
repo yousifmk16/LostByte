@@ -6,8 +6,9 @@ use std::path::PathBuf;
 
 use slint::{ComponentHandle, Model};
 
-use super::{FEW_FILES, MAX_FILES, update, with_ctl, with_ui};
+use super::{own, shown_items, update, with_ctl, with_ui};
 use crate::ShrinkState;
+use crate::analyze_lists::{recycle_extra, recycle_files};
 use crate::lists::{self, Extra, FileList, Item};
 use crate::selection::Selection;
 
@@ -48,13 +49,7 @@ fn at(heights: &[f32], y: f32) -> i64 {
 
 /// Paths and sizes of the rows the opened group shows, top to bottom.
 fn rows() -> Vec<(PathBuf, u64)> {
-    with_ctl(|c| {
-        let limit = if c.show_all { MAX_FILES } else { FEW_FILES };
-        c.expanded
-            .and_then(|g| c.groups.get(g))
-            .map(|g| g.items.iter().take(limit).map(|i| (i.path.clone(), i.size)).collect())
-            .unwrap_or_default()
-    })
+    with_ctl(|c| shown_items(c).iter().map(|i| (i.path.clone(), i.size)).collect())
 }
 
 /// Ticks (`on`) or unticks the selected files of the opened group.
@@ -117,6 +112,7 @@ impl FileList for ShrinkList {
                     }
                 }
             }
+            with_ctl(|c| own::show(&ui, c));
         });
     }
 
@@ -126,18 +122,25 @@ impl FileList for ShrinkList {
         }
         let n = items.len();
         let what = if n == 1 { "this file".to_string() } else { format!("these {n} files") };
-        vec![
+        let mut out = vec![
             Extra { id: "tick", label: "Tick".into(), detail: format!("Shrink {what} with the plan"), danger: false },
             Extra { id: "untick", label: "Untick".into(), detail: format!("Leave {what} out of the plan"), danger: false },
-        ]
+        ];
+        out.extend(recycle_extra(items, None));
+        out
     }
 
     fn run_extra(&self, id: &str, items: &[Item]) {
         match id {
             "tick" => tick(items, true),
             "untick" => tick(items, false),
+            "recycle" if !with_ctl(|c| c.running()) => recycle_files(&items.iter().map(|i| i.path.clone()).collect::<Vec<_>>()),
             _ => {}
         }
+    }
+
+    fn delete_id(&self) -> Option<&'static str> {
+        Some("recycle")
     }
 }
 

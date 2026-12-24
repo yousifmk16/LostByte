@@ -163,11 +163,13 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
     let now = std::time::SystemTime::now();
     let mut total = temp::Report::default();
     let mut problems = Vec::new();
+    // One for the whole run: a file can have one name in each of two folders.
+    let freed = lostbyte_core::safe_dir::Freed::new(&c.done);
     for (place, dir) in places {
         if c.cancel.load(Ordering::Relaxed) {
             break;
         }
-        match temp::clean(dir, place.keep_newer_than(), now, &c.cancel, &c.done) {
+        match temp::clean(dir, place.keep_newer_than(), now, &c.cancel, &freed) {
             Ok(r) => {
                 total.add(&r);
                 let entry = temp::LogEntry {
@@ -198,7 +200,7 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
             problems.push(why);
             continue;
         }
-        match builds::remove(dir, &c.cancel, &c.done) {
+        match builds::remove(dir, &c.cancel, &freed) {
             Ok(r) => {
                 total.deleted += r.deleted;
                 total.freed += r.freed;

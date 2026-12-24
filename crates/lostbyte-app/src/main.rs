@@ -87,11 +87,10 @@ struct App {
     hidden_bytes: u64,
     /// Bytes and file count per extension.
     breakdown: Vec<(String, u64, u64)>,
-    /// Where something was deleted that `tree` may still list, whether that is being looked
-    /// into, and whether the Shrink page's plan may still list it.
+    /// Where something was deleted that `tree` may still list, and whether that is being looked
+    /// into.
     deleted: Vec<PathBuf>,
     catching_up: bool,
-    shrink_stale: bool,
     /// While a split handle is dragged the treemap redraws at most this often.
     last_render: Instant,
     last_treemap_size: (u32, u32),
@@ -135,7 +134,6 @@ impl App {
             breakdown: Vec::new(),
             deleted: Vec::new(),
             catching_up: false,
-            shrink_stale: false,
             last_render: Instant::now(),
             last_treemap_size: (0, 0),
             resize_timer: Timer::default(),
@@ -505,11 +503,9 @@ fn settle_rows(app: &Shared) {
 
 fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     let a = app.clone();
-    let last_expert = std::cell::Cell::new(settings::current().shrink_expert);
     view.on_change(move |ui, s| {
         let style = treemap_style(s);
         let hidden_changed = a.borrow().style.show_hidden != style.show_hidden;
-        let expert_changed = last_expert.replace(s.shrink_expert) != s.shrink_expert;
         let restyle = {
             let mut app = a.borrow_mut();
             app.motion = s.motion_factor();
@@ -526,14 +522,11 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         if restyle {
             render_treemap(ui, &a, Zoom::None);
         }
-        if expert_changed {
-            shrink_view::on_settings_changed(ui);
-        }
+        shrink_view::on_settings_changed(ui, s);
     });
-    let (w, v, a) = (ui.as_weak(), view.clone(), app.clone());
+    let (w, v) = (ui.as_weak(), view.clone());
     ui.on_page_changed(move |page| {
         let Some(ui) = w.upgrade() else { return };
-        after_delete::refresh_shrink(&ui, &a);
         if page == temp_files_view::PAGE {
             temp_files_view::page_opened();
         }
@@ -805,7 +798,6 @@ fn connect(ui: &AppWindow, app: &Shared) {
     });
 }
 
-/// Shows the saved result of the last scan of `path` (if any) through the normal finish path.
 /// Runs the search box's query over the scan and shows the best matches.
 fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     let (tree, show) = {
@@ -834,18 +826,23 @@ fn show_found(ui: &AppWindow, app: &Shared, tree: &Tree, ids: &[NodeId]) {
     ui.set_search_results(ModelRc::new(VecModel::from(items)));
 }
 
-fn load_cached(ui: &AppWindow, app: &Shared, path: &str) {
+/// Hands the scan thread's result to the UI thread.
+fn deliver(ui: &AppWindow, app: &Shared) -> impl FnOnce(Outcome) + Send + use<> {
     let inbox = app.borrow().inbox.clone();
     let weak = ui.as_weak();
-    let deliver = move |outcome: Outcome| {
+    move |outcome: Outcome| {
         *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
                 ui.invoke_scan_finished();
             }
         });
-    };
-    let _ = scan_task::spawn_cached(PathBuf::from(path.trim()), deliver);
+    }
+}
+
+/// Shows the saved result of the last scan of `path` (if any) through the normal finish path.
+fn load_cached(ui: &AppWindow, app: &Shared, path: &str) {
+    let _ = scan_task::spawn_cached(PathBuf::from(path.trim()), deliver(ui, app));
 }
 
 /// Folder for exports: Documents if it exists, else the home folder, else the temp folder.
@@ -950,17 +947,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     ui.set_has_tree(false);
     ui.set_can_go_up(false);
 
-    let inbox = app.borrow().inbox.clone();
-    let weak = ui.as_weak();
-    let deliver = move |outcome: Outcome| {
-        *inbox.lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = weak.upgrade() {
-                ui.invoke_scan_finished();
-            }
-        });
-    };
-    let running = match scan_task::spawn(PathBuf::from(&path), deliver) {
+    let running = match scan_task::spawn(PathBuf::from(&path), deliver(ui, app)) {
         Ok(r) => r,
         Err(e) => {
             ui.set_status(format!("Could not start the scan: {e}").into());
@@ -1064,7 +1051,6 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
         a.hold(tree.clone(), derived);
         a.model.set_tree(Some(tree), a.kinds.clone(), a.labels.clone());
         a.focus = root;
-        a.shrink_stale = false;
         ui.set_has_tree(a.tree.is_some());
     }
     show_volume(ui, app);

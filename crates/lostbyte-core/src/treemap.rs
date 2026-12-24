@@ -238,6 +238,10 @@ mod tests {
     use super::*;
     use crate::tree::{NO_PARENT, RawEntry, Tree};
 
+    fn entry(name: &str, parent: NodeId, size: u64, is_dir: bool, hidden: bool) -> RawEntry {
+        RawEntry { name: name.into(), parent, size, is_dir, hidden, modified: 0 }
+    }
+
     #[test]
     fn squarify_covers_the_area() {
         let r = Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 };
@@ -254,7 +258,7 @@ mod tests {
 
     #[test]
     fn layout_and_hit() {
-        let e = |name: &str, parent, size, is_dir| RawEntry { name: Into::into(name), parent, size, is_dir, hidden: false, modified: 0 };
+        let e = |name: &str, parent, size, is_dir| entry(name, parent, size, is_dir, false);
         let tree = Tree::build(
             vec![e("root", NO_PARENT, 0, true), e("big.bin", 0, 300, false), e("small.bin", 0, 100, false)],
             0,
@@ -269,7 +273,7 @@ mod tests {
 
     #[test]
     fn hidden_items_leave_the_map_to_the_rest() {
-        let e = |name: &str, parent, size, hidden| RawEntry { name: Into::into(name), parent, size, is_dir: false, hidden, modified: 0 };
+        let e = |name: &str, parent, size, hidden| entry(name, parent, size, false, hidden);
         let mut entries = vec![e("root", NO_PARENT, 0, false), e("pagefile.sys", 0, 300, true), e("a.bin", 0, 100, false)];
         entries[0].is_dir = true;
         let tree = Tree::build(entries, 0);
@@ -284,14 +288,7 @@ mod tests {
 
     #[test]
     fn hidden_subfolder_does_not_inflate_visible_parent() {
-        let e = |name: &str, parent, size, is_dir, hidden| RawEntry {
-            name: Into::into(name),
-            parent,
-            size,
-            is_dir,
-            hidden,
-            modified: 0,
-        };
+        let e = entry;
         let tree = Tree::build(
             vec![
                 e("C:\\", NO_PARENT, 0, true, false),   // 0
@@ -314,14 +311,7 @@ mod tests {
 
     #[test]
     fn non_dir_root_with_hidden_off_still_emits_block() {
-        let e = |name: &str, parent, size, is_dir| RawEntry {
-            name: Into::into(name),
-            parent,
-            size,
-            is_dir,
-            hidden: false,
-            modified: 0,
-        };
+        let e = |name: &str, parent, size, is_dir| entry(name, parent, size, is_dir, false);
         let tree = Tree::build(vec![e("root", NO_PARENT, 0, true), e("solo.bin", 0, 500, false)], 0);
         let r = Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 };
         let blocks = layout_shown(&tree, 1, r, 2.0, false);

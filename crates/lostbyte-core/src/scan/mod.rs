@@ -209,7 +209,6 @@ pub fn scan_many_with_cache_in(paths: &[PathBuf], progress: &Progress, cache_dir
     Ok(CachedScan { timed, source: Source::FullScan, cache_note: (!notes.is_empty()).then(|| format!("not scanned: {}", notes.join("; "))) })
 }
 
-/// [`scan_with_cache`] with an explicit cache folder.
 /// True while any scan runs in this process, so background work can wait instead of competing for the disk.
 pub fn is_running() -> bool {
     RUNNING.load(std::sync::atomic::Ordering::Relaxed) > 0
@@ -223,24 +222,21 @@ static CACHE_SAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
 /// Runs a cache save off the scan critical path. Call [`flush_cache_saves`] before reading back
 /// a cache written moments ago or when exiting the app.
 fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
-    {
-        let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
-        *count += 1;
-    }
+    *CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     let res = std::thread::Builder::new().name("lostbyte-cache-save".into()).spawn(move || {
         job();
-        let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
-        *count -= 1;
-        if *count == 0 {
-            CACHE_SAVES.1.notify_all();
-        }
+        cache_save_done();
     });
     if res.is_err() {
-        let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
-        *count -= 1;
-        if *count == 0 {
-            CACHE_SAVES.1.notify_all();
-        }
+        cache_save_done();
+    }
+}
+
+fn cache_save_done() {
+    let mut count = CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner());
+    *count -= 1;
+    if *count == 0 {
+        CACHE_SAVES.1.notify_all();
     }
 }
 
@@ -267,6 +263,7 @@ impl Drop for RunningGuard {
     }
 }
 
+/// [`scan_with_cache`] with an explicit cache folder.
 pub fn scan_with_cache_in(path: &Path, progress: &Progress, cache_dir: &Path) -> Result<CachedScan, ScanError> {
     let _running = RunningGuard::new();
     match walk::scan_pool() {

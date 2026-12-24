@@ -110,25 +110,14 @@ pub struct Probe<'a> {
 impl Probe<'_> {
     /// The real environment, registry and files of this PC.
     pub fn this_pc<R: FnOnce(&Probe) -> T, T>(f: R) -> T {
-        let read = |p: &Path| -> Option<String> {
-            let meta = std::fs::metadata(p).ok()?;
-            if meta.len() > 64 * 1024 {
-                return None;
-            }
-            std::fs::read_to_string(p).ok()
-        };
-        let list = |p: &Path| -> Vec<String> {
-            std::fs::read_dir(p)
-                .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
-                .unwrap_or_default()
-        };
+        let read = |p: &Path| super::read_up_to(p, 64 * 1024);
         let probe = Probe {
             path_var: std::env::var("PATH").unwrap_or_default(),
             java_home: std::env::var("JAVA_HOME").ok(),
             registered_python: super::installed::registered_python(),
             npm_global: std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("npm")),
             read: &read,
-            list: &list,
+            list: &super::file_names,
         };
         f(&probe)
     }

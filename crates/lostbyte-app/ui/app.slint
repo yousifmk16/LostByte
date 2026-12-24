@@ -1,5 +1,5 @@
 import { LineEdit, ListView, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
-import { Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
+import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
 import { ShrinkState, ShrinkPage, CpuLimit, RunBar } from "shrink.slint";
 import { TempFilesState, TempFilesPage, ConfirmDialog } from "temp_files.slint";
@@ -581,7 +581,7 @@ export component AppWindow inherits Window {
         keys.focus();
     }
 
-    in property <string> app-version: "0.1.1";
+    in property <string> app-version: "0.3.0";
     in-out property <int> page: 0;
     callback page-changed(int);
     changed page => {
@@ -1463,16 +1463,7 @@ export component AppWindow inherits Window {
                                         Chevron { turn: 1; tone: root.scanning ? Theme.text-faint : Theme.text-muted; }
                                     }
                                 }
-                                Rectangle {
-                                    visible: pk-fs.has-focus;
-                                    x: -3px;
-                                    y: -3px;
-                                    width: parent.width + 6px;
-                                    height: parent.height + 6px;
-                                    border-radius: 12px;
-                                    border-width: 2px;
-                                    border-color: Theme.focus;
-                                }
+                                FocusRing { visible: pk-fs.has-focus; radius: 12px; }
                             }
                             VerticalLayout {
                                 horizontal-stretch: 1;
@@ -2133,11 +2124,12 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if TempFilesState.confirm-open: ConfirmDialog {
+            if PreviewState.open: PreviewOverlay {
                 width: parent.width;
                 height: parent.height;
             }
-            if PreviewState.open: PreviewOverlay {
+            // Over the preview, which can ask to delete its file.
+            if TempFilesState.confirm-open: ConfirmDialog {
                 width: parent.width;
                 height: parent.height;
             }

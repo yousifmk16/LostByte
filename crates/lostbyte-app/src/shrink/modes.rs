@@ -84,7 +84,7 @@ pub fn menu_modes(kinds: &[Kind]) -> Vec<Mode> {
 /// Shrink-page kind of a file by its extension, or `None` for files no shrinker takes.
 pub fn kind_of(path: &Path) -> Option<Kind> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
-    if lostbyte_shrink::video::VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+    if lostbyte_shrink::video::presets::VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         return Some(Kind::Video);
     }
     match ext.as_str() {
@@ -148,7 +148,7 @@ pub fn fallback_ratio(kind: Kind, mode: Mode, preset: Preset) -> f64 {
         return 1.0;
     }
     let r = match kind {
-        Kind::Video => lostbyte_shrink::video::presets::fallback_ratio("", preset),
+        Kind::Video => lostbyte_shrink::video::presets::fallback_ratio("", preset, None),
         Kind::Jpeg => match mode {
             Mode::Compress => 0.93,
             Mode::Encode | Mode::Both => 0.70,

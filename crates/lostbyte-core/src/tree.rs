@@ -286,44 +286,9 @@ impl NameArena {
         if b0 == b1 {
             let off0 = start - b0 * NAME_BLOCK_BYTES;
             let off1 = end - b0 * NAME_BLOCK_BYTES;
-            let name = NAME_CACHE.with(|cell| {
-                let mut cache = cell.borrow_mut();
-                cache.tick = cache.tick.wrapping_add(1);
-                let tick = cache.tick;
-                if let Some(idx) = cache.slots.iter().position(|e| e.arena_id == self.arena_id && e.block == b0 as u32) {
-                    cache.slots[idx].use_tick = tick;
-                    let data = &cache.slots[idx].data;
-                    let s = if off1 <= data.len() {
-                        unsafe { std::str::from_utf8_unchecked(&data[off0..off1]) }
-                    } else {
-                        ""
-                    };
-                    return NameStr::from_str_slice(s);
-                }
-                let decomp = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                    self.block_range(b0),
-                    NAME_BLOCK_BYTES,
-                )
-                .unwrap_or_default();
-                let idx = if cache.slots.len() < NAME_CACHE_SLOTS {
-                    cache.slots.push(NameCacheEntry { arena_id: self.arena_id, block: b0 as u32, use_tick: tick, data: decomp });
-                    cache.slots.len() - 1
-                } else {
-                    let lru = cache
-                        .slots
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, e)| e.use_tick)
-                        .map_or(0, |(i, _)| i);
-                    cache.slots[lru] = NameCacheEntry { arena_id: self.arena_id, block: b0 as u32, use_tick: tick, data: decomp };
-                    lru
-                };
-                let data = &cache.slots[idx].data;
-                let s = if off1 <= data.len() {
-                    unsafe { std::str::from_utf8_unchecked(&data[off0..off1]) }
-                } else {
-                    ""
-                };
+            // Copied out, so `f` may read other names while the cache is not borrowed.
+            let name = self.with_block(b0, |data| {
+                let s = data.get(off0..off1).map_or("", |b| unsafe { std::str::from_utf8_unchecked(b) });
                 NameStr::from_str_slice(s)
             });
             f(name.as_ref())
@@ -333,7 +298,7 @@ impl NameArena {
                 let b_start = b * NAME_BLOCK_BYTES;
                 let lo = start.saturating_sub(b_start);
                 let hi = (end - b_start).min(NAME_BLOCK_BYTES);
-                self.with_block_bytes(b, |bytes| {
+                self.with_block(b, |bytes| {
                     let hi = hi.min(bytes.len());
                     if lo < hi {
                         buf.extend_from_slice(&bytes[lo..hi]);
@@ -345,15 +310,15 @@ impl NameArena {
         }
     }
 
-    fn with_block_bytes(&self, block: usize, f: impl FnOnce(&[u8])) {
+    /// Runs `f` on the unpacked bytes of `block`, kept for the next names in it.
+    fn with_block<R>(&self, block: usize, f: impl FnOnce(&[u8]) -> R) -> R {
         NAME_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             cache.tick = cache.tick.wrapping_add(1);
             let tick = cache.tick;
             if let Some(idx) = cache.slots.iter().position(|e| e.arena_id == self.arena_id && e.block == block as u32) {
                 cache.slots[idx].use_tick = tick;
-                f(&cache.slots[idx].data);
-                return;
+                return f(&cache.slots[idx].data);
             }
             let decomp = miniz_oxide::inflate::decompress_to_vec_with_limit(
                 self.block_range(block),
@@ -373,8 +338,8 @@ impl NameArena {
                 cache.slots[lru] = NameCacheEntry { arena_id: self.arena_id, block: block as u32, use_tick: tick, data: decomp };
                 lru
             };
-            f(&cache.slots[idx].data);
-        });
+            f(&cache.slots[idx].data)
+        })
     }
 
     fn decompress_all(&self) -> Vec<u8> {

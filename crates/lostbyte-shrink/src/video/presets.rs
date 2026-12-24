@@ -4,23 +4,17 @@
 use std::ffi::OsString;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
+use super::auto::{Quality, Tuning, VideoKind, lowered_fps};
 use super::probe::{ProbeInfo, StreamInfo, StreamKind, is_modern_codec};
 
 /// What the user picked in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Preset {
-    /// SVT-AV1 CRF 28, preset 6, Opus 128k stereo. Visually close to the original (AV1 Slow).
+    /// SVT-AV1 at preset 4 + Opus. Visually close to the original (AV1 Slow).
     #[default]
     KeepQuality,
-    /// SVT-AV1 CRF 35: noticeably smaller, some softening.
-    SaveMore,
-    /// H.264 through a hardware encoder (never libx264, which is GPL) for old players/TVs.
-    PlaysEverywhere,
-    /// AV1 through a GPU encoder (NVENC, Quick Sync or AMF) at constant quality + Opus:
-    /// many times faster than SVT-AV1, files somewhat bigger than [`Preset::KeepQuality`].
-    /// Pick the encoder with [`crate::video::VideoShrinker::hw_av1`] or
-    /// [`crate::video::encoders_available`].
-    FastAv1(HwAv1),
     /// AV1 Fast: GPU AV1 when available (and SDR), else fast SVT-AV1 (preset 8, CRF 30).
     Av1Fast,
     /// H.265 (HEVC) Fast through a hardware GPU encoder (never libx265, which is GPL).
@@ -34,7 +28,7 @@ pub enum Preset {
 }
 
 /// Optional manual overrides unlocked by Settings -> Expert mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExpertVideo {
     /// Quality level (CRF/CQ): 18..=40 (lower = sharper, larger).
     pub crf: u32,
@@ -48,9 +42,6 @@ impl Preset {
     pub fn label(self) -> &'static str {
         match self {
             Preset::KeepQuality => "AV1 · Slow",
-            Preset::SaveMore => "Save more",
-            Preset::PlaysEverywhere => "Plays everywhere",
-            Preset::FastAv1(_) => "Fast (GPU AV1)",
             Preset::Av1Fast => "AV1 · Fast",
             Preset::HevcFast => "H.265 · Fast",
             Preset::HevcSlow => "H.265 · Slow",
@@ -59,16 +50,21 @@ impl Preset {
         }
     }
 
+    /// The codec this preset encodes to.
+    pub fn codec(self) -> VideoCodec {
+        match self {
+            Preset::KeepQuality | Preset::Av1Fast => VideoCodec::Av1,
+            Preset::HevcFast | Preset::HevcSlow => VideoCodec::Hevc,
+            Preset::H264Fast | Preset::H264Slow => VideoCodec::H264,
+        }
+    }
+
     pub fn is_h264(self) -> bool {
-        matches!(self, Preset::PlaysEverywhere | Preset::H264Fast | Preset::H264Slow)
+        self.codec() == VideoCodec::H264
     }
 
     pub fn is_hevc(self) -> bool {
-        matches!(self, Preset::HevcFast | Preset::HevcSlow)
-    }
-
-    pub fn is_av1(self) -> bool {
-        matches!(self, Preset::KeepQuality | Preset::SaveMore | Preset::FastAv1(_) | Preset::Av1Fast)
+        self.codec() == VideoCodec::Hevc
     }
 
     pub fn uses_aac(self) -> bool {
@@ -78,182 +74,157 @@ impl Preset {
     pub fn default_crf(self) -> u32 {
         match self {
             Preset::KeepQuality => 33,
-            Preset::SaveMore => 37,
             Preset::Av1Fast => 35,
-            Preset::FastAv1(_) => 34,
             Preset::HevcFast => 26,
             Preset::HevcSlow => 23,
             Preset::H264Fast => 25,
             Preset::H264Slow => 22,
-            Preset::PlaysEverywhere => 23,
         }
     }
 
-    /// The GPU AV1 encoder of [`Preset::FastAv1`].
-    pub fn hw_av1(self) -> Option<HwAv1> {
-        match self {
-            Preset::FastAv1(hw) => Some(hw),
-            _ => None,
-        }
-    }
-
-    fn av1_crf(self) -> Option<u32> {
-        match self {
-            Preset::KeepQuality => Some(33),
-            Preset::SaveMore => Some(37),
-            Preset::Av1Fast => Some(35),
-            Preset::PlaysEverywhere
-            | Preset::FastAv1(_)
-            | Preset::HevcFast
-            | Preset::HevcSlow
-            | Preset::H264Fast
-            | Preset::H264Slow => None,
-        }
+    fn is_fast(self) -> bool {
+        matches!(self, Preset::Av1Fast | Preset::HevcFast | Preset::H264Fast)
     }
 }
 
 /// SVT-AV1 speed preset (0 slowest .. 13 fastest).
-pub const SVT_PRESET: u32 = 6;
+pub const SVT_PRESET: u32 = 4;
 /// Opus bitrate per stereo pair.
 pub const OPUS_BPS_PER_PAIR: u64 = 96_000;
-/// AAC bitrate per stereo pair for "Plays everywhere".
+/// AAC bitrate per stereo pair for the H.264 presets.
 pub const AAC_BPS_PER_PAIR: u64 = 160_000;
 
-/// Hardware H.264 encoders, in the order they are tried.
+/// The video codecs LostByte encodes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HwH264 {
+pub enum VideoCodec {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    /// The codec's name as saved in `segments.json`.
+    pub fn name(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "h264",
+            VideoCodec::Hevc => "hevc",
+            VideoCodec::Av1 => "av1",
+        }
+    }
+}
+
+/// GPU encoder families, in the order they are tried. An ffmpeg build lists them even without
+/// such a GPU, so detection test-encodes ([`crate::video::encode::detect_hw`]). AV1 needs an
+/// RTX 40+ (NVENC), Arc / Core Ultra (Quick Sync) or RX 7000+ (AMF) GPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwEncoder {
     Nvenc,
     Qsv,
     Amf,
 }
 
-impl HwH264 {
-    pub const ALL: [HwH264; 3] = [HwH264::Nvenc, HwH264::Qsv, HwH264::Amf];
+impl HwEncoder {
+    pub const ALL: [HwEncoder; 3] = [HwEncoder::Nvenc, HwEncoder::Qsv, HwEncoder::Amf];
 
-    pub fn encoder(self) -> &'static str {
+    pub fn encoder(self, codec: VideoCodec) -> &'static str {
+        match (codec, self) {
+            (VideoCodec::H264, HwEncoder::Nvenc) => "h264_nvenc",
+            (VideoCodec::H264, HwEncoder::Qsv) => "h264_qsv",
+            (VideoCodec::H264, HwEncoder::Amf) => "h264_amf",
+            (VideoCodec::Hevc, HwEncoder::Nvenc) => "hevc_nvenc",
+            (VideoCodec::Hevc, HwEncoder::Qsv) => "hevc_qsv",
+            (VideoCodec::Hevc, HwEncoder::Amf) => "hevc_amf",
+            (VideoCodec::Av1, HwEncoder::Nvenc) => "av1_nvenc",
+            (VideoCodec::Av1, HwEncoder::Qsv) => "av1_qsv",
+            (VideoCodec::Av1, HwEncoder::Amf) => "av1_amf",
+        }
+    }
+
+    /// Input pixel format: 10-bit sources stay 10-bit (`p010le`), except in 8-bit H.264. NVENC
+    /// AV1 always gets 10-bit, which avoids banding and makes smaller files.
+    pub fn pix_fmt(self, codec: VideoCodec, ten_bit: bool) -> &'static str {
         match self {
-            HwH264::Nvenc => "h264_nvenc",
-            HwH264::Qsv => "h264_qsv",
-            HwH264::Amf => "h264_amf",
+            _ if ten_bit && codec != VideoCodec::H264 => "p010le",
+            HwEncoder::Nvenc if codec == VideoCodec::Av1 => "p010le",
+            HwEncoder::Qsv => "nv12",
+            HwEncoder::Nvenc | HwEncoder::Amf => "yuv420p",
         }
     }
 
-    pub fn pix_fmt(self) -> &'static str {
-        match self {
-            HwH264::Qsv => "nv12",
-            HwH264::Nvenc | HwH264::Amf => "yuv420p",
-        }
-    }
-
-    /// Constant-quality settings roughly matching x264 CRF 23.
-    pub fn quality_args(self) -> &'static [&'static str] {
-        match self {
-            HwH264::Nvenc => &["-preset", "p5", "-rc", "vbr", "-cq", "23", "-b", "0"],
-            HwH264::Qsv => &["-preset", "slow", "-global_quality", "23"],
-            HwH264::Amf => &["-quality", "quality", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23", "-qp_b", "25"],
-        }
-    }
-
-    /// Fast vs Slow hardware H.264 quality profiles.
-    pub fn quality_args_for(self, fast: bool) -> &'static [&'static str] {
-        match (self, fast) {
-            (HwH264::Nvenc, true) => &["-preset", "p3", "-rc", "vbr", "-cq", "25", "-b", "0"],
-            (HwH264::Nvenc, false) => &["-preset", "p6", "-rc", "vbr", "-cq", "22", "-b", "0"],
-            (HwH264::Qsv, true) => &["-preset", "fast", "-global_quality", "25"],
-            (HwH264::Qsv, false) => &["-preset", "slow", "-global_quality", "22"],
-            (HwH264::Amf, true) => &["-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "25", "-qp_b", "27"],
-            (HwH264::Amf, false) => &["-quality", "quality", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22", "-qp_b", "24"],
-        }
-    }
-}
-
-/// Hardware H.265 (HEVC) encoders, in the order they are tried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HwHevc {
-    Nvenc,
-    Qsv,
-    Amf,
-}
-
-impl HwHevc {
-    pub const ALL: [HwHevc; 3] = [HwHevc::Nvenc, HwHevc::Qsv, HwHevc::Amf];
-
-    pub fn encoder(self) -> &'static str {
-        match self {
-            HwHevc::Nvenc => "hevc_nvenc",
-            HwHevc::Qsv => "hevc_qsv",
-            HwHevc::Amf => "hevc_amf",
-        }
-    }
-
-    /// Input pixel format: 10-bit sources stay 10-bit (`p010le`).
-    pub fn pix_fmt(self, ten_bit: bool) -> &'static str {
-        match (self, ten_bit) {
-            (_, true) => "p010le",
-            (HwHevc::Qsv, false) => "nv12",
-            (HwHevc::Nvenc | HwHevc::Amf, false) => "yuv420p",
-        }
-    }
-
-    /// Fast vs Slow hardware HEVC constant-quality profiles.
-    pub fn quality_args(self, fast: bool) -> &'static [&'static str] {
-        match (self, fast) {
-            (HwHevc::Nvenc, true) => &["-preset", "p3", "-rc", "vbr", "-cq", "26", "-b", "0"],
-            (HwHevc::Nvenc, false) => &["-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b", "0"],
-            (HwHevc::Qsv, true) => &["-preset", "fast", "-global_quality", "26"],
-            (HwHevc::Qsv, false) => &["-preset", "slow", "-global_quality", "23"],
-            (HwHevc::Amf, true) => &["-quality", "speed", "-rc", "cqp", "-qp_i", "24", "-qp_p", "26", "-qp_b", "28"],
-            (HwHevc::Amf, false) => &["-quality", "quality", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23", "-qp_b", "25"],
-        }
-    }
-}
-
-/// Hardware AV1 encoders, in the order they are tried. Needs an RTX 40+ (NVENC), Arc / Core
-/// Ultra (Quick Sync) or RX 7000+ (AMF) GPU; builds list them even without one, so detection
-/// test-encodes ([`crate::video::encode::detect_hw_av1`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum HwAv1 {
-    Nvenc,
-    Qsv,
-    Amf,
-}
-
-impl HwAv1 {
-    pub const ALL: [HwAv1; 3] = [HwAv1::Nvenc, HwAv1::Qsv, HwAv1::Amf];
-
-    pub fn encoder(self) -> &'static str {
-        match self {
-            HwAv1::Nvenc => "av1_nvenc",
-            HwAv1::Qsv => "av1_qsv",
-            HwAv1::Amf => "av1_amf",
-        }
-    }
-
-    /// Input pixel format: 10-bit sources stay 10-bit (`p010le`).
-    pub fn pix_fmt(self, ten_bit: bool) -> &'static str {
-        match (self, ten_bit) {
-            (_, true) => "p010le",
-            (HwAv1::Qsv, false) => "nv12",
-            (HwAv1::Nvenc | HwAv1::Amf, false) => "yuv420p",
-        }
-    }
-
-    /// Constant-quality settings tuned for strong size reduction while preserving quality:
-    /// NVENC VBR with target quality 34 of 0..63 (`-b 0` lifts the bitrate cap), quarter-res
-    /// multipass, and spatial AQ;
-    /// Quick Sync ICQ 28 of 1..51 (lower is better);
-    /// AMF QVBR level 25 of 1..51 (higher is better; QVBR needs pre-analysis).
-    pub fn quality_args(self) -> &'static [&'static str] {
-        match self {
-            HwAv1::Nvenc => &[
-                "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "34", "-b", "0",
-                "-multipass", "qres", "-spatial-aq", "1",
+    /// Constant-quality settings, for the Fast or Slow preset of `codec` (AV1 has one set).
+    /// AV1 is tuned for strong size reduction while preserving quality: NVENC VBR with target
+    /// quality 34 of 0..63, full-res multipass and spatial AQ, with `-tune uhq` where the driver
+    /// has it (`uhq`), else lookahead; Quick Sync ICQ 28 of 1..51 (lower is better); AMF QVBR
+    /// level 25 of 1..51 (higher is better; QVBR needs pre-analysis).
+    /// NVENC's `-b 0` alone still caps the bitrate far below what high qualities need, so it
+    /// gets a `-maxrate`: 60M keeps H.264 and H.265 at levels common players take.
+    pub fn quality_args(self, codec: VideoCodec, fast: bool, uhq: bool) -> &'static [&'static str] {
+        match (codec, self, fast) {
+            (VideoCodec::H264, HwEncoder::Nvenc, true) => &["-preset", "p3", "-rc", "vbr", "-cq", "25", "-b", "0", "-maxrate", "60M", "-bufsize", "120M"],
+            (VideoCodec::H264, HwEncoder::Nvenc, false) => &["-preset", "p6", "-rc", "vbr", "-cq", "22", "-b", "0", "-maxrate", "60M", "-bufsize", "120M"],
+            (VideoCodec::H264, HwEncoder::Qsv, true) => &["-preset", "fast", "-global_quality", "25"],
+            (VideoCodec::H264, HwEncoder::Qsv, false) => &["-preset", "slow", "-global_quality", "22"],
+            (VideoCodec::H264, HwEncoder::Amf, true) => &["-quality", "speed", "-rc", "cqp", "-qp_i", "23", "-qp_p", "25", "-qp_b", "27"],
+            (VideoCodec::H264, HwEncoder::Amf, false) => &["-quality", "quality", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22", "-qp_b", "24"],
+            (VideoCodec::Hevc, HwEncoder::Nvenc, true) => &["-preset", "p3", "-rc", "vbr", "-cq", "26", "-b", "0", "-maxrate", "60M", "-bufsize", "120M"],
+            (VideoCodec::Hevc, HwEncoder::Nvenc, false) => &["-preset", "p6", "-tune", "hq", "-rc", "vbr", "-cq", "23", "-b", "0", "-maxrate", "60M", "-bufsize", "120M"],
+            (VideoCodec::Hevc, HwEncoder::Qsv, true) => &["-preset", "fast", "-global_quality", "26"],
+            (VideoCodec::Hevc, HwEncoder::Qsv, false) => &["-preset", "slow", "-global_quality", "23"],
+            (VideoCodec::Hevc, HwEncoder::Amf, true) => &["-quality", "speed", "-rc", "cqp", "-qp_i", "24", "-qp_p", "26", "-qp_b", "28"],
+            (VideoCodec::Hevc, HwEncoder::Amf, false) => &["-quality", "quality", "-rc", "cqp", "-qp_i", "21", "-qp_p", "23", "-qp_b", "25"],
+            (VideoCodec::Av1, HwEncoder::Nvenc, _) if uhq => &[
+                "-preset", "p7", "-tune", "uhq", "-rc", "vbr", "-cq", "34", "-b", "0",
+                "-maxrate", "100M", "-bufsize", "200M", "-multipass", "fullres", "-spatial-aq", "1",
             ],
-            HwAv1::Qsv => &["-preset", "slower", "-global_quality", "28"],
-            HwAv1::Amf => &[
+            (VideoCodec::Av1, HwEncoder::Nvenc, _) => &[
+                "-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", "34", "-b", "0",
+                "-maxrate", "100M", "-bufsize", "200M", "-multipass", "fullres", "-spatial-aq", "1",
+                "-temporal-aq", "1", "-rc-lookahead", "32", "-bf", "3", "-b_ref_mode", "middle",
+            ],
+            (VideoCodec::Av1, HwEncoder::Qsv, _) => &["-preset", "slower", "-global_quality", "28"],
+            (VideoCodec::Av1, HwEncoder::Amf, _) => &[
                 "-usage", "transcoding", "-quality", "quality", "-rc", "qvbr", "-qvbr_quality_level", "25",
                 "-preanalysis", "1",
             ],
+        }
+    }
+
+    /// Expert mode's quality and speed in this encoder's own options.
+    fn expert_args(self, codec: VideoCodec, ex: ExpertVideo) -> Vec<String> {
+        let q = ex.crf.clamp(18, 40);
+        let speed = ex.speed.clamp(1, 10);
+        match self {
+            HwEncoder::Nvenc => {
+                let preset = match speed {
+                    1..=2 => "p7",
+                    3..=4 => "p6",
+                    5..=6 => "p5",
+                    7..=8 => "p4",
+                    9 => "p3",
+                    _ => "p1",
+                };
+                let maxrate = if codec == VideoCodec::Av1 { "100M" } else { "60M" };
+                ["-preset", preset, "-rc", "vbr", "-cq", &q.to_string(), "-b", "0", "-maxrate", maxrate].map(String::from).to_vec()
+            }
+            HwEncoder::Qsv => {
+                let preset = match speed {
+                    1..=2 => "veryslow",
+                    3..=4 => "slow",
+                    5..=6 => "medium",
+                    7..=8 => "fast",
+                    _ => "veryfast",
+                };
+                ["-preset", preset, "-global_quality", &q.to_string()].map(String::from).to_vec()
+            }
+            HwEncoder::Amf => {
+                let quality = match speed {
+                    1..=3 => "quality",
+                    4..=7 => "balanced",
+                    _ => "speed",
+                };
+                let (qp_i, qp_p, qp_b) = ((q - 2).to_string(), q.to_string(), (q + 2).to_string());
+                ["-quality", quality, "-rc", "cqp", "-qp_i", &qp_i, "-qp_p", &qp_p, "-qp_b", &qp_b].map(String::from).to_vec()
+            }
         }
     }
 }
@@ -343,7 +314,7 @@ pub fn analyze_video(input: &Path, info: Option<&ProbeInfo>, preset: Preset) -> 
     if v.is_hdr() {
         if preset.is_h264() {
             out.losses.push("Loses HDR (converts to 8-bit SDR)".into());
-        } else if preset.is_hevc() || matches!(preset, Preset::FastAv1(_)) {
+        } else if preset.is_hevc() {
             out.losses.push("Loses HDR metadata".into());
         }
     }
@@ -415,14 +386,17 @@ pub const VIDEO_EXTENSIONS: &[&str] = &[
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanOptions {
     pub preset: Preset,
-    /// Needed for H.264 presets (`PlaysEverywhere`, `H264Fast`, `H264Slow`).
-    pub hw_h264: Option<HwH264>,
-    /// Needed for H.265 presets (`HevcFast`, `HevcSlow`).
-    pub hw_hevc: Option<HwHevc>,
-    /// Optional GPU AV1 encoder used by `Av1Fast` (falls back to fast SVT-AV1 CPU if `None`).
-    pub hw_av1: Option<HwAv1>,
+    /// The working GPU encoder for the preset's codec. The H.264 and H.265 presets need one;
+    /// `Av1Fast` falls back to fast SVT-AV1 on the CPU; `KeepQuality` ignores it.
+    pub hw: Option<HwEncoder>,
     /// Optional manual Expert Mode overrides (CRF, speed preset, audio bitrate).
     pub expert: Option<ExpertVideo>,
+    /// CRF/CQ to use instead of the preset's or the expert one.
+    pub crf: Option<u32>,
+    /// Bring high frame rates down (see [`lowered_fps`]).
+    pub lower_fps: bool,
+    /// NVENC AV1 takes `-tune uhq` on this machine.
+    pub nv_uhq: bool,
     /// Drop data / timecode / telemetry streams (e.g. GoPro GPS) instead of skipping the file.
     pub drop_data_streams: bool,
     /// Allow encoding even when features/streams would be lost (Dolby Vision, HDR, incompatible
@@ -472,6 +446,16 @@ pub fn container_for(input: &Path, preset: Preset) -> Result<Container, String> 
     Ok(c)
 }
 
+/// The container of the output, and the new extension when it changes.
+fn output_container(input: &Path, opts: &PlanOptions) -> Result<(Container, Option<&'static str>), String> {
+    if !opts.allow_lossy_features {
+        return Ok((container_for(input, opts.preset)?, None));
+    }
+    let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let (container, changed) = Container::for_extension_with_fallback(ext, opts.preset);
+    Ok((container, changed.then(|| container.extension())))
+}
+
 fn audio_target_bps(s: &StreamInfo, per_pair: u64) -> u64 {
     let ch = u64::from(s.channels.max(1));
     if ch == 1 { per_pair / 2 } else { per_pair * ch / 2 }
@@ -485,6 +469,55 @@ enum StreamAction {
     EncodeAudio { encoder: &'static str, bps: u64 },
     /// Text subtitles that MP4 only takes as mov_text.
     ToMovText,
+}
+
+impl StreamAction {
+    /// The codec options of output stream `idx` ([`StreamAction::EncodeVideo`] has its own).
+    fn args(self, idx: usize) -> Vec<OsString> {
+        let mut a = vec![format!("-c:{idx}")];
+        match self {
+            StreamAction::Copy | StreamAction::EncodeVideo => a.push("copy".into()),
+            StreamAction::ToMovText => a.push("mov_text".into()),
+            StreamAction::EncodeAudio { encoder, bps } => {
+                a.extend([encoder.to_string(), format!("-b:{idx}"), bps.to_string()]);
+            }
+        }
+        a.into_iter().map(OsString::from).collect()
+    }
+}
+
+/// The options every encode starts with. `threads` (0 = no limit) caps the decoder and the
+/// filter graph. -noautorotate keeps frames as stored and carries the display matrix over
+/// unchanged.
+fn head_args(threads: usize) -> Vec<OsString> {
+    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-noautorotate"]
+        .map(OsString::from)
+        .to_vec();
+    if threads > 0 {
+        let n = threads.to_string();
+        a.extend(["-threads", n.as_str(), "-filter_threads", n.as_str()].map(OsString::from));
+    }
+    a
+}
+
+/// Tags and chapters from input number `from`, the muxer and the output file.
+fn tail_args(from: &str, container: Container, output: &Path) -> Vec<OsString> {
+    let mut a: Vec<OsString> =
+        ["-map_metadata", from, "-map_chapters", from, "-max_muxing_queue_size", "4096"].map(OsString::from).to_vec();
+    if container == Container::Mp4 {
+        // Without this the MP4 muxer silently drops custom keys such as
+        // com.apple.quicktime.location.ISO6709 or com.android.version.
+        a.extend(["-movflags", "+use_metadata_tags"].map(OsString::from));
+    }
+    a.extend(["-f", container.muxer()].map(OsString::from));
+    a.push(crate::path_arg(output));
+    a
+}
+
+/// The GPU encoder used for `main` with an AV1 preset; `None`: SVT-AV1. GPU encoders take no
+/// SVT-style HDR metadata parameters, so HDR stays on SVT-AV1.
+fn av1_gpu(main: &StreamInfo, opts: &PlanOptions) -> Option<HwEncoder> {
+    opts.hw.filter(|_| opts.preset == Preset::Av1Fast && !main.is_hdr())
 }
 
 fn audio_ok_in(container: Container, codec: &str) -> bool {
@@ -553,65 +586,43 @@ fn stream_action(s: &StreamInfo, c: Container, opts: &PlanOptions) -> Result<Opt
     }))
 }
 
-/// Builds the full ffmpeg command line for `input` → `output`.
-/// `Err` means "skip this file" with a human-readable reason.
-pub fn build_plan(input: &Path, output: &Path, info: &ProbeInfo, opts: &PlanOptions) -> Result<EncodePlan, String> {
-    let (container, changed) = if opts.allow_lossy_features {
-        let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
-        Container::for_extension_with_fallback(ext, opts.preset)
-    } else {
-        (container_for(input, opts.preset)?, false)
-    };
-    let target_extension = changed.then(|| container.extension());
-    let main = info.video().ok_or("no video stream")?;
 
-    let video_encoder: &'static str = match opts.preset {
-        Preset::PlaysEverywhere | Preset::H264Fast | Preset::H264Slow => {
+/// The encoder for `main`, or why it is left alone.
+fn encoder_for(main: &StreamInfo, opts: &PlanOptions) -> Result<&'static str, String> {
+    let codec = opts.preset.codec();
+    let no_hw = |name: &str| format!("no working hardware {name} encoder (NVENC, Quick Sync or AMF) found");
+    Ok(match codec {
+        VideoCodec::H264 => {
             if !opts.allow_lossy_features && is_modern_codec(&main.codec) {
                 return Err(format!("{} is already more efficient than H.264", main.codec));
             }
             if !opts.allow_lossy_features && main.is_hdr() {
                 return Err("HDR would be lost in 8-bit H.264".into());
             }
-            opts.hw_h264.ok_or("no working hardware H.264 encoder (NVENC, Quick Sync or AMF) found")?.encoder()
+            opts.hw.ok_or_else(|| no_hw("H.264"))?.encoder(codec)
         }
-        Preset::HevcFast | Preset::HevcSlow => {
+        VideoCodec::Hevc => {
             if !opts.allow_lossy_features && matches!(main.codec.as_str(), "hevc" | "av1") {
                 return Err(format!("{} is already as efficient as H.265", main.codec));
             }
             if !opts.allow_lossy_features && main.is_hdr() {
                 return Err("HDR needs AV1 Slow (GPU H.265 would drop HDR metadata)".into());
             }
-            opts.hw_hevc.ok_or("no working hardware H.265 encoder (NVENC, Quick Sync or AMF) found")?.encoder()
+            opts.hw.ok_or_else(|| no_hw("H.265"))?.encoder(codec)
         }
-        Preset::FastAv1(hw) => {
-            // GPU encoders take no SVT-style HDR metadata parameters; keep HDR on SVT-AV1.
-            if !opts.allow_lossy_features && main.is_hdr() {
-                return Err("HDR needs the Keep quality preset (GPU AV1 would drop the HDR metadata)".into());
-            }
-            hw.encoder()
-        }
-        Preset::Av1Fast => {
-            if !main.is_hdr()
-                && let Some(hw) = opts.hw_av1
-            {
-                hw.encoder()
-            } else {
-                "libsvtav1"
-            }
-        }
-        Preset::KeepQuality | Preset::SaveMore => "libsvtav1",
-    };
+        VideoCodec::Av1 => av1_gpu(main, opts).map_or("libsvtav1", |hw| hw.encoder(codec)),
+    })
+}
 
-    let mut a: Vec<OsString> = Vec::new();
-    let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
-    // -noautorotate keeps frames as stored and carries the display matrix over unchanged.
-    push(&["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-noautorotate"]);
-    if opts.threads > 0 {
-        // Before -i: the decoder's threads; -filter_threads caps the filter graph.
-        let n = opts.threads.to_string();
-        a.extend(["-threads", n.as_str(), "-filter_threads", n.as_str()].map(OsString::from));
-    }
+/// Builds the full ffmpeg command line for `input` → `output`.
+/// `Err` means "skip this file" with a human-readable reason.
+pub fn build_plan(input: &Path, output: &Path, info: &ProbeInfo, opts: &PlanOptions) -> Result<EncodePlan, String> {
+    let (container, target_extension) = output_container(input, opts)?;
+    let main = info.video().ok_or("no video stream")?;
+
+    let video_encoder = encoder_for(main, opts)?;
+
+    let mut a = head_args(opts.threads);
     a.push("-i".into());
     a.push(crate::path_arg(input));
 
@@ -621,55 +632,25 @@ pub fn build_plan(input: &Path, output: &Path, info: &ProbeInfo, opts: &PlanOpti
         let Some(action) = stream_action(s, container, opts)? else { continue };
         a.push("-map".into());
         a.push(format!("0:{}", s.index).into());
-        let spec = format!("-c:{out_idx}");
-        match action {
-            StreamAction::Copy => per_stream.extend([spec.into(), "copy".into()]),
-            StreamAction::ToMovText => per_stream.extend([spec.into(), "mov_text".into()]),
-            StreamAction::EncodeAudio { encoder, bps } => {
-                per_stream.extend([spec.into(), encoder.into(), format!("-b:{out_idx}").into(), bps.to_string().into()]);
-            }
-            StreamAction::EncodeVideo => {
-                per_stream.extend([spec.into(), video_encoder.into()]);
-                per_stream.extend(video_args(s, out_idx, opts));
-            }
+        if action == StreamAction::EncodeVideo {
+            per_stream.extend([format!("-c:{out_idx}").into(), video_encoder.into()]);
+            per_stream.extend(video_args(s, out_idx, opts));
+        } else {
+            per_stream.extend(action.args(out_idx));
         }
         out_idx += 1;
     }
     a.extend(per_stream);
-    let mut push = |items: &[&str]| a.extend(items.iter().map(OsString::from));
-    push(&["-map_metadata", "0", "-map_chapters", "0", "-max_muxing_queue_size", "4096"]);
-    if container == Container::Mp4 {
-        // Without this the MP4 muxer silently drops custom keys such as
-        // com.apple.quicktime.location.ISO6709 or com.android.version.
-        push(&["-movflags", "+use_metadata_tags"]);
-    }
-    push(&["-f", container.muxer()]);
-    a.push(crate::path_arg(output));
-
+    a.extend(tail_args("0", container, output));
     Ok(EncodePlan { args: a, container, video_encoder, target_extension })
 }
 
 /// Whether `info` can be encoded in resumable segments with `opts`: SVT-AV1 (the slow
 /// encoder; GPU and H.264/H.265 presets are fast enough to redo) and exactly one main video stream.
 pub fn segmentable(info: &ProbeInfo, opts: &PlanOptions) -> bool {
-    let uses_svt = match opts.preset {
-        Preset::KeepQuality | Preset::SaveMore => true,
-        Preset::Av1Fast => {
-            let hdr = info.video().is_some_and(StreamInfo::is_hdr);
-            hdr || opts.hw_av1.is_none()
-        }
-        _ => false,
-    };
-    uses_svt && info.main_videos().count() == 1
-}
-
-/// Broad codec family used to keep segmented encodes compatible across LostByte updates.
-pub fn preset_family(preset: Preset) -> &'static str {
-    match preset {
-        Preset::KeepQuality | Preset::SaveMore | Preset::Av1Fast | Preset::FastAv1(_) => "av1",
-        Preset::HevcFast | Preset::HevcSlow => "hevc",
-        Preset::PlaysEverywhere | Preset::H264Fast | Preset::H264Slow => "h264",
-    }
+    let Some(main) = info.video() else { return false };
+    // Lowering the frame rate changes the frame count the segments are checked by.
+    encoder_for(main, opts) == Ok("libsvtav1") && info.main_videos().count() == 1 && !(opts.lower_fps && lowered_fps(main.fps).is_some())
 }
 
 /// Thread-neutral video encoder arguments (`-c:0 ...` through color tags) for a segmented encode.
@@ -678,7 +659,7 @@ pub fn preset_family(preset: Preset) -> &'static str {
 pub fn segment_encoder_args(info: &ProbeInfo, opts: &PlanOptions) -> Result<Vec<String>, String> {
     let main = info.main_videos().next().ok_or("no video stream")?;
     let neutral = PlanOptions { threads: 0, ..*opts };
-    let mut enc = vec!["-c:0".to_string(), "libsvtav1".to_string()];
+    let mut enc = vec!["-c:0".to_string(), encoder_for(main, opts)?.to_string()];
     enc.extend(video_args(main, 0, &neutral).into_iter().map(|s| s.to_string_lossy().into_owned()));
     Ok(enc)
 }
@@ -695,13 +676,7 @@ pub fn segment_args_with_encoder(
     encoder_args: &[String],
 ) -> Result<Vec<OsString>, String> {
     let main = info.main_videos().next().ok_or("no video stream")?;
-    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-noautorotate"]
-        .map(OsString::from)
-        .to_vec();
-    if threads > 0 {
-        let n = threads.to_string();
-        a.extend(["-threads", n.as_str(), "-filter_threads", n.as_str()].map(OsString::from));
-    }
+    let mut a = head_args(threads);
     if let Some(ss) = start {
         a.extend(["-ss".into(), format!("{:.6}", ss.max(0.0)).into()]);
     }
@@ -709,28 +684,15 @@ pub fn segment_args_with_encoder(
     a.push(crate::path_arg(input));
     a.extend(["-map".into(), format!("0:{}", main.index).into(), "-frames:0".into(), frames.to_string().into()]);
     a.extend(["-fps_mode:0", "passthrough"].map(OsString::from));
-    let mut i = 0;
-    while i < encoder_args.len() {
-        let arg = &encoder_args[i];
-        a.push(arg.into());
-        if arg == "-svtav1-params:0" && threads > 0 && i + 1 < encoder_args.len() {
-            let val = &encoder_args[i + 1];
-            let has_lp = val.split(':').any(|kv| kv.starts_with("lp="));
-            if has_lp {
-                let updated: Vec<String> = val
-                    .split(':')
-                    .map(|kv| if kv.starts_with("lp=") { format!("lp={}", svt_lp(threads)) } else { kv.to_string() })
-                    .collect();
-                a.push(updated.join(":").into());
-            } else if val.is_empty() {
-                a.push(format!("lp={}", svt_lp(threads)).into());
-            } else {
-                a.push(format!("{val}:lp={}", svt_lp(threads)).into());
-            }
-            i += 2;
-            continue;
-        }
-        i += 1;
+    a.extend(encoder_args.iter().map(OsString::from));
+    if threads > 0
+        && let Some(i) = encoder_args.iter().position(|x| x == "-svtav1-params:0")
+        && let Some(val) = encoder_args.get(i + 1)
+    {
+        let lp = format!("lp={}", svt_lp(threads));
+        let kept = val.split(':').filter(|kv| !kv.is_empty() && !kv.starts_with("lp="));
+        let at = a.len() - encoder_args.len() + i + 1;
+        a[at] = kept.chain([lp.as_str()]).collect::<Vec<_>>().join(":").into();
     }
     a.extend(["-map_metadata", "-1", "-map_chapters", "-1", "-an", "-sn", "-dn", "-f", "mp4"].map(OsString::from));
     a.push(crate::path_arg(output));
@@ -741,25 +703,7 @@ pub fn segment_args_with_encoder(
 /// from the beginning), video only, as MP4. Timestamps are kept as the source has them
 /// (`-fps_mode passthrough`), so the joined segments line up frame for frame.
 pub fn segment_args(input: &Path, output: &Path, info: &ProbeInfo, opts: &PlanOptions, start: Option<f64>, frames: u64) -> Result<Vec<OsString>, String> {
-    let main = info.main_videos().next().ok_or("no video stream")?;
-    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-noautorotate"]
-        .map(OsString::from)
-        .to_vec();
-    if opts.threads > 0 {
-        let n = opts.threads.to_string();
-        a.extend(["-threads", n.as_str(), "-filter_threads", n.as_str()].map(OsString::from));
-    }
-    if let Some(ss) = start {
-        a.extend(["-ss".into(), format!("{:.6}", ss.max(0.0)).into()]);
-    }
-    a.push("-i".into());
-    a.push(crate::path_arg(input));
-    a.extend(["-map".into(), format!("0:{}", main.index).into(), "-frames:0".into(), frames.to_string().into()]);
-    a.extend(["-fps_mode:0", "passthrough", "-c:0", "libsvtav1"].map(OsString::from));
-    a.extend(video_args(main, 0, opts));
-    a.extend(["-map_metadata", "-1", "-map_chapters", "-1", "-an", "-sn", "-dn", "-f", "mp4"].map(OsString::from));
-    a.push(crate::path_arg(output));
-    Ok(a)
+    segment_args_with_encoder(input, output, info, opts.threads, start, frames, &segment_encoder_args(info, opts)?)
 }
 
 /// Joins encoded segments (the concat list `list`) with every other stream of `input`, as
@@ -767,17 +711,9 @@ pub fn segment_args(input: &Path, output: &Path, info: &ProbeInfo, opts: &PlanOp
 /// pass from the original (so no seams in the sound), tags, chapters and stream metadata
 /// from the original. `offset` delays the video when it started after the file's start.
 pub fn join_args(list: &Path, input: &Path, output: &Path, info: &ProbeInfo, opts: &PlanOptions, offset: f64) -> Result<EncodePlan, String> {
-    let (container, changed) = if opts.allow_lossy_features {
-        let ext = input.extension().and_then(|e| e.to_str()).unwrap_or("");
-        Container::for_extension_with_fallback(ext, opts.preset)
-    } else {
-        (container_for(input, opts.preset)?, false)
-    };
-    let target_extension = changed.then(|| container.extension());
+    let (container, target_extension) = output_container(input, opts)?;
     let main = info.main_videos().next().ok_or("no video stream")?.index;
-    let mut a: Vec<OsString> = ["-hide_banner", "-nostdin", "-y", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-noautorotate"]
-        .map(OsString::from)
-        .to_vec();
+    let mut a = head_args(0);
     if offset > 0.0005 {
         a.extend(["-itsoffset".into(), format!("{offset:.6}").into()]);
     }
@@ -803,145 +739,34 @@ pub fn join_args(list: &Path, input: &Path, output: &Path, info: &ProbeInfo, opt
         };
         a.push("-map".into());
         a.push(format!("1:{}", s.index).into());
-        let spec = format!("-c:{out_idx}");
-        match action {
-            StreamAction::Copy => per_stream.extend([spec.into(), "copy".into()]),
-            StreamAction::ToMovText => per_stream.extend([spec.into(), "mov_text".into()]),
-            StreamAction::EncodeAudio { encoder, bps } => {
-                per_stream.extend([spec.into(), encoder.into(), format!("-b:{out_idx}").into(), bps.to_string().into()]);
-            }
-            StreamAction::EncodeVideo => unreachable!(),
-        }
+        per_stream.extend(action.args(out_idx));
         out_idx += 1;
     }
     a.extend(per_stream);
-    a.extend(["-map_metadata", "1", "-map_chapters", "1", "-max_muxing_queue_size", "4096"].map(OsString::from));
-    if container == Container::Mp4 {
-        a.extend(["-movflags", "+use_metadata_tags"].map(OsString::from));
-    }
-    a.extend(["-f", container.muxer()].map(OsString::from));
-    a.push(crate::path_arg(output));
+    a.extend(tail_args("1", container, output));
     Ok(EncodePlan { args: a, container, video_encoder: "libsvtav1", target_extension })
-}
-
-fn nvenc_preset_for_speed(speed: u32) -> &'static str {
-    match speed.clamp(1, 10) {
-        1..=2 => "p7",
-        3..=4 => "p6",
-        5..=6 => "p5",
-        7..=8 => "p4",
-        9 => "p3",
-        _ => "p1",
-    }
-}
-
-fn qsv_preset_for_speed(speed: u32) -> &'static str {
-    match speed.clamp(1, 10) {
-        1..=2 => "veryslow",
-        3..=4 => "slow",
-        5..=6 => "medium",
-        7..=8 => "fast",
-        _ => "veryfast",
-    }
-}
-
-fn amf_quality_for_speed(speed: u32) -> &'static str {
-    match speed.clamp(1, 10) {
-        1..=3 => "quality",
-        4..=7 => "balanced",
-        _ => "speed",
-    }
-}
-
-fn expert_hw_args_nvenc(ex: ExpertVideo, idx: usize) -> Vec<String> {
-    let cq = ex.crf.clamp(18, 40).to_string();
-    let preset = nvenc_preset_for_speed(ex.speed);
-    vec![
-        format!("-preset:{idx}"), preset.into(),
-        format!("-rc:{idx}"), "vbr".into(),
-        format!("-cq:{idx}"), cq,
-        format!("-b:{idx}"), "0".into(),
-    ]
-}
-
-fn expert_hw_args_qsv(ex: ExpertVideo, idx: usize) -> Vec<String> {
-    let q = ex.crf.clamp(18, 40).to_string();
-    let preset = qsv_preset_for_speed(ex.speed);
-    vec![
-        format!("-preset:{idx}"), preset.into(),
-        format!("-global_quality:{idx}"), q,
-    ]
-}
-
-fn expert_hw_args_amf(ex: ExpertVideo, idx: usize) -> Vec<String> {
-    let qp_p = ex.crf.clamp(18, 40);
-    let qp_i = qp_p.saturating_sub(2);
-    let qp_b = (qp_p + 2).min(51);
-    let q = amf_quality_for_speed(ex.speed);
-    vec![
-        format!("-quality:{idx}"), q.into(),
-        format!("-rc:{idx}"), "cqp".into(),
-        format!("-qp_i:{idx}"), qp_i.to_string(),
-        format!("-qp_p:{idx}"), qp_p.to_string(),
-        format!("-qp_b:{idx}"), qp_b.to_string(),
-    ]
 }
 
 fn video_args(s: &StreamInfo, idx: usize, opts: &PlanOptions) -> Vec<OsString> {
     let mut v: Vec<String> = Vec::new();
     let odd = !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2);
-    if odd {
-        // 4:2:0 needs even dimensions; drop the odd last row/column.
-        v.extend([format!("-filter:{idx}"), "crop=trunc(iw/2)*2:trunc(ih/2)*2".into()]);
+    // 4:2:0 needs even dimensions; drop the odd last row/column.
+    let crop = odd.then(|| "crop=trunc(iw/2)*2:trunc(ih/2)*2".to_string());
+    let fps = lowered_fps(s.fps).filter(|_| opts.lower_fps).map(|f| format!("fps={f:.6}"));
+    let filters: Vec<String> = crop.into_iter().chain(fps).collect();
+    if !filters.is_empty() {
+        v.extend([format!("-filter:{idx}"), filters.join(",")]);
     }
-    let hw_av1_used = match opts.preset {
-        Preset::FastAv1(hw) => Some(hw),
-        Preset::Av1Fast if !s.is_hdr() => opts.hw_av1,
-        _ => None,
-    };
-    if let Some(hw) = hw_av1_used {
-        let ten_bit = s.bit_depth >= 10;
-        v.extend([format!("-pix_fmt:{idx}"), hw.pix_fmt(ten_bit).into()]);
-        if let Some(ex) = opts.expert {
-            match hw {
-                HwAv1::Nvenc => v.extend(expert_hw_args_nvenc(ex, idx)),
-                HwAv1::Qsv => v.extend(expert_hw_args_qsv(ex, idx)),
-                HwAv1::Amf => v.extend(expert_hw_args_amf(ex, idx)),
-            }
-        } else {
-            v.extend(per_stream(hw.quality_args(), idx));
+    let codec = opts.preset.codec();
+    let hw = if codec == VideoCodec::Av1 { av1_gpu(s, opts) } else { opts.hw };
+    if let Some(hw) = hw {
+        v.extend([format!("-pix_fmt:{idx}"), hw.pix_fmt(codec, s.bit_depth >= 10).into()]);
+        match opts.expert {
+            Some(ex) => v.extend(per_stream(&hw.expert_args(codec, ex), idx)),
+            None => v.extend(per_stream(hw.quality_args(codec, opts.preset.is_fast(), opts.nv_uhq), idx)),
         }
-    } else if opts.preset.is_hevc() {
-        if let Some(hw) = opts.hw_hevc {
-            let ten_bit = s.bit_depth >= 10;
-            v.extend([format!("-pix_fmt:{idx}"), hw.pix_fmt(ten_bit).into()]);
-            if let Some(ex) = opts.expert {
-                match hw {
-                    HwHevc::Nvenc => v.extend(expert_hw_args_nvenc(ex, idx)),
-                    HwHevc::Qsv => v.extend(expert_hw_args_qsv(ex, idx)),
-                    HwHevc::Amf => v.extend(expert_hw_args_amf(ex, idx)),
-                }
-            } else {
-                v.extend(per_stream(hw.quality_args(opts.preset == Preset::HevcFast), idx));
-            }
-        }
-    } else if opts.preset.is_h264() {
-        if let Some(hw) = opts.hw_h264 {
-            v.extend([format!("-pix_fmt:{idx}"), hw.pix_fmt().into()]);
-            if let Some(ex) = opts.expert {
-                match hw {
-                    HwH264::Nvenc => v.extend(expert_hw_args_nvenc(ex, idx)),
-                    HwH264::Qsv => v.extend(expert_hw_args_qsv(ex, idx)),
-                    HwH264::Amf => v.extend(expert_hw_args_amf(ex, idx)),
-                }
-            } else if opts.preset == Preset::PlaysEverywhere {
-                v.extend(per_stream(hw.quality_args(), idx));
-            } else {
-                v.extend(per_stream(hw.quality_args_for(opts.preset == Preset::H264Fast), idx));
-            }
-        }
-    } else if let Some(default_crf) = opts.preset.av1_crf() {
-        let crf = opts.expert.map(|ex| ex.crf.clamp(18, 40)).unwrap_or(default_crf);
+    } else if codec == VideoCodec::Av1 {
+        let crf = opts.crf.or(opts.expert.map(|ex| ex.crf.clamp(18, 40))).unwrap_or(opts.preset.default_crf());
         let svt_preset = opts
             .expert
             .map(|ex| ex.speed.clamp(1, 10))
@@ -955,9 +780,8 @@ fn video_args(s: &StreamInfo, idx: usize, opts: &PlanOptions) -> Vec<OsString> {
             svt_preset.to_string(),
         ]);
         let mut svt: Vec<String> = vec![
-            "tune=2".into(),
+            "tune=1".into(),
             "enable-variance-boost=1".into(),
-            "variance-boost-strength=2".into(),
             "keyint=10s".into(),
         ];
         if opts.threads > 0 {
@@ -971,8 +795,20 @@ fn video_args(s: &StreamInfo, idx: usize, opts: &PlanOptions) -> Vec<OsString> {
                 svt.push(format!("content-light={cll},{fall}"));
             }
         }
-        if !svt.is_empty() {
-            v.extend([format!("-svtav1-params:{idx}"), svt.join(":")]);
+        v.extend([format!("-svtav1-params:{idx}"), svt.join(":")]);
+    }
+    if let Some(q) = opts.crf {
+        for (name, value) in [
+            ("-cq", q),
+            ("-global_quality", q),
+            ("-qp_i", q.saturating_sub(2)),
+            ("-qp_p", q),
+            ("-qp_b", q + 2),
+            ("-qvbr_quality_level", AMF_AV1_SCALE.saturating_sub(q).max(1)),
+        ] {
+            if let Some(i) = v.iter().position(|a| *a == format!("{name}:{idx}")) {
+                v[i + 1] = value.to_string();
+            }
         }
     }
     // Carry colour description explicitly (encoders do not always pick it up from frames).
@@ -989,53 +825,96 @@ fn video_args(s: &StreamInfo, idx: usize, opts: &PlanOptions) -> Vec<OsString> {
 }
 
 /// Adds the per-stream specifier `:idx` to every option name.
-fn per_stream(args: &[&str], idx: usize) -> impl Iterator<Item = String> {
-    args.iter().map(move |x| if x.starts_with('-') { format!("{x}:{idx}") } else { (*x).to_string() })
+fn per_stream<S: AsRef<str>>(args: &[S], idx: usize) -> impl Iterator<Item = String> {
+    args.iter().map(AsRef::as_ref).map(move |x: &str| if x.starts_with('-') { format!("{x}:{idx}") } else { x.to_string() })
 }
 
 // ---- size estimate ----------------------------------------------------------------------
 
-/// Typical bits/pixel/frame each preset lands at for 1080p content.
-fn target_bpp(preset: Preset, expert: Option<ExpertVideo>) -> f64 {
-    let base = match preset {
-        Preset::KeepQuality => 0.036,
-        Preset::SaveMore => 0.026,
-        Preset::PlaysEverywhere => 0.10,
-        Preset::FastAv1(_) => 0.062,
-        Preset::Av1Fast => 0.044,
-        Preset::HevcFast => 0.088,
-        Preset::HevcSlow => 0.075,
-        Preset::H264Fast => 0.115,
-        Preset::H264Slow => 0.095,
-    };
-    match expert {
-        Some(ex) => {
-            let delta = f64::from(preset.default_crf()) - f64::from(ex.crf.clamp(18, 40));
-            base * 2.0_f64.powf(delta / 6.0).clamp(0.45, 2.0)
-        }
-        None => base,
+/// CRF/CQ values worth trying for `main`; `None` for encoders without a quality search.
+pub fn quality_range(opts: &PlanOptions, main: &StreamInfo) -> Option<(u32, u32)> {
+    match encoder_for(main, opts).ok()? {
+        "libsvtav1" => Some((18, 55)),
+        "av1_nvenc" => Some((15, 50)),
+        "hevc_nvenc" | "h264_nvenc" => Some((16, 38)),
+        _ => None,
     }
+}
+
+/// Typical near-lossless result for a kind of video, measured on samples at the target of
+/// [`super::auto::find_quality`]:
+/// (SVT-AV1 CRF, NVENC AV1 CQ, SVT-AV1 bits/pixel/frame at 1080p).
+fn typical(kind: VideoKind) -> (u32, u32, f64) {
+    match kind {
+        VideoKind::Phone => (40, 35, 0.12),
+        VideoKind::Screen => (52, 44, 0.011),
+        VideoKind::Game => (40, 34, 0.11),
+        VideoKind::Film => (40, 38, 0.033),
+        VideoKind::Animation => (37, 30, 0.146),
+        VideoKind::Hdr => (33, 33, 0.039),
+        VideoKind::Other => (43, 38, 0.049),
+    }
+}
+
+/// AMD's AV1 quality level is this minus the CRF-like number: 1..51, higher is better.
+const AMF_AV1_SCALE: u32 = 52;
+
+/// How much further the quality number goes for [`Quality::Smaller`].
+const SMALLER_STEP: u32 = 6;
+
+/// The CRF/CQ to try first, and to use when samples cannot be scored.
+pub fn start_quality(opts: &PlanOptions, main: &StreamInfo, tuning: Tuning) -> u32 {
+    let (svt, nvenc, _) = typical(tuning.kind);
+    let near = match encoder_for(main, opts) {
+        Ok("av1_nvenc") => nvenc,
+        Ok("libsvtav1") | Err(_) => svt,
+        // As in their `quality_args`; not measured per kind.
+        Ok("av1_qsv") => 28,
+        Ok("av1_amf") => AMF_AV1_SCALE - 25,
+        Ok(_) => opts.preset.default_crf(),
+    };
+    near + if tuning.quality == Quality::Smaller { SMALLER_STEP } else { 0 }
+}
+
+/// Typical bits/pixel/frame a video lands at for 1080p content.
+fn target_bpp(preset: Preset, expert: Option<ExpertVideo>, tuning: Tuning) -> f64 {
+    let (crf, _, bpp) = typical(tuning.kind);
+    // Against SVT-AV1 at preset 4, at the same quality.
+    let codec = match preset {
+        Preset::KeepQuality => 1.0,
+        Preset::Av1Fast => 1.25,
+        Preset::HevcSlow => 1.6,
+        Preset::HevcFast => 1.8,
+        Preset::H264Slow => 2.2,
+        Preset::H264Fast => 2.5,
+    };
+    let steps = match (tuning.quality, expert) {
+        (Quality::Smaller, _) => -f64::from(SMALLER_STEP),
+        (Quality::Fixed(q), _) | (Quality::NearLossless, Some(ExpertVideo { crf: q, .. })) => {
+            f64::from(if preset.codec() == VideoCodec::Av1 { crf } else { preset.default_crf() }) - f64::from(q)
+        }
+        (Quality::NearLossless, None) => 0.0,
+    };
+    bpp * codec * 2.0_f64.powf(steps / 8.0).clamp(0.25, 6.0)
 }
 
 /// Expected output size as a fraction of the input, from the probe. Smaller frames need more
 /// bits per pixel, so the target is scaled by (1080p area / area)^0.25.
-pub fn estimate_ratio_for(info: &ProbeInfo, preset: Preset) -> f64 {
-    estimate_ratio_with_expert(info, preset, None)
-}
-
-/// Like [`estimate_ratio_for`], accounting for Expert Mode CRF and audio bitrate overrides.
-pub fn estimate_ratio_with_expert(info: &ProbeInfo, preset: Preset, expert: Option<ExpertVideo>) -> f64 {
+/// `expert`: Expert Mode's CRF and audio bitrate, when on.
+pub fn estimate_ratio(info: &ProbeInfo, preset: Preset, expert: Option<ExpertVideo>, tuning: Tuning) -> f64 {
     let Some(v) = info.video() else { return 1.0 };
     let total = info.total_bit_rate() as f64;
     let src_video = info.video_bit_rate() as f64;
     if total <= 0.0 || src_video <= 0.0 || v.fps <= 0.0 {
-        return fallback_ratio_with_expert(&v.codec, preset, expert);
+        return fallback_ratio(&v.codec, preset, expert);
     }
     let area = f64::from(v.width.max(1)) * f64::from(v.height.max(1));
     let scale = (1920.0 * 1080.0 / area).powf(0.25).clamp(0.5, 3.0);
     let videos = info.main_videos().count() as f64;
-    let fps_mult = if v.fps >= 48.0 { 1.18 } else { 1.0 };
-    let new_video = (target_bpp(preset, expert) * fps_mult * scale * area * v.fps).min(src_video * 0.95) * videos;
+    // Frames close together in time cost less each.
+    let fps = lowered_fps(v.fps).filter(|_| tuning.lower_fps).unwrap_or(v.fps);
+    let rate = 30.0 * (fps / 30.0).powf(0.7);
+    let new_video = (target_bpp(preset, expert, tuning) * scale * area * rate).min(src_video) * videos;
     let default_per_pair = if preset.uses_aac() { AAC_BPS_PER_PAIR } else { OPUS_BPS_PER_PAIR };
     let per_pair = expert
         .map(|ex| u64::from(ex.audio_kbps.clamp(64, 320)) * 1000)
@@ -1051,12 +930,8 @@ pub fn estimate_ratio_with_expert(info: &ProbeInfo, preset: Preset, expert: Opti
 }
 
 /// Ratio when nothing is known but the codec (or not even that).
-pub fn fallback_ratio(codec: &str, preset: Preset) -> f64 {
-    fallback_ratio_with_expert(codec, preset, None)
-}
-
-/// Like [`fallback_ratio`], accounting for Expert Mode CRF overrides.
-pub fn fallback_ratio_with_expert(codec: &str, preset: Preset, expert: Option<ExpertVideo>) -> f64 {
+/// `expert`: Expert Mode's CRF, when on.
+pub fn fallback_ratio(codec: &str, preset: Preset, expert: Option<ExpertVideo>) -> f64 {
     let base: f64 = match codec {
         "av1" => 1.0,
         "hevc" | "vp9" => 0.75,
@@ -1066,9 +941,7 @@ pub fn fallback_ratio_with_expert(codec: &str, preset: Preset, expert: Option<Ex
     };
     let preset_ratio = match preset {
         Preset::KeepQuality => base,
-        Preset::SaveMore => base * 0.7,
-        Preset::PlaysEverywhere => (base * 1.6).min(1.0),
-        Preset::FastAv1(_) | Preset::Av1Fast => (base * 1.2).min(1.0),
+        Preset::Av1Fast => (base * 1.2).min(1.0),
         Preset::HevcSlow => (base * 1.25).min(1.0),
         Preset::HevcFast => (base * 1.4).min(1.0),
         Preset::H264Slow => (base * 1.5).min(1.0),
@@ -1099,13 +972,40 @@ mod tests {
     fn opts(preset: Preset) -> PlanOptions {
         PlanOptions {
             preset,
-            hw_h264: Some(HwH264::Nvenc),
-            hw_hevc: Some(HwHevc::Nvenc),
-            hw_av1: None,
+            hw: (preset.codec() != VideoCodec::Av1).then_some(HwEncoder::Nvenc),
             expert: None,
+            crf: None,
+            lower_fps: false,
+            nv_uhq: true,
             drop_data_streams: false,
             allow_lossy_features: false,
             threads: 0,
+        }
+    }
+
+    #[test]
+    fn the_quality_choice_reaches_intel_and_amd_encoders() {
+        let info = parse_probe_json(PHONE_JSON).unwrap();
+        let main = info.video().unwrap();
+        let smaller = Tuning { quality: Quality::Smaller, ..Tuning::default() };
+        let hevc = |hw| PlanOptions { hw: Some(hw), ..opts(Preset::HevcSlow) };
+        let av1 = |hw| PlanOptions { hw: Some(hw), ..opts(Preset::Av1Fast) };
+        // (encoder, unchanged, "Smaller", "Manual" at 30); AMD's AV1 level counts the other way.
+        for (o, near, small, manual) in [
+            (hevc(HwEncoder::Qsv), "-global_quality:0 23", "-global_quality:0 29", "-global_quality:0 30"),
+            (hevc(HwEncoder::Amf), "-qp_i:0 21 -qp_p:0 23 -qp_b:0 25", "-qp_i:0 27 -qp_p:0 29 -qp_b:0 31", "-qp_i:0 28 -qp_p:0 30 -qp_b:0 32"),
+            (av1(HwEncoder::Qsv), "-global_quality:0 28", "-global_quality:0 34", "-global_quality:0 30"),
+            (av1(HwEncoder::Amf), "-qvbr_quality_level:0 25", "-qvbr_quality_level:0 19", "-qvbr_quality_level:0 22"),
+        ] {
+            for (crf, want) in [
+                (None, near),
+                (Some(start_quality(&o, main, Tuning::default())), near),
+                (Some(start_quality(&o, main, smaller)), small),
+                (Some(30), manual),
+            ] {
+                let s = args_str(&build_plan(Path::new("a.mp4"), Path::new("o"), &info, &PlanOptions { crf, ..o }).unwrap());
+                assert!(s.contains(want), "{crf:?} {want}: {s}");
+            }
         }
     }
 
@@ -1118,11 +1018,11 @@ mod tests {
         let input = format!("-i {}", crate::path_arg(Path::new("a.mp4")).to_string_lossy());
         let at = |needle: &str| s.find(needle).unwrap_or_else(|| panic!("{needle} missing in {s}"));
         assert!(at("-threads 4 -filter_threads 4") < at(&input), "{s}");
-        assert!(s.contains("-svtav1-params:0 tune=2:enable-variance-boost=1:variance-boost-strength=2:keyint=10s:lp=3"), "{s}");
+        assert!(s.contains("-svtav1-params:0 tune=1:enable-variance-boost=1:keyint=10s:lp=3"), "{s}");
         // No limit: nothing added.
         let p = build_plan(&PathBuf::from("a.mp4"), &PathBuf::from("a.tmp"), &info, &opts(Preset::KeepQuality)).unwrap();
         let s = args_str(&p);
-        assert!(s.contains("-svtav1-params:0 tune=2:enable-variance-boost=1:variance-boost-strength=2:keyint=10s"), "{s}");
+        assert!(s.contains("-svtav1-params:0 tune=1:enable-variance-boost=1:keyint=10s"), "{s}");
         assert!(!s.contains("-threads") && !s.contains("lp="), "{s}");
         assert_eq!(svt_lp(0), 0);
         assert_eq!(svt_lp(1), 1);
@@ -1138,7 +1038,7 @@ mod tests {
         assert_eq!(p.container, Container::Mp4);
         assert!(s.contains(&format!("-noautorotate -i {}", crate::path_arg(Path::new("a.mp4")).to_string_lossy())), "{s}");
         assert!(s.contains("-map 0:0 -map 0:1"), "{s}");
-        assert!(s.contains("-c:0 libsvtav1 -pix_fmt:0 yuv420p10le -crf:0 33 -preset:0 6 -svtav1-params:0 tune=2:enable-variance-boost=1:variance-boost-strength=2:keyint=10s"), "{s}");
+        assert!(s.contains("-c:0 libsvtav1 -pix_fmt:0 yuv420p10le -crf:0 33 -preset:0 4 -svtav1-params:0 tune=1:enable-variance-boost=1:keyint=10s"), "{s}");
         assert!(s.contains("-c:1 libopus -b:1 96000"), "{s}");
         assert!(s.contains("-map_metadata 0 -map_chapters 0"), "{s}");
         assert!(s.contains("-color_primaries:0 bt709"), "{s}");
@@ -1147,29 +1047,21 @@ mod tests {
     }
 
     #[test]
-    fn save_more_uses_crf_37() {
+    fn h264_uses_hardware_and_aac() {
         let info = parse_probe_json(PHONE_JSON).unwrap();
-        let p = build_plan(Path::new("a.MOV"), Path::new("o"), &info, &opts(Preset::SaveMore)).unwrap();
-        assert!(args_str(&p).contains("-crf:0 37"));
-        assert_eq!(p.container, Container::Mp4);
-    }
-
-    #[test]
-    fn plays_everywhere_uses_hardware_and_aac() {
-        let info = parse_probe_json(PHONE_JSON).unwrap();
-        for hw in HwH264::ALL {
-            let o = PlanOptions { hw_h264: Some(hw), ..opts(Preset::PlaysEverywhere) };
-            let s = args_str(&build_plan(Path::new("a.mp4"), Path::new("o"), &info, &o).unwrap());
-            assert!(s.contains(&format!("-c:0 {}", hw.encoder())), "{s}");
+        for hw in HwEncoder::ALL {
+            let o = PlanOptions { hw: Some(hw), ..opts(Preset::H264Slow) };
+            let s = args_str(&build_plan(Path::new("a.MOV"), Path::new("o"), &info, &o).unwrap());
+            assert!(s.contains(&format!("-c:0 {}", hw.encoder(VideoCodec::H264))), "{s}");
             // 192k AAC is already the target codec, so it is copied.
             assert!(s.contains("-c:1 copy"), "{s}");
             assert!(!s.contains("libx264"), "{s}");
         }
-        let none = PlanOptions { hw_h264: None, ..opts(Preset::PlaysEverywhere) };
+        let none = PlanOptions { hw: None, ..opts(Preset::H264Slow) };
         assert!(build_plan(Path::new("a.mp4"), Path::new("o"), &info, &none).is_err());
         let mut opus = info.clone();
         opus.streams[1].codec = "opus".into();
-        let o = PlanOptions { hw_h264: Some(HwH264::Qsv), ..opts(Preset::PlaysEverywhere) };
+        let o = PlanOptions { hw: Some(HwEncoder::Qsv), ..opts(Preset::H264Slow) };
         let s = args_str(&build_plan(Path::new("a.mp4"), Path::new("o"), &opus, &o).unwrap());
         assert!(s.contains("-c:1 aac -b:1 160000"), "{s}");
         assert!(s.contains("-pix_fmt:0 nv12"), "{s}");
@@ -1190,7 +1082,7 @@ mod tests {
         assert!(s.contains("-c:2 libopus -b:2 288000"), "{s}");
         assert!(s.contains("-c:3 copy -c:4 copy"), "{s}");
         // HDR can't go to H.264.
-        assert!(build_plan(Path::new("film.mkv"), Path::new("o"), &info, &opts(Preset::PlaysEverywhere)).is_err());
+        assert!(build_plan(Path::new("film.mkv"), Path::new("o"), &info, &opts(Preset::H264Slow)).is_err());
     }
 
     #[test]
@@ -1220,55 +1112,54 @@ mod tests {
     #[test]
     fn fast_av1_uses_gpu_encoder_and_opus() {
         let info = parse_probe_json(PHONE_JSON).unwrap();
+        let fast = |hw| PlanOptions { hw: Some(hw), ..opts(Preset::Av1Fast) };
         let expect = [
             (
-                HwAv1::Nvenc,
-                "-c:0 av1_nvenc -pix_fmt:0 yuv420p -preset:0 p5 -tune:0 hq -rc:0 vbr -cq:0 34 -b:0 0 -multipass:0 qres -spatial-aq:0 1",
+                HwEncoder::Nvenc,
+                "-c:0 av1_nvenc -pix_fmt:0 p010le -preset:0 p7 -tune:0 uhq -rc:0 vbr -cq:0 34 -b:0 0 -maxrate:0 100M -bufsize:0 200M -multipass:0 fullres -spatial-aq:0 1",
             ),
-            (HwAv1::Qsv, "-c:0 av1_qsv -pix_fmt:0 nv12 -preset:0 slower -global_quality:0 28"),
+            (HwEncoder::Qsv, "-c:0 av1_qsv -pix_fmt:0 nv12 -preset:0 slower -global_quality:0 28"),
             (
-                HwAv1::Amf,
+                HwEncoder::Amf,
                 "-c:0 av1_amf -pix_fmt:0 yuv420p -usage:0 transcoding -quality:0 quality -rc:0 qvbr \
                  -qvbr_quality_level:0 25 -preanalysis:0 1",
             ),
         ];
         for (hw, want) in expect {
-            // hw_h264 is set but must be ignored outside Plays everywhere.
-            let p = build_plan(Path::new("a.mp4"), Path::new("o"), &info, &opts(Preset::FastAv1(hw))).unwrap();
+            let p = build_plan(Path::new("a.mp4"), Path::new("o"), &info, &fast(hw)).unwrap();
             let s = args_str(&p);
-            assert_eq!(p.video_encoder, hw.encoder());
+            assert_eq!(p.video_encoder, hw.encoder(VideoCodec::Av1));
             assert!(s.contains(want), "{s}");
             assert!(s.contains("-c:1 libopus -b:1 96000"), "{s}");
             assert!(s.contains("-color_primaries:0 bt709"), "{s}");
             assert!(!s.contains("libsvtav1") && !s.contains("-crf") && !s.contains("svtav1-params"), "{s}");
-            assert!(!s.contains("nvenc") || hw == HwAv1::Nvenc, "{s}");
+            assert!(!s.contains("nvenc") || hw == HwEncoder::Nvenc, "{s}");
             assert!(!s.contains("libx264") && !s.contains("libx265") && !s.contains("h264"), "{s}");
             assert!(s.ends_with(&format!("-movflags +use_metadata_tags -f mp4 {}", crate::path_arg(Path::new("o")).to_string_lossy())), "{s}");
-            assert_eq!(Preset::FastAv1(hw).hw_av1(), Some(hw));
         }
-        assert_eq!(Preset::KeepQuality.hw_av1(), None);
+        // AV1 Slow never uses the GPU.
+        let slow = PlanOptions { hw: Some(HwEncoder::Nvenc), ..opts(Preset::KeepQuality) };
+        assert_eq!(build_plan(Path::new("a.mp4"), Path::new("o"), &info, &slow).unwrap().video_encoder, "libsvtav1");
         // 10-bit SDR stays 10-bit.
         let mut ten = info.clone();
         ten.streams[0].bit_depth = 10;
-        let s = args_str(&build_plan(Path::new("a.mkv"), Path::new("o"), &ten, &opts(Preset::FastAv1(HwAv1::Qsv))).unwrap());
+        let s = args_str(&build_plan(Path::new("a.mkv"), Path::new("o"), &ten, &fast(HwEncoder::Qsv)).unwrap());
         assert!(s.contains("-pix_fmt:0 p010le"), "{s}");
         // HDR is left to SVT-AV1; WebM is fine for AV1.
         let mkv = parse_probe_json(MKV_JSON).unwrap();
-        let e = build_plan(Path::new("film.mkv"), Path::new("o"), &mkv, &opts(Preset::FastAv1(HwAv1::Nvenc))).unwrap_err();
-        assert!(e.contains("HDR"), "{e}");
-        assert!(container_for(Path::new("a.webm"), Preset::FastAv1(HwAv1::Amf)).is_ok());
-        let fast = estimate_ratio_for(&info, Preset::FastAv1(HwAv1::Nvenc));
-        assert!(fast > estimate_ratio_for(&info, Preset::KeepQuality) && fast < 1.0, "{fast}");
+        let p = build_plan(Path::new("film.mkv"), Path::new("o"), &mkv, &fast(HwEncoder::Nvenc)).unwrap();
+        assert_eq!(p.video_encoder, "libsvtav1");
+        assert!(container_for(Path::new("a.webm"), Preset::Av1Fast).is_ok());
+        let fast = estimate_ratio(&info, Preset::Av1Fast, None, Tuning::default());
+        assert!(fast > estimate_ratio(&info, Preset::KeepQuality, None, Tuning::default()) && fast < 1.0, "{fast}");
     }
 
     #[test]
     fn estimates() {
         let info = parse_probe_json(PHONE_JSON).unwrap();
-        let keep = estimate_ratio_for(&info, Preset::KeepQuality);
-        let more = estimate_ratio_for(&info, Preset::SaveMore);
+        let keep = estimate_ratio(&info, Preset::KeepQuality, None, Tuning::default());
         assert!(keep > 0.05 && keep < 0.4, "{keep}");
-        assert!(more < keep);
-        assert_eq!(fallback_ratio("av1", Preset::KeepQuality), 1.0);
+        assert_eq!(fallback_ratio("av1", Preset::KeepQuality, None), 1.0);
     }
 
     #[test]
@@ -1290,14 +1181,14 @@ mod tests {
         let s = args_str(&av1_cpu);
         assert_eq!(av1_cpu.video_encoder, "libsvtav1");
         assert!(s.contains("-crf:0 35 -preset:0 8"), "{s}");
-        assert!(s.contains("tune=2:enable-variance-boost=1:variance-boost-strength=2:keyint=10s"), "{s}");
+        assert!(s.contains("tune=1:enable-variance-boost=1:keyint=10s"), "{s}");
 
         // AV1 Fast with GPU uses GPU AV1.
         let av1_gpu = build_plan(
             Path::new("a.mp4"),
             Path::new("o"),
             &info,
-            &PlanOptions { hw_av1: Some(HwAv1::Nvenc), ..opts(Preset::Av1Fast) },
+            &PlanOptions { hw: Some(HwEncoder::Nvenc), ..opts(Preset::Av1Fast) },
         )
         .unwrap();
         assert_eq!(av1_gpu.video_encoder, "av1_nvenc");
@@ -1333,8 +1224,8 @@ mod tests {
         assert!(s.contains("-c:1 libopus -b:1 128000"), "{s}");
 
         // Higher CRF yields smaller estimated output ratio.
-        let r_sharp = estimate_ratio_with_expert(&info, Preset::KeepQuality, Some(ExpertVideo { crf: 20, speed: 4, audio_kbps: 128 }));
-        let r_tiny = estimate_ratio_with_expert(&info, Preset::KeepQuality, Some(ExpertVideo { crf: 36, speed: 4, audio_kbps: 128 }));
+        let r_sharp = estimate_ratio(&info, Preset::KeepQuality, Some(ExpertVideo { crf: 20, speed: 4, audio_kbps: 128 }), Tuning::default());
+        let r_tiny = estimate_ratio(&info, Preset::KeepQuality, Some(ExpertVideo { crf: 36, speed: 4, audio_kbps: 128 }), Tuning::default());
         assert!(r_tiny < r_sharp, "{r_tiny} should be < {r_sharp}");
     }
 }

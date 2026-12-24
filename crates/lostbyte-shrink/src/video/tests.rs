@@ -4,7 +4,6 @@
 
 use super::*;
 use std::process::Command;
-use std::sync::Mutex;
 
 const PHONE_JSON: &str = include_str!("fixtures/phone_h264.json");
 const MKV_JSON: &str = include_str!("fixtures/mkv_hevc_hdr.json");
@@ -79,11 +78,11 @@ fn bad_json_is_an_error() {
 #[test]
 fn verify_probe_comparisons() {
     let a = probe::parse_probe_json(PHONE_JSON).unwrap();
-    assert!(verify_probes(&a, &a).is_ok());
+    assert!(verify_probes(&a, &a, true).is_ok());
     let changed = |f: &dyn Fn(&mut ProbeInfo)| {
         let mut b = a.clone();
         f(&mut b);
-        verify_probes(&a, &b)
+        verify_probes(&a, &b, true)
     };
     assert!(changed(&|b| b.duration += 0.4).is_ok());
     assert!(changed(&|b| b.duration += 0.6).unwrap_err().contains("duration"));
@@ -98,7 +97,7 @@ fn verify_probe_comparisons() {
     long.duration = 7200.0;
     let mut long_b = long.clone();
     long_b.duration = 7230.0;
-    assert!(verify_probes(&long, &long_b).is_ok());
+    assert!(verify_probes(&long, &long_b, true).is_ok());
 }
 
 #[test]
@@ -111,7 +110,7 @@ fn accepts_by_extension() {
     assert!(!s.accepts(Path::new("a.avi")));
     assert!(!s.accepts(Path::new("a.jpg")));
     assert!(!s.accepts(Path::new("noext")));
-    let h264 = VideoShrinker::new(VideoConfig { preset: Preset::PlaysEverywhere, ..Default::default() });
+    let h264 = VideoShrinker::new(VideoConfig { preset: Preset::H264Slow, ..Default::default() });
     assert!(!h264.accepts(Path::new("a.webm")));
 }
 
@@ -168,12 +167,12 @@ fn real_ffmpeg_shrinks_to_av1() {
     make_clip(&tools, &input);
     let output = crate::temp_output_for(&input);
 
-    let reports = Arc::new(Mutex::new(Vec::<Progress>::new()));
-    let r2 = Arc::clone(&reports);
-    let shrinker = VideoShrinker::new(VideoConfig { full_decode_check: true, ..Default::default() })
-        .with_progress(move |_, p| r2.lock().unwrap().push(p));
+    let reports = std::cell::RefCell::new(Vec::<Progress>::new());
+    let shrinker = VideoShrinker::new(VideoConfig { full_decode_check: true, ..Default::default() });
     let est = shrinker.estimate_ratio(&input);
-    let cand = shrinker.shrink(&input, &output).expect("shrink");
+    let cand = shrinker
+        .shrink_resumable(&input, &output, None, &|p| reports.borrow_mut().push(p), &|_, _| {}, &AtomicBool::new(false))
+        .expect("shrink");
     assert!(cand.lossy);
     shrinker.verify(&input, &output).expect("verify");
 
@@ -185,7 +184,7 @@ fn real_ffmpeg_shrinks_to_av1() {
     assert_eq!(info.audios().next().unwrap().codec, "opus");
     let orig = shrinker.probe(&input).unwrap();
     assert_eq!(info.video().unwrap().rotation, orig.video().unwrap().rotation);
-    let reports = reports.lock().unwrap();
+    let reports = reports.borrow();
     assert!(reports.last().is_some_and(|p| p.done), "progress ends with done");
     // A fast encode may report only 0 before the end (the encoder's lookahead holds output back).
     assert!(reports.windows(2).all(|w| w[0].fraction <= w[1].fraction), "progress never goes back");
@@ -214,7 +213,7 @@ fn real_ffmpeg_vmaf_check() {
     let shrinker = |min| VideoShrinker::new(VideoConfig { vmaf_min: Some(min), ..Default::default() });
     shrinker(50.0).shrink(&input, &output).expect("shrink");
     let v = shrinker(50.0).probe(&input).unwrap().video().unwrap().clone();
-    let score = super::quality::vmaf_score(&tools.ffmpeg, &output, &input, v.width, v.height, 0).expect("score");
+    let score = super::quality::vmaf_score(&tools.ffmpeg, &output, &input, v.width, v.height, 0, &AtomicBool::new(false)).expect("score");
     eprintln!("VMAF {score:.2}");
     assert!((50.0..=100.0).contains(&score), "{score}");
     shrinker(50.0).verify(&input, &output).expect("passes a low bar");
@@ -235,7 +234,7 @@ fn real_ffmpeg_cancel_kills_encode() {
     let shrinker = VideoShrinker::default();
     let cancel = AtomicBool::new(false);
     let start = std::time::Instant::now();
-    let r = shrinker.shrink_with(&input, &output, &|_| cancel.store(true, Ordering::Relaxed), &cancel);
+    let r = shrinker.shrink_resumable(&input, &output, None, &|_| cancel.store(true, Ordering::Relaxed), &|_, _| {}, &cancel);
     assert!(matches!(r, Err(Skip::Failed(ref m)) if m.contains("cancelled")), "{r:?}");
     assert!(!output.exists(), "partial output removed");
     assert!(start.elapsed() < Duration::from_secs(30));
@@ -258,4 +257,23 @@ fn real_ffmpeg_skips_tiny_clip() {
     assert!(ok);
     let r = VideoShrinker::default().shrink(&input, &crate::temp_output_for(&input));
     assert!(matches!(r, Err(Skip::NotWorthIt(ref m)) if m.contains("short")), "{r:?}");
+}
+
+/// MKV rounds frame times, which must not pair frames with their neighbours.
+#[test]
+fn the_same_video_in_mkv_scores_as_the_same() {
+    let Some(tools) = ffmpeg_with(&["aac"]) else {
+        eprintln!("skipped: ffmpeg not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mp4 = dir.path().join("clip.mp4");
+    make_clip(&tools, &mp4);
+    let mkv = dir.path().join("clip.mkv");
+    let copied = Command::new(&tools.ffmpeg).args(["-v", "error", "-noautorotate", "-i"]).arg(&mp4).args(["-map", "0:v", "-c", "copy"]).arg(&mkv).status().unwrap();
+    assert!(copied.success());
+    let never = std::sync::atomic::AtomicBool::new(false);
+    for (a, b) in [(&mp4, &mkv), (&mkv, &mp4)] {
+        assert_eq!(quality::psnr_cancel(&tools.ffmpeg, a, b, 640, 360, 0, &never), Ok(f64::INFINITY));
+    }
 }

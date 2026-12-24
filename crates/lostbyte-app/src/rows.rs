@@ -598,16 +598,14 @@ pub(crate) mod tests {
     }
     use lostbyte_core::tree::RawEntry;
 
+    /// A file or folder as a scanner reports it, never modified.
+    pub(crate) fn entry(name: &str, parent: NodeId, size: u64, is_dir: bool, hidden: bool) -> RawEntry {
+        RawEntry { name: name.into(), parent, size, is_dir, hidden, modified: 0 }
+    }
+
     /// root(0) { big(2) { b.mp4(4), c.jpg(5), deep(7) { d.txt(8) } }, top.bin(6), small(1) { a.txt(3) } }
     pub(crate) fn sample() -> Tree {
-        let e = |name: &str, parent, size, is_dir| RawEntry {
-            name: name.into(),
-            parent,
-            size,
-            is_dir,
-            hidden: false,
-            modified: 0,
-        };
+        let e = |name: &str, parent, size, is_dir| entry(name, parent, size, is_dir, false);
         Tree::build(
             vec![
                 e("root", NO_PARENT, 0, true),
@@ -688,7 +686,7 @@ pub(crate) mod tests {
 
     #[test]
     fn hidden_items_stay_out_until_shown() {
-        let e = |name: &str, parent, size, is_dir, hidden| RawEntry { name: name.into(), parent, size, is_dir, hidden, modified: 0 };
+        let e = entry;
         let t = Tree::build(
             vec![
                 e("C:\\", NO_PARENT, 0, true, false),

@@ -6,15 +6,15 @@
 //! installed programs or a program's own data, where a `node_modules` is part of the program.
 //! The proof is checked again on disk right before deleting.
 
-use std::fs;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use lostbyte_core::safe_dir::{Dir, Freed, is_link};
 use lostbyte_core::tree::{NodeId, Tree};
 use rayon::prelude::*;
-
-use super::temp::{is_link, remove_file};
 
 /// Smaller ones are not worth a row.
 const MIN_BYTES: u64 = 1024 * 1024;
@@ -134,6 +134,7 @@ pub fn find(tree: &Tree) -> Vec<Found> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Removed {
     pub deleted: u64,
+    /// Bytes that came back: a file with several names (hard links) counts once, when all are gone.
     pub freed: u64,
     /// Files and folders in use, locked or unreadable, left where they are.
     pub in_use: u64,
@@ -141,15 +142,21 @@ pub struct Removed {
     pub kept: u64,
 }
 
+/// What an open folder holds: the name, the name in lower case, and whether it is a real folder.
+type Listed = (Arc<Dir>, Vec<(OsString, String, bool)>);
+
+/// Something to delete: the open folder it is in, and its name there.
+type Spot = (Arc<Dir>, OsString);
+
 /// What of a `target` goes, and in which order.
 #[derive(Default)]
 struct Split {
     /// Cargo's output, deleted whole.
-    output: Vec<PathBuf>,
+    output: Vec<Spot>,
     /// What proves a folder is Cargo's. Goes last: a stopped or partly blocked run can be repeated.
-    markers: Vec<PathBuf>,
+    markers: Vec<Spot>,
     /// The folders those are in, outer before inner. Go when nothing is left in them.
-    folders: Vec<PathBuf>,
+    folders: Vec<Spot>,
     kept: u64,
     unreadable: u64,
 }
@@ -163,34 +170,32 @@ const OUTPUT: [&str; 14] = [
 const LOCKS: [&str; 3] = [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"];
 
 impl Split {
-    /// Lists `dir` with whether each entry is a real folder.
-    fn entries(&mut self, dir: &Path) -> Vec<(PathBuf, String, bool)> {
-        let Ok(entries) = fs::read_dir(dir) else {
+    /// Opens the folder at `spot` and lists it with whether each entry is a real folder.
+    fn entries(&mut self, spot: Spot) -> Option<Listed> {
+        let listed = spot.0.dir(&spot.1).and_then(|dir| Ok((dir.entries()?, dir)));
+        self.folders.push(spot);
+        let Ok((entries, dir)) = listed else {
             self.unreadable += 1;
-            return Vec::new();
+            return None;
         };
-        let mut out = Vec::new();
-        for entry in entries {
-            match entry.and_then(|e| Ok((e.path(), e.file_name(), e.metadata()?))) {
-                Ok((path, name, m)) => out.push((path, name.to_string_lossy().to_lowercase(), m.is_dir() && !is_link(&m))),
-                Err(_) => self.unreadable += 1,
-            }
-        }
-        out
+        let lower = |n: &OsString| n.to_string_lossy().to_lowercase();
+        Some((Arc::new(dir), entries.into_iter().map(|e| (lower(&e.name), e)).map(|(low, e)| (e.name, low, e.is_dir)).collect()))
     }
 
     /// A `target`, or the folder of one platform in it (`x86_64-pc-windows-gnu`).
-    fn target(&mut self, dir: &Path) {
-        self.folders.push(dir.to_path_buf());
-        for (path, name, is_dir) in self.entries(dir) {
-            let has = |f: &str| path.join(f).exists();
+    fn target(&mut self, spot: Spot) {
+        let Some((dir, entries)) = self.entries(spot) else { return };
+        for (path, name, is_dir) in entries {
+            let inside = if is_dir { dir.dir(&path).ok() } else { None };
+            let has = |f: &str| inside.as_ref().is_some_and(|d| d.has(f));
+            let path = (Arc::clone(&dir), path);
             match (is_dir, name.as_str()) {
                 (false, ".rustc_info.json" | "cachedir.tag") => self.markers.push(path),
                 (false, ".rustdoc_fingerprint.json" | ".future-incompat-report.json") => self.output.push(path),
                 (true, "doc" | "package" | "tmp" | "cargo-timings") => self.output.push(path),
-                (true, "debug" | "release") => self.profile(&path),
-                (true, _) if has(".fingerprint") || LOCKS.iter().any(|f| has(f)) => self.profile(&path),
-                (true, _) if has("CACHEDIR.TAG") => self.target(&path),
+                (true, "debug" | "release") => self.profile(path),
+                (true, _) if has(".fingerprint") || LOCKS.iter().any(|f| has(f)) => self.profile(path),
+                (true, _) if has("CACHEDIR.TAG") => self.target(path),
                 _ => self.kept += 1,
             }
         }
@@ -198,13 +203,13 @@ impl Split {
 
     /// `debug`, `release` or a custom profile. Programs run from here often leave their settings
     /// and data next to them, so a file goes only when Cargo's `.d` file for it is there.
-    fn profile(&mut self, dir: &Path) {
-        self.folders.push(dir.to_path_buf());
-        let entries = self.entries(dir);
+    fn profile(&mut self, spot: Spot) {
+        let Some((dir, entries)) = self.entries(spot) else { return };
         // Cargo writes `my-app.d` for `my-app.exe`, whose symbols are in `my_app.pdb`.
         let plain = |n: &str| n.replace('-', "_");
         let built: Vec<String> = entries.iter().filter(|e| !e.2).filter_map(|e| e.1.strip_suffix(".d").map(plain)).collect();
         for (path, name, is_dir) in entries {
+            let path = (Arc::clone(&dir), path);
             let made = || {
                 let name = plain(&name);
                 built.iter().any(|b| {
@@ -224,35 +229,45 @@ impl Split {
 }
 
 /// Deletes a build folder for good after checking on disk that it still is one. Links inside
-/// are removed themselves, never what they point to. `freed` rises as bytes go; `cancel` stops
-/// between files.
-pub fn remove(path: &Path, cancel: &AtomicBool, freed: &AtomicU64) -> io::Result<Removed> {
+/// are removed themselves, never what they point to, also when a folder is swapped for a link
+/// during the run (see [`lostbyte_core::safe_dir`]). `cancel` stops between files.
+pub fn remove(path: &Path, cancel: &AtomicBool, freed: &Freed) -> io::Result<Removed> {
     let refuse = |why: &str| Err(io::Error::other(format!("{} {why}; left alone", path.display())));
     let kind = path.file_name().and_then(|n| Kind::of_name(&n.to_string_lossy()));
-    let (Some(kind), Some(parent)) = (kind, path.parent()) else {
+    let (Some(kind), Some(name), Some(parent)) = (kind, path.file_name(), path.parent()) else {
         return refuse("is not a build folder");
     };
-    let meta = fs::symlink_metadata(path)?;
+    let parent = match Dir::open_without_links(parent) {
+        Ok(dir) => Arc::new(dir),
+        Err(e) => return refuse(&format!("could not be opened ({e})")),
+    };
+    let meta = parent.look(name)?;
     if is_link(&meta) || !meta.is_dir() {
         return refuse("is not a plain folder");
     }
-    if !kind.proven(|n| parent.join(n).is_file(), |n| path.join(n).is_file()) {
+    let dir = parent.dir(name)?;
+    if !kind.proven(|n| parent.has_file(n), |n| dir.has_file(n)) {
         return refuse("no longer looks like a build folder");
     }
+    drop(dir);
     let mut split = Split::default();
+    let spot = (parent, name.to_os_string());
     match kind {
-        Kind::Cargo => split.target(path),
-        Kind::Node => split.output.push(path.to_path_buf()),
+        Kind::Cargo => split.target(spot),
+        Kind::Node => split.output.push(spot),
     }
     let count = Count::default();
     count.kept.store(split.kept, Ordering::Relaxed);
     count.in_use.store(split.unreadable, Ordering::Relaxed);
-    split.output.par_iter().for_each(|p| remove_entry(p, cancel, freed, &count));
+    split.output.par_iter().for_each(|(dir, name)| remove_entry(dir, name, cancel, freed, &count));
     if !cancel.load(Ordering::Relaxed) && count.in_use.load(Ordering::Relaxed) == 0 {
-        split.markers.iter().for_each(|p| remove_entry(p, cancel, freed, &count));
-        for folder in split.folders.iter().rev() {
+        split.markers.iter().for_each(|(dir, name)| remove_entry(dir, name, cancel, freed, &count));
+        // Closes the folders these are in: some drives keep an open folder until then.
+        split.output.clear();
+        split.markers.clear();
+        while let Some((dir, name)) = split.folders.pop() {
             // Only goes when empty.
-            let _ = fs::remove_dir(folder);
+            let _ = dir.remove_empty(&name);
         }
     }
     Ok(count.report())
@@ -273,50 +288,49 @@ impl Count {
     }
 }
 
-fn remove_entry(path: &Path, cancel: &AtomicBool, freed: &AtomicU64, count: &Count) {
+fn remove_entry(dir: &Dir, name: &OsStr, cancel: &AtomicBool, freed: &Freed, count: &Count) {
     if cancel.load(Ordering::Relaxed) {
         return;
     }
     let blocked = || {
         count.in_use.fetch_add(1, Ordering::Relaxed);
     };
-    // symlink_metadata: the entry itself, never what a link points to.
-    let Ok(meta) = fs::symlink_metadata(path) else { return blocked() };
-    if is_link(&meta) {
-        // A directory link needs remove_dir, a file link remove_file; neither touches the target.
-        if fs::remove_dir(path).is_err() && fs::remove_file(path).is_err() {
+    // The entry itself, never what a link points to.
+    let Ok(meta) = dir.look(name) else { return blocked() };
+    if meta.is_dir() && !is_link(&meta) {
+        let Ok((inside, entries)) = dir.dir(name).and_then(|d| Ok((d.entries()?, d))).map(|(e, d)| (d, e)) else {
+            return blocked();
+        };
+        entries.par_iter().for_each(|e| remove_entry(&inside, &e.name, cancel, freed, count));
+        drop(inside);
+        // Still holds something blocked (already counted) or the run was stopped.
+        let _ = dir.remove_empty(name);
+        return;
+    }
+    let Ok(item) = dir.item(name) else { return blocked() };
+    if is_link(&item.meta) {
+        if item.delete().is_err() {
             blocked();
         }
         return;
     }
-    if meta.is_dir() {
-        let Ok(entries) = fs::read_dir(path) else { return blocked() };
-        let inside: Vec<PathBuf> = entries
-            .filter_map(|e| match e {
-                Ok(e) => Some(e.path()),
-                Err(_) => {
-                    blocked();
-                    None
-                }
-            })
-            .collect();
-        inside.par_iter().for_each(|p| remove_entry(p, cancel, freed, count));
-        // Still holds something blocked (already counted) or the run was stopped.
-        let _ = fs::remove_dir(path);
-        return;
+    // Swapped for a folder just now.
+    if item.meta.is_dir() {
+        return blocked();
     }
-    if remove_file(path, &meta).is_ok() {
-        count.deleted.fetch_add(1, Ordering::Relaxed);
-        count.freed.fetch_add(meta.len(), Ordering::Relaxed);
-        freed.fetch_add(meta.len(), Ordering::Relaxed);
-    } else {
-        blocked();
+    match freed.delete(item) {
+        Ok(bytes) => {
+            count.deleted.fetch_add(1, Ordering::Relaxed);
+            count.freed.fetch_add(bytes, Ordering::Relaxed);
+        }
+        Err(_) => blocked(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use lostbyte_core::tree::{NO_PARENT, RawEntry};
 
     /// A tree from file paths below `root`, 2 MB each.
@@ -411,15 +425,77 @@ mod tests {
         p
     }
 
+    /// Without links or short names on the way, which the system's temp folder can have.
+    fn tempdir() -> (tempfile::TempDir, PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let p = fs::canonicalize(d.path()).unwrap();
+        // mklink does not take the prefix Windows adds.
+        let p = PathBuf::from(p.to_string_lossy().trim_start_matches(r"\\?\"));
+        (d, p)
+    }
+
     fn run(p: &Path) -> io::Result<Removed> {
-        remove(p, &AtomicBool::new(false), &AtomicU64::new(0))
+        remove(p, &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0)))
+    }
+
+    /// Cargo gives a finished program two names: one in `deps`, one next to it.
+    #[test]
+    fn hard_links_are_counted_once() {
+        let (_d, d) = tempdir();
+        put(d.join("Cargo.toml"));
+        let t = d.join("target");
+        put(t.join("CACHEDIR.TAG"));
+        put(t.join("debug/app.d"));
+        let dep = put(t.join("debug/deps/app-1a2b.exe"));
+        fs::hard_link(&dep, t.join("debug/app.exe")).unwrap();
+        // Also in a folder that stays, so deleting it here frees nothing.
+        let lib = put(d.join("store/lib.rlib"));
+        fs::hard_link(&lib, t.join("debug/deps/lib.rlib")).unwrap();
+        let total = AtomicU64::new(0);
+        let r = remove(&t, &AtomicBool::new(false), &Freed::new(&total)).unwrap();
+        assert_eq!(r, Removed { deleted: 5, freed: 300, in_use: 0, kept: 0 });
+        assert_eq!(total.load(Ordering::Relaxed), 300);
+        assert!(!t.exists() && lib.exists());
+    }
+
+    #[test]
+    fn a_build_folder_reached_through_a_link_is_refused() {
+        let (_d, d) = tempdir();
+        put(d.join("real/Cargo.toml"));
+        let tag = put(d.join("real/target/CACHEDIR.TAG"));
+        #[cfg(windows)]
+        junction(&d.join("link"), &d.join("real"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        assert!(run(&d.join("link/target")).is_err());
+        assert!(tag.exists());
+        assert_eq!(run(&d.join("real/target")).unwrap().deleted, 1);
+    }
+
+    /// A program running from the build folder stays, and is counted as in use.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_stays() {
+        let (_d, d) = tempdir();
+        put(d.join("Cargo.toml"));
+        let t = d.join("target");
+        put(t.join("CACHEDIR.TAG"));
+        let exe = t.join("debug/deps/wait.exe");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::copy(Path::new(&std::env::var("SystemRoot").unwrap()).join("System32/cmd.exe"), &exe).unwrap();
+        let mut child = std::process::Command::new(&exe).args(["/K"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let r = run(&t);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(r.unwrap().in_use, 1);
+        assert!(exe.exists());
     }
 
     #[test]
     fn keeps_folders_cargo_did_not_make() {
-        let d = tempfile::tempdir().unwrap();
-        put(d.path().join("Cargo.toml"));
-        let t = d.path().join("target");
+        let (_d, d) = tempdir();
+        put(d.join("Cargo.toml"));
+        let t = d.join("target");
         put(t.join("CACHEDIR.TAG"));
         let made = ["release/deps/app.exe", "x86_64-pc-windows-gnu/CACHEDIR.TAG", "dist/.fingerprint/a", "doc/index.html"];
         let made = made.map(|f| put(t.join(f)));
@@ -435,17 +511,17 @@ mod tests {
     /// Runs the Cargo that builds this test, so files that a newer one adds are noticed.
     #[test]
     fn everything_cargo_makes_goes() {
-        let d = tempfile::tempdir().unwrap();
-        fs::write(d.path().join("Cargo.toml"), "[package]\nname = \"my-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
-        fs::create_dir(d.path().join("src")).unwrap();
-        fs::write(d.path().join("src/main.rs"), "fn main() {}\n").unwrap();
-        let t = d.path().join("target");
+        let (_d, d) = tempdir();
+        fs::write(d.join("Cargo.toml"), "[package]\nname = \"my-probe\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\n").unwrap();
+        fs::create_dir(d.join("src")).unwrap();
+        fs::write(d.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let t = d.join("target");
         for args in [&["build", "--timings"][..], &["build", "--release"], &["doc"]] {
             let out = std::process::Command::new(env!("CARGO"))
                 .args(args)
                 .args(["--offline", "--target-dir"])
                 .arg(&t)
-                .current_dir(d.path())
+                .current_dir(&d)
                 .env_remove("CARGO_BUILD_TARGET")
                 .output()
                 .unwrap();
@@ -461,9 +537,9 @@ mod tests {
 
     #[test]
     fn keeps_what_programs_left_next_to_them() {
-        let d = tempfile::tempdir().unwrap();
-        put(d.path().join("Cargo.toml"));
-        let t = d.path().join("target");
+        let (_d, d) = tempdir();
+        put(d.join("Cargo.toml"));
+        let t = d.join("target");
         put(t.join("CACHEDIR.TAG"));
         for profile in ["debug", "x86_64-pc-windows-msvc/release"] {
             let p = t.join(profile);
@@ -487,10 +563,10 @@ mod tests {
 
     #[test]
     fn removes_cargo_output_but_keeps_loose_files() {
-        let d = tempfile::tempdir().unwrap();
-        let src = put(d.path().join("src/main.rs"));
-        put(d.path().join("Cargo.toml"));
-        let t = d.path().join("target");
+        let (_d, d) = tempdir();
+        let src = put(d.join("src/main.rs"));
+        put(d.join("Cargo.toml"));
+        let t = d.join("target");
         put(t.join("CACHEDIR.TAG"));
         let exe = put(t.join("debug/deps/app.exe"));
         let mut ro = fs::metadata(&exe).unwrap().permissions();
@@ -509,29 +585,29 @@ mod tests {
 
     #[test]
     fn refuses_a_folder_without_proof() {
-        let d = tempfile::tempdir().unwrap();
-        let photo = put(d.path().join("target/photo.raw"));
-        assert!(run(&d.path().join("target")).is_err());
-        put(d.path().join("Cargo.toml"));
-        assert!(run(&d.path().join("target")).is_err());
-        let lib = put(d.path().join("node_modules/x/index.js"));
-        put(d.path().join("package.json"));
-        assert!(run(&d.path().join("node_modules")).is_err());
-        assert!(run(&d.path().join("node_modules/x")).is_err());
+        let (_d, d) = tempdir();
+        let photo = put(d.join("target/photo.raw"));
+        assert!(run(&d.join("target")).is_err());
+        put(d.join("Cargo.toml"));
+        assert!(run(&d.join("target")).is_err());
+        let lib = put(d.join("node_modules/x/index.js"));
+        put(d.join("package.json"));
+        assert!(run(&d.join("node_modules")).is_err());
+        assert!(run(&d.join("node_modules/x")).is_err());
         assert!(photo.exists() && lib.exists());
-        put(d.path().join("pnpm-lock.yaml"));
-        assert_eq!(run(&d.path().join("node_modules")).unwrap().deleted, 1);
-        assert!(!d.path().join("node_modules").exists());
+        put(d.join("pnpm-lock.yaml"));
+        assert_eq!(run(&d.join("node_modules")).unwrap().deleted, 1);
+        assert!(!d.join("node_modules").exists());
     }
 
     #[test]
     fn a_stopped_run_can_be_repeated() {
-        let d = tempfile::tempdir().unwrap();
-        put(d.path().join("Cargo.toml"));
-        let t = d.path().join("target");
+        let (_d, d) = tempdir();
+        put(d.join("Cargo.toml"));
+        let t = d.join("target");
         put(t.join("CACHEDIR.TAG"));
         put(t.join("debug/deps/a"));
-        let r = remove(&t, &AtomicBool::new(true), &AtomicU64::new(0)).unwrap();
+        let r = remove(&t, &AtomicBool::new(true), &Freed::new(&AtomicU64::new(0))).unwrap();
         assert_eq!(r.deleted, 0);
         assert_eq!(run(&t).unwrap().deleted, 2);
     }
@@ -542,19 +618,19 @@ mod tests {
         let plain = |p: &Path| p.to_string_lossy().replace('/', "\\");
         let out = std::process::Command::new("cmd").args(["/C", "mklink", "/J", &plain(link), &plain(target)]).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(link.join("index.js").exists());
+        assert!(link.is_dir());
     }
 
     #[cfg(windows)]
     #[test]
     fn links_go_but_their_targets_stay_and_locked_files_are_counted() {
         use std::os::windows::fs::OpenOptionsExt;
-        let d = tempfile::tempdir().unwrap();
+        let (_d, d) = tempdir();
         for f in ["package.json", "package-lock.json"] {
-            put(d.path().join(f));
+            put(d.join(f));
         }
-        let linked = put(d.path().join("workspace/lib/index.js"));
-        let m = d.path().join("node_modules");
+        let linked = put(d.join("workspace/lib/index.js"));
+        let m = d.join("node_modules");
         let locked = put(m.join("a/locked.node"));
         put(m.join("b/index.js"));
         let link = m.join("lib");
