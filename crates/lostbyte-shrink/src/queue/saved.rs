@@ -396,8 +396,10 @@ pub fn discard_saved_run(journal: &Path) -> io::Result<()> {
             let temp = crate::temp_output_for(&job.path);
             let is_file = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_file());
             // Without the original in place the copy may be all that is left: keep it.
-            if is_file(&job.path) && is_file(&temp) {
-                let _ = fs::remove_file(&temp);
+            // A folder above it may have become a link since the run: the copy is not ours then.
+            let ours = !crate::pipeline::has_symlink_ancestor_strict(&job.path) && !crate::is_protected_path(&job.path);
+            if ours && is_file(&job.path) && is_file(&temp) {
+                let _ = crate::pipeline::meta::remove_file_force(&temp);
             }
         }
     }
@@ -524,15 +526,21 @@ mod tests {
             // The original is not there: its copy may be all that is left, so it stays.
             job("gone.mp4", SavedState::Pending),
             job("done.mp4", SavedState::Cancelled),
+            // Its folder is a link by now: what is behind it is someone else's.
+            job(r"link\clip.mp4", SavedState::Pending),
         ];
+        let other = dir.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(dir.path().join("link")).arg(&other).output();
+        assert!(made.unwrap().status.success());
         let tmp = |i: usize| crate::temp_output_for(&jobs[i].path);
-        for i in [0, 2] {
+        for i in [0, 2, 3] {
             fs::write(&jobs[i].path, b"original").unwrap();
         }
-        for i in 0..3 {
+        for i in 0..4 {
             fs::write(tmp(i), b"part").unwrap();
         }
-        let (half, gone, done) = (tmp(0), tmp(1), tmp(2));
+        let (half, gone, done, linked) = (tmp(0), tmp(1), tmp(2), tmp(3));
         let original = jobs[0].path.clone();
         let mut run =
             SavedRun { version: 1, id: 1, saved_at: 1, settings: serde_json::Value::Null, jobs, sessions: vec![] };
@@ -541,7 +549,7 @@ mod tests {
         discard_saved_run(&journal).unwrap();
         assert!(!half.exists(), "half-written copy left behind");
         assert_eq!(fs::read(original).unwrap(), b"original");
-        assert!(gone.exists() && done.exists());
+        assert!(gone.exists() && done.exists() && linked.exists());
         assert!(!saved_run_path(&journal).exists());
     }
 
