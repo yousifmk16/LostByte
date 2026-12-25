@@ -898,11 +898,13 @@ fn target_bpp(preset: Preset, tuning: Tuning) -> f64 {
 
 /// Bitrates of the sound now and after shrinking.
 fn audio_rates(info: &ProbeInfo, preset: Preset, expert: Option<ExpertVideo>) -> (f64, f64) {
-    let default_per_pair = if preset.uses_aac() { AAC_BPS_PER_PAIR } else { OPUS_BPS_PER_PAIR };
+    let (preferred, default_per_pair) = if preset.uses_aac() { ("aac", AAC_BPS_PER_PAIR) } else { ("opus", OPUS_BPS_PER_PAIR) };
     let per_pair = expert.map_or(default_per_pair, |ex| u64::from(ex.audio_kbps.clamp(64, 320)) * 1000);
     info.audios().fold((0.0, 0.0), |(old, new), s| {
         let rate = ProbeInfo::audio_bit_rate(s);
-        (old + rate as f64, new + rate.min(audio_target_bps(s, per_pair)) as f64)
+        // Sound in the wanted codec is copied, however big it is.
+        let after = if s.codec == preferred { rate } else { rate.min(audio_target_bps(s, per_pair)) };
+        (old + rate as f64, new + after as f64)
     })
 }
 
@@ -1256,5 +1258,8 @@ mod tests {
         info.bit_rate = 2 * video;
         let loud = whole_ratio(&info, &opts(Preset::KeepQuality), 0.95);
         assert!(loud < 0.6 && quiet > 0.9, "{loud} with sound as big as the picture, {quiet} without");
+        info.streams.iter_mut().find(|s| s.kind == StreamKind::Audio).unwrap().codec = "opus".into();
+        let copied = whole_ratio(&info, &opts(Preset::KeepQuality), 0.95);
+        assert!(copied > 0.9, "{copied}: Opus is copied, so it saves nothing");
     }
 }

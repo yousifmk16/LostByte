@@ -219,6 +219,17 @@ fn deleting_a_file_that_is_already_gone_takes_it_off_the_list() {
 }
 
 #[test]
+fn the_page_says_why_when_the_last_file_is_gone() {
+    let s = shown();
+    fs::remove_dir_all(s.dir.path()).unwrap();
+    on_deleted(&[s.dir.path().to_path_buf()], Some("clip.mp4 is no longer there."));
+    assert_eq!(s.state().get_phase(), 0);
+    assert_eq!(s.state().get_drop_note(), "clip.mp4 is no longer there.");
+    with_ui(|ui| clear_dropped(&ui));
+    assert_eq!(s.state().get_drop_note(), "", "Clear takes the note away");
+}
+
+#[test]
 fn icon_buttons_work_from_the_keyboard() {
     use slint::platform::Key;
     let s = shown();
