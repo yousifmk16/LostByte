@@ -211,24 +211,7 @@ fn bytes(text: &str) -> Option<u64> {
 /// `name` fits `pattern`, where `*` is any text and `?` any one character. Both lowercase.
 fn fits(name: &str, pattern: &str) -> bool {
     let (name, pattern): (Vec<char>, Vec<char>) = (name.chars().collect(), pattern.chars().collect());
-    let (mut n, mut p, mut star) = (0, 0, None);
-    while n < name.len() {
-        if p < pattern.len() && pattern[p] == '*' {
-            star = Some((p, n));
-            p += 1;
-        } else if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
-            p += 1;
-            n += 1;
-        } else if let Some((at, from)) = star {
-            // The last star takes one character more.
-            star = Some((at, from + 1));
-            p = at + 1;
-            n = from + 1;
-        } else {
-            return false;
-        }
-    }
-    pattern[p..].iter().all(|&c| c == '*')
+    lostbyte_core::filter::pattern::fits(&name, &pattern)
 }
 
 /// What a command found, and what to say about it above the results.

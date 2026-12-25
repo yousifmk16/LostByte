@@ -405,6 +405,15 @@ fn encode_size(size: u64, big_sizes: &mut Vec<u64>) -> u32 {
 }
 
 #[inline]
+fn decode_size(size_or_idx: u32, big_sizes: &[u64]) -> u64 {
+    if size_or_idx < BIG_SIZE_SENTINEL {
+        u64::from(size_or_idx)
+    } else {
+        big_sizes[(size_or_idx - BIG_SIZE_SENTINEL) as usize]
+    }
+}
+
+#[inline]
 fn encode_modified(m: i64) -> u32 {
     m.clamp(0, i64::from(u32::MAX)) as u32
 }
@@ -833,11 +842,7 @@ impl Tree {
 
     #[inline]
     fn decode_size(&self, size_or_idx: u32) -> u64 {
-        if size_or_idx < BIG_SIZE_SENTINEL {
-            u64::from(size_or_idx)
-        } else {
-            self.big_sizes[(size_or_idx - BIG_SIZE_SENTINEL) as usize]
-        }
+        decode_size(size_or_idx, &self.big_sizes)
     }
 
     #[inline]
@@ -1234,6 +1239,40 @@ mod tests {
         for c in t.children(0) {
             let n = t.name(c);
             assert!(n.starts_with("file_") && n.ends_with(".txt"));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every size comes back as it was, however many big ones were stored before it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn sizes_come_back() {
+        let mut big: Vec<u64> = vec![kani::any(), kani::any()];
+        let (a, b): (u64, u64) = (kani::any(), kani::any());
+        let (x, y) = (encode_size(a, &mut big), encode_size(b, &mut big));
+        assert!(decode_size(x, &big) == a && decode_size(y, &big) == b);
+    }
+
+    /// The place of a big size never runs past the number that holds it, for as many big
+    /// sizes as a tree can have folders.
+    #[kani::proof]
+    fn big_size_places_fit() {
+        let place: u32 = kani::any();
+        kani::assume(place < NO_DIR);
+        assert!(BIG_SIZE_SENTINEL.checked_add(place).is_some());
+    }
+
+    #[kani::proof]
+    fn times_stay_in_order() {
+        let (a, b): (i64, i64) = (kani::any(), kani::any());
+        kani::assume(a <= b);
+        assert!(encode_modified(a) <= encode_modified(b));
+        if (0..=i64::from(u32::MAX)).contains(&a) {
+            assert!(i64::from(encode_modified(a)) == a);
         }
     }
 }

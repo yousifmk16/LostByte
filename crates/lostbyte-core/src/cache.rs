@@ -853,3 +853,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every number is read back as it was written, and nothing after it is touched.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn numbers_come_back() {
+        let v: u64 = kani::any();
+        let mut out = Vec::with_capacity(16);
+        put_varint(&mut out, v);
+        assert!(out.len() <= 10);
+        let mut r = Reader { b: &out, pos: 0 };
+        assert!(matches!(r.varint(), Ok(x) if x == v));
+        assert!(r.pos == out.len());
+    }
+
+    /// Times are stored as unsigned numbers; every one comes back.
+    #[kani::proof]
+    fn times_come_back() {
+        let t: i64 = kani::any();
+        let z = ((t << 1) ^ (t >> 63)) as u64;
+        assert!(((z >> 1) as i64) ^ -((z & 1) as i64) == t);
+    }
+
+    /// Reading a record from any 32 bytes never crashes or reads past them.
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn any_record_is_safe_to_read() {
+        let bytes: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let mut r = Reader { b: &bytes[..len], pos: 0 };
+        let mut number: u64 = kani::any();
+        if let Ok(raw) = r.record(&mut number) {
+            assert!(r.pos <= len);
+            assert!(raw.name.0 + raw.name.1 == r.pos);
+        }
+    }
+
+    /// Taking any number of bytes from any place gives exactly those, or an error.
+    #[kani::proof]
+    fn take_stays_inside() {
+        let bytes: [u8; 64] = kani::any();
+        let (pos, n): (usize, usize) = (kani::any(), kani::any());
+        kani::assume(pos <= bytes.len());
+        let mut r = Reader { b: &bytes, pos };
+        match r.take(n) {
+            Ok(s) => assert!(s.len() == n && r.pos == pos + n && r.pos <= bytes.len()),
+            Err(_) => assert!(n > bytes.len() - pos && r.pos == pos),
+        }
+    }
+}
