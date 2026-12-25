@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
 use rayon::prelude::*;
@@ -127,6 +127,14 @@ enum BuildsFrom {
 struct OpRun {
     op: Op,
     control: Arc<Control>,
+    started: Instant,
+}
+
+impl OpRun {
+    /// Long enough to show on the Analyze page, which a quick delete leaves as it is.
+    fn lasting(&self) -> bool {
+        self.started.elapsed() >= Duration::from_millis(600)
+    }
 }
 
 /// UI-thread state of the page.
@@ -458,7 +466,7 @@ fn start(op: Op) {
     crate::preview::release_file();
     let control = Arc::new(Control::default());
     with_ctl(|c| {
-        c.op = Some(OpRun { op: op.clone(), control: Arc::clone(&control) });
+        c.op = Some(OpRun { op: op.clone(), control: Arc::clone(&control), started: Instant::now() });
         c.notice = None;
     });
     with_ui(|ui| refresh(&ui));
@@ -703,6 +711,7 @@ fn refresh_status(ui: &AppWindow) {
                 let done = run.control.done.load(Ordering::Relaxed);
                 let total = run.control.total.load(Ordering::Relaxed);
                 s.set_op_visible(true);
+                s.set_op_lasting(run.lasting());
                 s.set_op_running(true);
                 s.set_op_label(run.op.label().into());
                 s.set_op_item(run.op.item().into());
@@ -869,6 +878,17 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_work_that_takes_a_while_shows_on_analyze() {
+        let run = |ago| OpRun {
+            op: Op::Pack { items: Vec::new(), undo: false },
+            control: Arc::default(),
+            started: Instant::now().checked_sub(Duration::from_millis(ago)).unwrap(),
+        };
+        assert!(!run(0).lasting());
+        assert!(run(700).lasting());
+    }
 
     #[test]
     fn dialog_is_skipped_only_when_the_setting_is_off() {

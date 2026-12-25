@@ -9,6 +9,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// allows about 32 000 characters.
 const FILES: usize = 100;
 const CHARS: usize = 20_000;
+/// Bytes in one run, unless a single file is bigger: Stop takes effect between runs, and so does
+/// the progress.
+const BYTES: u64 = 64 << 20;
 
 /// The files in `items` and in the folders among them, with their sizes. Links are not followed,
 /// and files that are only in the cloud stay there.
@@ -37,14 +40,15 @@ pub fn files(items: &[PathBuf], cancel: &AtomicBool) -> Vec<(PathBuf, u64)> {
 /// `files` in groups for one run each.
 pub fn groups(files: &[(PathBuf, u64)]) -> Vec<&[(PathBuf, u64)]> {
     let mut out = Vec::new();
-    let (mut from, mut chars) = (0, 0);
-    for (i, (path, _)) in files.iter().enumerate() {
+    let (mut from, mut chars, mut bytes) = (0, 0, 0);
+    for (i, (path, size)) in files.iter().enumerate() {
         let len = path.as_os_str().len() + 3;
-        if i > from && (i - from == FILES || chars + len > CHARS) {
+        if i > from && (i - from == FILES || chars + len > CHARS || bytes + size > BYTES) {
             out.push(&files[from..i]);
-            (from, chars) = (i, 0);
+            (from, chars, bytes) = (i, 0, 0);
         }
         chars += len;
+        bytes += size;
     }
     if from < files.len() {
         out.push(&files[from..]);
@@ -89,6 +93,8 @@ mod tests {
         assert_eq!(groups(&many).iter().map(|g| g.len()).collect::<Vec<_>>(), [100, 100, 50]);
         let long: Vec<(PathBuf, u64)> = (0..3).map(|_| (PathBuf::from("x".repeat(9_990)), 1)).collect();
         assert_eq!(groups(&long).iter().map(|g| g.len()).collect::<Vec<_>>(), [2, 1]);
+        let big: Vec<(PathBuf, u64)> = [30, 30, 30, 900, 1].map(|mb| (PathBuf::from("x"), mb << 20)).into();
+        assert_eq!(groups(&big).iter().map(|g| g.len()).collect::<Vec<_>>(), [2, 1, 1, 1], "Stop is never far away");
         assert!(groups(&[]).is_empty());
     }
 
