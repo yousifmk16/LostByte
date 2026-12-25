@@ -236,7 +236,7 @@ fn add_problems(message: &mut String, problems: &[String]) {
 fn pack(items: &[PathBuf], undo: bool, c: &Control) -> Done {
     use super::pack;
     let mut problems = Vec::new();
-    let items: Vec<PathBuf> = items
+    let items = items
         .iter()
         .filter(|p| match trash_refusal(p, false) {
             Some(why) => {
@@ -245,9 +245,13 @@ fn pack(items: &[PathBuf], undo: bool, c: &Control) -> Done {
             }
             None => true,
         })
-        .cloned()
-        .collect();
-    let files = pack::files(&items, &c.cancel);
+        .map(|p| (p.clone(), ()))
+        .collect::<Vec<_>>();
+    // A file chosen together with its folder counts once.
+    let items: Vec<PathBuf> = prune_nested(items).into_iter().map(|i| i.0).collect();
+    let mut unread = Vec::new();
+    let files = pack::files(&items, &c.cancel, &mut unread);
+    problems.extend(unread.iter().map(|p| format!("Could not read {}.", p.display())));
     let total: u64 = files.iter().map(|f| f.1).sum();
     c.total.store(total.max(1), Ordering::Relaxed);
     let (mut before, mut after) = (0, 0);
@@ -266,6 +270,8 @@ fn pack(items: &[PathBuf], undo: bool, c: &Control) -> Done {
     }
     let mut message = if files.is_empty() {
         "No file there can be compressed by Windows.".to_string()
+    } else if undo && after <= before {
+        "Nothing changed: no file there was compressed by Windows, or Windows could not take it back.".to_string()
     } else if undo {
         format!("Took Windows compression back: {} on disk before, {} now.", format::bytes(before), format::bytes(after))
     } else if after < before {

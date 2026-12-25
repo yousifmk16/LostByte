@@ -360,6 +360,24 @@ fn a_click_on_a_file_opens_its_menu_and_a_double_click_does_not() {
 }
 
 #[test]
+fn the_list_keys_go_on_working_while_the_click_menu_is_open() {
+    let s = Scanned::open();
+    s.toggle("one");
+    for (key, least) in [(Key::DownArrow, 1), (Key::PageDown, 3)] {
+        let from = s.page.click_in(TREE, ON_TREE);
+        assert!(lists::menu_is_open());
+        s.page.hold(key);
+        s.page.let_go(key);
+        s.page.wait(300);
+        assert!(!lists::menu_is_open(), "{least}");
+        let ids = s.app.borrow().model.ids();
+        let row = |key: u64| ids.iter().position(|&id| u64::from(id) == key).unwrap();
+        assert!(row(lists::selection(TREE)[0].key) >= row(from) + least, "{least}");
+        std::thread::sleep(std::time::Duration::from_millis(520));
+    }
+}
+
+#[test]
 fn typed_commands_ask_before_they_delete() {
     let s = Scanned::open();
     let ui = &s.page.ui;

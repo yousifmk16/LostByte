@@ -20,6 +20,7 @@ use lostbyte_shrink::video::{Preset, ProbeInfo, Quality, Tuning, VideoCodec, Vid
 
 use super::modes::kind_of;
 use super::options::{Options, VideoSettings};
+use crate::analyze_lists::norm_path;
 
 /// The shrink groups, in display order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,7 +159,7 @@ impl Collected {
         }
         for (group, done) in self.groups.iter_mut().zip(self.already_done.iter_mut()) {
             let before = group.len();
-            group.retain(|f| shrunk.get(&f.path) != Some(&f.size));
+            group.retain(|f| shrunk.get(&norm_path(&f.path)) != Some(&f.size));
             *done += before - group.len();
         }
     }
@@ -166,12 +167,13 @@ impl Collected {
     /// The same for dropped files, which all stay on the list: marks them, so they start unticked.
     pub fn mark_already_shrunk(&mut self, shrunk: &HashMap<PathBuf, u64>) {
         for f in self.groups.iter_mut().flatten() {
-            f.done = shrunk.get(&f.path) == Some(&f.size);
+            f.done = shrunk.get(&norm_path(&f.path)) == Some(&f.size);
         }
     }
 }
 
-/// Size each shrunk file was left at by its latest finished shrink, under the name it has now.
+/// Size each shrunk file was left at by its latest finished shrink, under the name it has now
+/// (as [`norm_path`] writes it: Windows does not tell capitals apart).
 pub fn shrunk_sizes(entries: &[Entry]) -> HashMap<PathBuf, u64> {
     let mut out = HashMap::new();
     for e in entries {
@@ -180,9 +182,9 @@ pub fn shrunk_sizes(entries: &[Entry]) -> HashMap<PathBuf, u64> {
             SwapState::Swapped | SwapState::OriginalRecycled | SwapState::OriginalDeleted | SwapState::Confirmed
         );
         if kept {
-            out.insert(e.dest().to_path_buf(), e.size_after);
+            out.insert(norm_path(e.dest()), e.size_after);
         } else if e.state == SwapState::Undone {
-            out.remove(e.dest());
+            out.remove(&norm_path(e.dest()));
         }
     }
     out
@@ -1436,6 +1438,14 @@ mod tests {
         assert_eq!(shrunk_sizes(&[converted.clone()]).into_iter().collect::<Vec<_>>(), [(PathBuf::from("/data/film.mp4"), 7)]);
         converted.state = SwapState::Undone;
         assert!(shrunk_sizes(&[converted]).is_empty());
+
+        #[cfg(windows)]
+        {
+            let capitals = shrunk_sizes(&[logged(1, &b.to_str().unwrap().to_uppercase(), b_size, SwapState::Swapped)]);
+            let mut c = collect(&sample_tree(), &sample_labels(), &Options::default());
+            c.mark_already_shrunk(&capitals);
+            assert!(c.groups[Kind::Png.index()][0].done, "the same file in capitals");
+        }
 
         let changed = shrunk_sizes(&[logged(1, b.to_str().unwrap(), b_size - 1, SwapState::Swapped)]);
         let mut c = collect(&sample_tree(), &sample_labels(), &Options::default());

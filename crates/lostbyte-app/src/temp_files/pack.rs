@@ -14,21 +14,26 @@ const CHARS: usize = 20_000;
 const BYTES: u64 = 64 << 20;
 
 /// The files in `items` and in the folders among them, with their sizes. Links are not followed,
-/// and files that are only in the cloud stay there.
-pub fn files(items: &[PathBuf], cancel: &AtomicBool) -> Vec<(PathBuf, u64)> {
+/// and files that are only in the cloud stay there. `unread` gets the folders and files that
+/// could not be looked at.
+pub fn files(items: &[PathBuf], cancel: &AtomicBool, unread: &mut Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
     let mut out = Vec::new();
     let mut left = items.to_vec();
     while let Some(path) = left.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            unread.push(path);
+            continue;
+        };
         if lostbyte_core::safe_dir::is_link(&meta) && meta.is_dir() || meta.file_type().is_symlink() {
             continue;
         }
         if meta.is_dir() {
-            if let Ok(inside) = std::fs::read_dir(&path) {
-                left.extend(inside.flatten().map(|e| e.path()));
+            match std::fs::read_dir(&path).and_then(|inside| inside.map(|e| Ok(e?.path())).collect::<std::io::Result<Vec<_>>>()) {
+                Ok(inside) => left.extend(inside),
+                Err(_) => unread.push(path),
             }
         } else if meta.len() > 0 && !lostbyte_shrink::is_unsafe_to_read(&meta) {
             out.push((path, meta.len()));
@@ -108,8 +113,11 @@ mod tests {
         for f in ["one, two & 100%.txt", "b.txt"] {
             std::fs::write(sub.join(f), &text).unwrap();
         }
-        let found = files(&[dir.path().to_path_buf()], &AtomicBool::new(false));
+        let found = files(&[dir.path().to_path_buf()], &AtomicBool::new(false), &mut Vec::new());
         assert_eq!(found.len(), 2);
+        let mut unread = Vec::new();
+        assert!(files(&[dir.path().join("gone")], &AtomicBool::new(false), &mut unread).is_empty());
+        assert_eq!(unread, [dir.path().join("gone")], "told, not left out in silence");
         let before = on_disk(&found);
         run(found.iter().map(|f| f.0.as_path()), false).unwrap();
         let after = on_disk(&found);

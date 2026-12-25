@@ -347,7 +347,8 @@ fn click_menu(id: i32, row: usize, l: &dyn FileList) {
         let busy = ui.global::<crate::PreviewState>().get_open() || ui.global::<crate::TempFilesState>().get_confirm_open() || ui.get_page() != 0;
         // The rows may have changed since.
         let same = list(id).and_then(|l| l.item(row)).is_some_and(|i| i.key == item.key && i.path == item.path);
-        if !busy && same && selected_count(id) == 1 {
+        // So may the selection, with the keyboard.
+        if !busy && same && selected_count(id) == 1 && is_selected(id, item.key) {
             let s = ui.global::<ListSel>();
             open_menu(id, row, s.get_click_x() + 10.0, s.get_click_y() + 6.0);
         }
@@ -452,6 +453,7 @@ fn rows_in_view(l: &dyn FileList, from: usize, last: usize, down: bool, view: f3
 /// Page Up and Page Down: as many rows as the list shows at once.
 fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
     cancel_menu_estimate();
+    no_click_menu();
     let Some(l) = list(id) else { return };
     let at = change(id, |s, keys| {
         let rows = s.focus_index(keys).map_or(1, |from| rows_in_view(&*l, from, keys.len() - 1, down, view, h));
@@ -755,8 +757,10 @@ pub fn run_command(what: &str, items: &[Item]) {
             crate::preview::open(files, 0);
         }
         "recycle" => {
-            crate::temp_files_view::ask_anyway();
+            crate::temp_files_view::ask_anyway(true);
             run(TREE, what, items);
+            // Nothing was asked when nothing could be deleted.
+            crate::temp_files_view::ask_anyway(false);
         }
         // LostByte's own lossless way for the files it knows, Windows' for the rest.
         "compress-any" => {

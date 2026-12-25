@@ -64,6 +64,9 @@ export global ListSel {
     // Page Up and Page Down: list, down, Shift, height of the part that shows rows, height of a
     // plain row.
     callback page(int, bool, bool, length, length);
+    // What the list with the keyboard gives to `page`, for the menu over it.
+    in-out property <length> page-view;
+    in-out property <length> page-row: 1px;
 
     in property <[MenuEntry]> menu-items;
     in property <string> menu-title;
@@ -251,7 +254,11 @@ export component ListKeys inherits FocusScope {
     changed back => {
         if (ListSel.keys-list == root.list) { self.focus(); }
     }
-    focus-gained(_) => { ListSel.keys-list = root.list; }
+    focus-gained(_) => {
+        ListSel.keys-list = root.list;
+        ListSel.page-view = root.view-height;
+        ListSel.page-row = root.row-height;
+    }
     width: 0px;
     height: 0px;
     key-pressed(e) => {
@@ -327,7 +334,7 @@ export component FileMenuBody inherits VerticalLayout {
         height: 0px;
         init => { self.focus(); }
         key-pressed(e) => {
-            let name = ListSel.key-name(e.text);
+            let name = e.text == Key.PageUp ? "page-up" : e.text == Key.PageDown ? "page-down" : ListSel.key-name(e.text);
             if (name == "") { return reject; }
             root.key(name, e.modifiers.control, e.modifiers.shift);
             accept

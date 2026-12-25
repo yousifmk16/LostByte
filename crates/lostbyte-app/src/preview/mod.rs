@@ -97,6 +97,8 @@ struct State {
     page: u32,
     pages: u32,
     media: Option<Media>,
+    /// The `serial` whose file was let go of to be deleted: it does not start to play by itself.
+    released: Option<u64>,
 }
 
 thread_local! {
@@ -477,7 +479,7 @@ fn load_media(serial: u64, path: &Path) {
             p.set_can_play(true);
             show_pixels(&p, cover);
             // Not behind a question about deleting it, which came while this was loading.
-            if !asking() {
+            if !asking() && with(|s| s.released) != Some(serial) {
                 play();
             }
         });
@@ -666,9 +668,11 @@ fn read_on_thread(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
 /// Lets go of the file on show, so it can be moved or deleted.
 pub fn release_file() {
     pause();
+    with(|s| s.released = Some(s.serial));
     #[cfg(windows)]
     pdf::clear();
-    let until = Instant::now() + Duration::from_millis(700);
+    // A little more than a reader waits for the sound and the picture to start together.
+    let until = Instant::now() + Duration::from_millis(1600);
     while READERS.load(Ordering::Acquire) > 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(5));
     }
