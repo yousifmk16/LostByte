@@ -593,6 +593,27 @@ mod tests {
         assert_eq!(pruned[1].0, PathBuf::from(r"C:\Dir2\other.txt"));
     }
 
+    /// Every choice of up to four paths out of a small tree, in every order: what is left covers
+    /// everything chosen, nothing twice, and nothing that was not chosen.
+    #[test]
+    fn pruning_keeps_all_that_was_chosen_and_nothing_else() {
+        let paths: Vec<PathBuf> = [r"C:\a", r"C:\a\b", r"C:\a\b\c", r"C:\a\bc", r"C:\ab", r"C:\ab\b", r"D:\a", r"C:\A\B"]
+            .iter()
+            .map(|p| PathBuf::from(p.replace('\\', std::path::MAIN_SEPARATOR_STR)))
+            .collect();
+        let n = paths.len();
+        for code in 0..(n + 1).pow(4) {
+            let picks: Vec<usize> = (0..4).map(|i| code / (n + 1).pow(i) % (n + 1)).filter(|&i| i < n).collect();
+            let left = prune_nested(picks.iter().map(|&i| (paths[i].clone(), i)).collect());
+            let under = |a: usize, b: usize| norm_path(&paths[a]).starts_with(norm_path(&paths[b]));
+            assert!(picks.iter().all(|&p| left.iter().any(|&(_, l)| under(p, l))), "{picks:?} -> {left:?}");
+            assert!(left.iter().all(|(path, l)| picks.contains(l) && *path == paths[*l]), "{picks:?} -> {left:?}");
+            for (i, a) in left.iter().enumerate() {
+                assert!(left.iter().enumerate().all(|(j, b)| i == j || !under(a.1, b.1)), "{picks:?} -> {left:?}");
+            }
+        }
+    }
+
     #[test]
     fn trash_refuses_system_folders_roots_and_links() {
         assert!(trash_refusal(Path::new("relative.txt"), true).is_some());
