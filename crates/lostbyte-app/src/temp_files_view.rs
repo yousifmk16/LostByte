@@ -508,8 +508,8 @@ pub fn request_erase(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warn
 }
 
 /// The next request shows its question whatever the setting says (typed commands).
-pub fn ask_anyway() {
-    with_ctl(|c| c.ask_anyway = true);
+pub fn ask_anyway(on: bool) {
+    with_ctl(|c| c.ask_anyway = on);
 }
 
 /// Compresses files and folders in place with Windows, or takes that back. Returns whether it
@@ -540,9 +540,10 @@ pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option
 fn op_done(done: Done) {
     let message = done.message.clone();
     let error = (!done.ok).then(|| message.clone());
-    let (was_temp, paths) = with_ctl(|c| {
+    let (was_temp, logged, paths) = with_ctl(|c| {
         let op = c.op.as_ref().map(|r| &r.op);
-        (matches!(op, Some(Op::CleanTemp { .. })), op.map(Op::paths).unwrap_or_default())
+        let was_temp = matches!(op, Some(Op::CleanTemp { .. }));
+        (was_temp, was_temp || matches!(op, Some(Op::Erase { .. })), op.map(Op::paths).unwrap_or_default())
     });
     with_ui(|ui| {
         if ui.get_page() == 0 {
@@ -559,6 +560,8 @@ fn op_done(done: Done) {
     });
     if was_temp {
         measure_temp();
+    }
+    if logged {
         with_ui(|ui| crate::history_view::refresh(&ui));
     }
     if paths.is_empty() {

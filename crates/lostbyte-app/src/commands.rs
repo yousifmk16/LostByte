@@ -134,19 +134,33 @@ pub fn parse(text: &str) -> Option<Command> {
     if ["this", "selected", "selection"].iter().any(|w| rest.eq_ignore_ascii_case(w)) {
         return Some(Command { verb, target: Target::Selection });
     }
-    let (mut over, mut under, mut name) = (None, None, Vec::new());
-    for word in rest.split_whitespace() {
+    // A name in quotes is taken as it is; sizes may follow it.
+    let (quoted, mut rest) = match rest.strip_prefix('"').and_then(|r| r.split_once('"')) {
+        Some((name, after)) => (Some(name), after),
+        None => (None, rest),
+    };
+    let (mut over, mut under, mut name) = (None, None, String::new());
+    while !rest.is_empty() {
+        // One word with the spaces before it, which belong to the name as they are.
+        let start = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
+        let end = rest[start..].find(char::is_whitespace).map_or(rest.len(), |at| start + at);
+        let word = &rest[start..end];
         let limit = |sign: char| word.strip_prefix(sign).and_then(bytes);
         if let Some(b) = limit('>') {
             over = Some(b);
         } else if let Some(b) = limit('<') {
             under = Some(b);
         } else {
-            name.push(word);
+            name.push_str(&rest[..end]);
         }
+        rest = &rest[end..];
     }
-    let name = name.join(" ");
-    let name = name.trim_matches('"');
+    let name = match quoted {
+        Some(q) if name.trim().is_empty() => q,
+        // Something else follows the quotes.
+        Some(_) => return None,
+        None => name.trim().trim_matches('"'),
+    };
     let many = over.is_some() || under.is_some() || name.contains(['*', '?']);
     let target = if many {
         // A name without a pattern next to a size may be anywhere in the file's name.
@@ -285,6 +299,9 @@ mod tests {
         is("erase *.TMP", Verb::Erase, all("*.tmp", None, None));
         is("compress *.psd >50mb", Verb::Compress, all("*.psd", Some(50 << 20), None));
         is("encode holiday >1.5gb <4gb", Verb::Encode, all("*holiday*", Some(3 << 29), Some(4 << 30)));
+        is("erase \"my  notes.txt\"", Verb::Erase, Target::One("my  notes.txt".into()));
+        is("erase my  notes.txt", Verb::Erase, Target::One("my  notes.txt".into()));
+        is("delete \"old  *\" >1kb", Verb::Recycle, all("old  *", Some(1 << 10), None));
         is("delete >1gb", Verb::Recycle, all("", Some(1 << 30), None));
         is("delete this", Verb::Recycle, Target::Selection);
         is("copy name a.txt", Verb::CopyName, Target::One("a.txt".into()));

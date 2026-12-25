@@ -596,6 +596,8 @@ fn connect(ui: &AppWindow, app: &Shared) {
     let (w, a) = (ui.as_weak(), app.clone());
     ui.on_search_opened(move || {
         if let Some(ui) = w.upgrade() {
+            // An edit from just before must not bring its results back.
+            a.borrow().search_timer.stop();
             run_search(&ui, &a, "");
         }
     });

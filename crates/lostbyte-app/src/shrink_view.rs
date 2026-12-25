@@ -897,7 +897,14 @@ pub fn add_to_list(files: Vec<PathBuf>) -> Result<usize, String> {
         return Err("A shrink run is going. Add files when it ends.".into());
     }
     fresh.retain(|p| !is_listed(p));
-    let n = fresh.len();
+    if fresh.is_empty() {
+        return Ok(0);
+    }
+    // The list leaves some files out, such as those in excluded folders.
+    let n = plan::collect_paths(&fresh, &options::current()).total_files();
+    if n == 0 {
+        return Err("The Shrink list leaves this out: it is in an excluded folder, or too small.".into());
+    }
     with_ui(|ui| add_dropped_paths(&ui, fresh));
     Ok(n)
 }

@@ -154,7 +154,7 @@ fn a_video_shrunk_before_starts_unticked_when_files_are_added() {
     s.state().invoke_file_toggled(1);
     let plan = |c: &Ctl| {
         let mut found = s.found();
-        found.mark_already_shrunk(&HashMap::from([(s.path("clip.mp4"), 299 << 20), (s.path("photo.jpg"), 300 << 20)]));
+        found.mark_already_shrunk(&HashMap::from([(norm_path(&s.path("clip.mp4")), 299 << 20), (norm_path(&s.path("photo.jpg")), 300 << 20)]));
         plan::estimate_fast(&found, &Capabilities::default(), &options::Options::default(), c.video(), true)
     };
     with_ctl(|c| c.replace(plan(c), Capabilities::default(), None, c.video_mode));
@@ -328,12 +328,13 @@ fn an_audio_file_plays_as_soon_as_it_shows() {
     until("shows", &|| p.get_can_play());
     assert_eq!(p.get_kind(), 4);
     assert!(p.get_kind_text().starts_with("Audio · 0:30"), "{}", p.get_kind_text());
-    if p.get_note().contains("Windows could not play sound") {
+    let silent = || p.get_note().contains("Windows could not play sound");
+    until("time goes on", &|| silent() || p.get_position() > 0.02);
+    if silent() {
         eprintln!("skipped: no sound output");
         return;
     }
     assert!(p.get_playing(), "nobody pressed play");
-    until("time goes on", &|| p.get_position() > 0.02);
 
     p.invoke_play_toggle();
     assert!(!p.get_playing());

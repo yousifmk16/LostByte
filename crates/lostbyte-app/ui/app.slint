@@ -1015,7 +1015,9 @@ export component AppWindow inherits Window {
                 key(name, ctrl, shift) => {
                     file-menu.close();
                     ListSel.menu-closed();
-                    if (name != "esc") { ListSel.key(ListSel.menu-list, name, ctrl, shift); }
+                    if (name == "page-up" || name == "page-down") {
+                        ListSel.page(ListSel.menu-list, name == "page-down", shift, ListSel.page-view, ListSel.page-row);
+                    } else if (name != "esc") { ListSel.key(ListSel.menu-list, name, ctrl, shift); }
                 }
             }
         }
