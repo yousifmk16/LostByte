@@ -138,11 +138,13 @@ pub enum Found {
     Use(u32),
     /// A file that still looks good would be this fraction of the original.
     LittleToGain(f64),
+    /// Not even the best setting keeps the wanted quality.
+    OutOfReach,
 }
 
 /// Sample length in seconds.
 const SAMPLE: f64 = 2.0;
-/// Encodes tried per sample before settling.
+/// Encodes tried per sample before settling for the best number that was good enough so far.
 const TRIES: usize = 4;
 
 struct TempDir(PathBuf);
@@ -189,14 +191,17 @@ pub fn find_quality(
         }
         let mean = scores.iter().sum::<f64>() / scores.len() as f64;
         let worst = scores.iter().copied().fold(f64::INFINITY, f64::min);
-        Ok((mean.min(worst + 2.0), bytes as f64 / source.max(1) as f64))
+        let ratio = bytes as f64 / source.max(1) as f64;
+        // The samples are only the picture. Smaller sound can make the whole file worth it.
+        Ok((mean.min(worst + 2.0), ratio.min(presets::whole_ratio(info, opts, ratio))))
     };
     let start = presets::start_quality(opts, main, tuning);
     settle(start, range, target, 1.0 - min_saving, measure)
 }
 
 /// Searches `range` from `start` for the highest number whose score reaches `target`.
-/// `measure` gives (score, size ratio); both fall as the number grows.
+/// `measure` gives (score, size ratio); both fall as the number grows. Only a number that was
+/// measured and good enough is ever used, however many tries that takes.
 fn settle(
     start: u32,
     (lo, hi): (u32, u32),
@@ -206,8 +211,10 @@ fn settle(
 ) -> Result<Found, String> {
     let (mut good, mut bad) = (None::<(u32, f64, f64)>, None::<(u32, f64)>);
     let mut q = start.clamp(lo, hi);
-    for _ in 0..TRIES {
+    let mut tries = 0;
+    loop {
         let (score, ratio) = measure(q)?;
+        tries += 1;
         if score >= target {
             good = Some((q, score, ratio));
         } else {
@@ -215,6 +222,9 @@ fn settle(
             if ratio >= max_ratio {
                 return Ok(Found::LittleToGain(ratio));
             }
+        }
+        if tries >= TRIES && good.is_some() {
+            break;
         }
         q = match (good, bad) {
             (Some(g), Some(b)) if b.0 - g.0 <= 2 => break,
@@ -224,15 +234,14 @@ fn settle(
             }
             (Some(g), None) if g.0 == hi => break,
             (Some(g), None) => (g.0 + ((g.1 - target) * 1.5).clamp(4.0, 10.0) as u32).min(hi),
-            (None, Some(b)) if b.0 == lo => break,
-            (None, Some(b)) => b.0.saturating_sub(((target - b.1) * 1.5).clamp(3.0, 12.0) as u32).max(lo),
-            (None, None) => break,
+            (None, Some(b)) if b.0 > lo => b.0.saturating_sub(((target - b.1) * 1.5).clamp(3.0, 12.0) as u32).max(lo),
+            (None, _) => break,
         };
     }
     match good {
         Some((_, _, ratio)) if ratio >= max_ratio => Ok(Found::LittleToGain(ratio)),
         Some((q, ..)) => Ok(Found::Use(q)),
-        None => Ok(Found::Use(q)),
+        None => Ok(Found::OutOfReach),
     }
 }
 
@@ -332,5 +341,13 @@ mod tests {
             assert!(matches!(run(start, 0.8), Found::Use(23..=25)), "{start}: {:?}", run(start, 0.8));
         }
         assert!(matches!(run(30, 4.0), Found::LittleToGain(_)));
+    }
+
+    #[test]
+    fn the_search_never_uses_a_number_that_was_not_good_enough() {
+        // Just under the target down to 31: four small steps are not enough.
+        let near = |q: u32| Ok((if q > 30 { 94.9 } else { 95.5 }, 0.5));
+        assert_eq!(settle(43, (18, 55), 95.0, 0.9, near), Ok(Found::Use(28)));
+        assert_eq!(settle(43, (18, 55), 95.0, 0.9, |_| Ok((94.0, 0.5))), Ok(Found::OutOfReach));
     }
 }
