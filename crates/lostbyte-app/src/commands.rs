@@ -139,7 +139,7 @@ pub fn parse(text: &str) -> Option<Command> {
         Some((name, after)) => (Some(name), after),
         None => (None, rest),
     };
-    let (mut over, mut under, mut name) = (None, None, String::new());
+    let (mut over, mut under, mut name) = (None::<u64>, None::<u64>, String::new());
     while !rest.is_empty() {
         // One word with the spaces before it, which belong to the name as they are.
         let start = rest.find(|c: char| !c.is_whitespace()).unwrap_or(rest.len());
@@ -147,7 +147,12 @@ pub fn parse(text: &str) -> Option<Command> {
         let word = &rest[start..end];
         let limit = word.chars().next().filter(|c| matches!(c, '>' | '<')).and_then(|sign| Some((sign, size(&rest[start + 1..])?)));
         if let Some((sign, (b, len))) = limit {
-            *(if sign == '>' { &mut over } else { &mut under }) = Some(b);
+            // Of two limits the same way, a file must fit both.
+            if sign == '>' {
+                over = Some(over.map_or(b, |o| o.max(b)));
+            } else {
+                under = Some(under.map_or(b, |u| u.min(b)));
+            }
             rest = &rest[start + 1 + len..];
             continue;
         }
@@ -320,6 +325,127 @@ mod tests {
         is("copy name a.txt", Verb::CopyName, Target::One("a.txt".into()));
         for search in ["delete", "delete ", "deleted files", "openssl", "holiday", "\"delete notes\"", "", "ünder"] {
             assert_eq!(parse(search), None, "{search}");
+        }
+    }
+
+    /// Puts commands together from every choice of up to four words and checks what comes out
+    /// against what the words say.
+    #[test]
+    fn every_mix_of_names_and_limits() {
+        const KB: u64 = 1 << 10;
+        // As typed, the limit it is (over?, bytes), or the name it is.
+        type Word = (&'static str, Option<(bool, u64)>);
+        const WORDS: [Word; 13] = [
+            (">1kb", Some((true, KB))),
+            (">1 KB", Some((true, KB))),
+            ("> 2kb", Some((true, 2 * KB))),
+            (">  1.5  kb", Some((true, KB + 512))),
+            (">3", Some((true, 3))),
+            ("<4kb", Some((false, 4 * KB))),
+            ("< 5 b", Some((false, 5))),
+            ("<1 gb", Some((false, 1 << 30))),
+            ("a", None),
+            ("*.Tmp", None),
+            ("x?.log", None),
+            // Not sizes: they stay in the name, which then fits no file (no name holds < or >).
+            (">1xb", None),
+            ("<1.2.3kb", None),
+        ];
+        let mut cases = 0;
+        let mut check = |words: &[Word]| {
+            cases += 1;
+            // "> 3" followed by a name could only be told apart by its unit: none of the names is one.
+            let text = format!("erase {}", words.iter().map(|w| w.0).collect::<Vec<_>>().join(" "));
+            let limits: Vec<(bool, u64)> = words.iter().filter_map(|w| w.1).collect();
+            let name = words.iter().filter(|w| w.1.is_none()).map(|w| w.0).collect::<Vec<_>>().join(" ");
+            let cmd = parse(&text).unwrap();
+            assert_eq!(cmd.verb, Verb::Erase);
+            match cmd.target {
+                Target::One(one) => assert_eq!((one, limits.len(), name.contains(['*', '?'])), (name, 0, false), "{text}"),
+                Target::All { pattern, over, under } => {
+                    assert!(!limits.is_empty() || name.contains(['*', '?']), "{text}");
+                    let plain = pattern.trim_matches('*');
+                    assert!(pattern == name.to_lowercase() || plain == name.to_lowercase(), "{text}: {pattern}");
+                    // A file of any size is taken exactly when it fits every limit.
+                    for size in [0, 1, 3, 4, 5, 6, KB, KB + 1, KB + 512, KB + 513, 2 * KB, 2 * KB + 1, 4 * KB - 1, 4 * KB, 1 << 30, u64::MAX] {
+                        let taken = over.is_none_or(|b| size > b) && under.is_none_or(|b| size < b);
+                        let wanted = limits.iter().all(|&(more, b)| if more { size > b } else { size < b });
+                        assert_eq!(taken, wanted, "{text}: a file of {size}");
+                    }
+                }
+                Target::Selection => panic!("{text}"),
+            }
+        };
+        for a in WORDS {
+            check(&[a]);
+            for b in WORDS {
+                check(&[a, b]);
+                for c in WORDS {
+                    check(&[a, b, c]);
+                    for d in WORDS {
+                        check(&[a, b, c, d]);
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 13 + 13 * 13 + 13 * 13 * 13 + 13 * 13 * 13 * 13);
+    }
+
+    /// Every whole size a person can type, in every unit, is exactly that many bytes.
+    #[test]
+    fn whole_sizes_are_exact() {
+        for (unit, shift) in [("", 0), ("b", 0), ("k", 10), ("kb", 10), ("m", 20), ("mb", 20), ("g", 30), ("gb", 30), ("t", 40), ("tb", 40)] {
+            for n in 0..=10_000u64 {
+                assert_eq!(bytes(&format!("{n}{unit}")), Some(n << shift), "{n}{unit}");
+            }
+        }
+    }
+
+    /// Whatever is typed, a drive or the whole scan is never among what a delete acts on, and a
+    /// pattern never takes a folder, a hidden file or one that does not fit.
+    #[test]
+    fn no_delete_reaches_a_drive() {
+        let e = entry;
+        let drive = |name: &str| {
+            Tree::build(
+                vec![
+                    e(name, NO_PARENT, 0, true, false),
+                    e("a.tmp", 0, 10, false, false),
+                    e("c", 0, 0, true, false),
+                    e("c.tmp", 2, 2000, false, false),
+                    e("h.tmp", 2, 3000, false, true),
+                    e("d.tmp", 0, 0, true, false),
+                ],
+                0,
+            )
+        };
+        let trees = [drive(r"C:\"), Tree::combine(r"C:\; D:\", vec![drive(r"C:\"), drive(r"D:\")])];
+        let names = ["c", "c:", r"c:\", "c:/", "C", "d:", ":", r"\", "/", ";", r"C:\; D:\", "*", "?", "??", "???", "*:*", "c*", "*.tmp", "c:*", "this", "\"c:\"", "\"*\""];
+        for t in &trees {
+            let drives: Vec<NodeId> = (0..t.len() as NodeId).filter(|&id| id == t.root() || t.path_buf(id).parent().is_none()).collect();
+            assert!(!drives.is_empty());
+            for word in ["delete", "erase", "del", "rm", "remove", "trash", "recycle", "delete forever", "delete permanently", "permadelete"] {
+                for name in names {
+                    for limit in ["", " >0", " <1gb", " >100", " >100 <2500"] {
+                        for hidden in [false, true] {
+                            for selected in std::iter::once(Vec::new()).chain((0..t.len() as NodeId).map(|id| vec![id, 1])) {
+                                let text = format!("{word} {name}{limit}");
+                                let Some(cmd) = parse(&text) else { continue };
+                                let found = look(t, &Labels::default(), &cmd, selected, hidden);
+                                assert!(!found.ids.iter().any(|id| drives.contains(id)), "{text}: {found:?}");
+                                if matches!(cmd.target, Target::All { .. }) {
+                                    for &id in &found.ids {
+                                        let n = t.node(id);
+                                        assert!(!n.is_dir && (hidden || !n.hidden), "{text}");
+                                        assert!(!limit.contains(">100") || n.size > 100, "{text}");
+                                        assert!(!limit.contains("<2500") || n.size < 2500, "{text}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
