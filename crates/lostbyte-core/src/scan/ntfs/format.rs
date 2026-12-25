@@ -365,6 +365,34 @@ mod tests {
         assert_eq!(decode_name(&utf16(&long), &mut out).len(), 1020);
     }
 
+    /// Every unit there is, alone and between units of every kind, next to the standard
+    /// library's decoder. (Too much for Kani's memory.)
+    #[test]
+    fn every_unit_decodes_as_the_standard_library_does() {
+        let mut out = [0u8; 1024];
+        let mut same = |units: &[u16]| {
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            assert_eq!(decode_name(&bytes, &mut out), String::from_utf16_lossy(units), "{units:x?}");
+        };
+        // The edges of each kind: ASCII, two and three bytes, first and second halves of a pair.
+        let edges = [0, 0x41, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0xE000, 0xFFFF];
+        same(&[]);
+        for u in 0..=u16::MAX {
+            same(&[u]);
+            for e in edges {
+                same(&[e, u]);
+                same(&[u, e]);
+            }
+        }
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    same(&[a, b, c]);
+                }
+            }
+        }
+    }
+
     #[test]
     fn filetime_converts() {
         assert_eq!(filetime_to_unix(116_444_736_000_000_000), 0);
@@ -532,15 +560,5 @@ mod proofs {
             Some(runs) => assert!(runs.len() == 1 && runs[0].len == len && runs[0].lcn == Some(place as u64) && place >= 0),
             None => assert!(len == 0 || place < 0),
         }
-    }
-
-    /// Any name of up to 3 units, valid or not.
-    #[kani::proof]
-    #[kani::unwind(12)]
-    fn any_short_name() {
-        let bytes: [u8; 6] = kani::any();
-        let mut out = [0u8; 1024];
-        let text = decode_name(part(&bytes), &mut out);
-        assert!(text.len() <= 9);
     }
 }

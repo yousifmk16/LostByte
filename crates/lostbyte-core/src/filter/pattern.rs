@@ -24,14 +24,24 @@ pub fn fits(name: &[char], pattern: &[char]) -> bool {
     pattern[p..].iter().all(|&c| c == '*')
 }
 
-/// What `*` and `?` mean, word for word: slow, and only here to compare [`fits`] with.
+/// What `*` and `?` mean, word for word, for up to 6 characters each: only here to compare
+/// [`fits`] with. `rest[n][p]`: the name from `n` on fits the pattern from `p` on.
 #[cfg(any(test, kani))]
 fn means(name: &[char], pattern: &[char]) -> bool {
-    match pattern.split_first() {
-        None => name.is_empty(),
-        Some(('*', rest)) => means(name, rest) || (!name.is_empty() && means(&name[1..], pattern)),
-        Some((&c, rest)) => !name.is_empty() && (c == '?' || c == name[0]) && means(&name[1..], rest),
+    let mut rest = [[false; 7]; 7];
+    for n in (0..=name.len()).rev() {
+        for p in (0..=pattern.len()).rev() {
+            rest[n][p] = if p == pattern.len() {
+                n == name.len()
+            } else if pattern[p] == '*' {
+                // Nothing, or one character and then the star again.
+                rest[n][p + 1] || (n < name.len() && rest[n + 1][p])
+            } else {
+                n < name.len() && (pattern[p] == '?' || pattern[p] == name[n]) && rest[n + 1][p + 1]
+            };
+        }
     }
+    rest[0][0]
 }
 
 #[cfg(test)]
@@ -74,13 +84,32 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// For every name and every pattern of up to 3 characters, whatever the characters.
+    /// Every name of up to 3 characters against every pattern of `P`, whatever the characters.
+    fn agrees<const P: usize>() {
+        let pattern: [char; P] = kani::any();
+        let name: [char; 3] = kani::any();
+        assert!(fits(&name[..0], &pattern) == means(&name[..0], &pattern));
+        assert!(fits(&name[..1], &pattern) == means(&name[..1], &pattern));
+        assert!(fits(&name[..2], &pattern) == means(&name[..2], &pattern));
+        assert!(fits(&name, &pattern) == means(&name, &pattern));
+    }
+
     #[kani::proof]
     #[kani::unwind(14)]
-    fn fits_is_what_the_pattern_means() {
-        let (name, pattern): ([char; 3], [char; 3]) = (kani::any(), kani::any());
-        let (n, p): (usize, usize) = (kani::any(), kani::any());
-        kani::assume(n <= 3 && p <= 3);
-        assert!(fits(&name[..n], &pattern[..p]) == means(&name[..n], &pattern[..p]));
+    fn a_pattern_of_none_or_one() {
+        agrees::<0>();
+        agrees::<1>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn a_pattern_of_two() {
+        agrees::<2>();
+    }
+
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn a_pattern_of_three() {
+        agrees::<3>();
     }
 }

@@ -24,7 +24,9 @@ pub const NO_PARENT: NodeId = NodeId::MAX;
 
 /// Sizes `< BIG_SIZE_SENTINEL` fit directly inside `CompactNode::size_or_idx`.
 /// Larger sizes store `BIG_SIZE_SENTINEL + idx` pointing into `Tree::big_sizes`.
-const BIG_SIZE_SENTINEL: u32 = 0xFFFF_0000;
+/// Half of the numbers are places, so there are always enough: 65,536 of them were not, on a
+/// drive with more files and folders over 4 GB than that.
+const BIG_SIZE_SENTINEL: u32 = 0x8000_0000;
 
 /// Sentinel stored in `dir_and_flags & DIR_MASK` for files.
 const NO_DIR: u32 = 0x7FFF_FFFF;
@@ -1225,6 +1227,18 @@ mod tests {
         assert_eq!(t.node(0).size, big);
         let iso = t.children(0).next().unwrap();
         assert_eq!(t.node(iso).size, big);
+    }
+
+    #[test]
+    fn more_big_sizes_than_sixteen_bits_count() {
+        const FILES: u32 = 70_000;
+        let big = 5u64 << 30;
+        let mut entries = vec![e("R", NO_PARENT, 0, true)];
+        entries.extend((0..FILES).map(|i| e("f", 0, big + u64::from(i), false)));
+        let t = Tree::build(entries, 0);
+        let sizes: Vec<u64> = t.children(0).map(|c| t.node(c).size).collect();
+        assert!(sizes.iter().copied().eq((0..FILES).rev().map(|i| big + u64::from(i))));
+        assert_eq!(t.node(0).size, sizes.iter().sum::<u64>());
     }
 
     #[test]
