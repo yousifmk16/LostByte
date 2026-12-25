@@ -186,8 +186,13 @@ impl FileList for TreeList {
         Some(to)
     }
 
-    fn browse_all(&self) -> bool {
-        false
+    /// The files of the same folder, in the order they are listed.
+    fn browse(&self, row: usize) -> Vec<usize> {
+        let a = self.app.borrow();
+        let (Some(tree), ids) = (a.tree.as_ref(), a.model.ids()) else { return vec![row] };
+        let node = |id: NodeId| ((id as usize) < tree.len()).then(|| tree.node(id));
+        let Some(folder) = ids.get(row).and_then(|&id| node(id)).map(|n| n.parent) else { return vec![row] };
+        (0..ids.len()).filter(|&r| node(ids[r]).is_some_and(|n| !n.is_dir && n.parent == folder)).collect()
     }
 
     fn can_shrink(&self) -> bool {

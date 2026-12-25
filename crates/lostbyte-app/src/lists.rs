@@ -71,9 +71,9 @@ pub trait FileList {
     fn row_at(&self, y: f32, h: f32) -> i64 {
         (y / h.max(1.0)).floor() as i64
     }
-    /// ← and → in the preview go through every row, not only the selected ones.
-    fn browse_all(&self) -> bool {
-        true
+    /// The rows ← and → in the preview go through when only `row` is selected.
+    fn browse(&self, _row: usize) -> Vec<usize> {
+        (0..self.keys().len()).collect()
     }
     fn can_shrink(&self) -> bool {
         false
@@ -445,15 +445,18 @@ fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     }
 }
 
-/// Opens the preview on the focused row; ← → go through the selection, or the whole list
-/// when only one row is selected and the list allows it.
+/// Opens the preview on the focused row; ← → go through the selection, or through the rows the
+/// list gives when only one is selected.
 pub fn preview(id: i32) {
     let Some(l) = list(id) else { return };
     let keys = l.keys();
     let s = sel_of(id);
     let focus = s.focus_index(&keys);
     let picked = s.indices(&keys);
-    let rows: Vec<usize> = if picked.len() > 1 || !l.browse_all() { picked } else { (0..keys.len()).collect() };
+    let rows: Vec<usize> = match picked.as_slice() {
+        [one] => l.browse(*one),
+        _ => picked,
+    };
     let items: Vec<Item> = l.items(&rows).into_iter().filter(|i| !i.is_dir).collect();
     let at_path = focus.and_then(|r| l.item(r)).map(|i| i.path);
     let at = at_path.and_then(|p| items.iter().position(|i| i.path == p)).unwrap_or(0);

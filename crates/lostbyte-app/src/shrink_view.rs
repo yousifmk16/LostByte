@@ -874,6 +874,33 @@ fn add_dropped_paths(ui: &AppWindow, incoming: Vec<PathBuf>) {
     build_dropped_plan(ui, Some(previous));
 }
 
+/// Whether LostByte can shrink the file at `path`, by its name and place.
+pub fn can_shrink(path: &Path) -> bool {
+    modes::kind_of(path).is_some() && !lostbyte_shrink::is_protected_path(path)
+}
+
+/// Whether `path` was put on the page's list, itself or with its folder.
+pub fn is_listed(path: &Path) -> bool {
+    let wanted = norm_path(path);
+    with_ctl(|c| c.dropped.iter().any(|d| wanted.starts_with(norm_path(d))))
+}
+
+/// Puts files on the page's list, like dropping them there. Returns how many are new on it, or
+/// why nothing was added.
+pub fn add_to_list(files: Vec<PathBuf>) -> Result<usize, String> {
+    let mut fresh: Vec<PathBuf> = files.into_iter().filter(|p| can_shrink(p)).collect();
+    if fresh.is_empty() {
+        return Err("LostByte can shrink videos, JPEG and PNG pictures, and PDFs only.".into());
+    }
+    if with_ctl(|c| c.running()) {
+        return Err("A shrink run is going. Add files when it ends.".into());
+    }
+    fresh.retain(|p| !is_listed(p));
+    let n = fresh.len();
+    with_ui(|ui| add_dropped_paths(&ui, fresh));
+    Ok(n)
+}
+
 fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
     let (generation, paths, label) = with_ctl(|c| {
         c.generation += 1;

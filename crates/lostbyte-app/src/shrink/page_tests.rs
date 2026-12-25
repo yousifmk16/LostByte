@@ -186,7 +186,7 @@ fn deleting_asks_about_the_right_file_and_the_preview_moves_on() {
     preview.invoke_step(-1);
     ask.invoke_confirm_cancel();
     for (gone, open) in [("clip.mp4", true), ("VID_1.mp4", false)] {
-        fs::remove_file(s.path(gone)).unwrap();
+        remove_when_free(&s.path(gone));
         crate::preview::on_deleted(&[s.path(gone)], None);
         assert_eq!(preview.get_open(), open);
     }
@@ -199,7 +199,7 @@ fn the_preview_drops_a_deleted_file_that_is_not_on_show() {
     let preview = s.page.ui.global::<crate::PreviewState>();
     crate::preview::open(VIDEOS.map(|n| s.path(n)).to_vec(), 0);
     preview.invoke_step(1);
-    fs::remove_file(s.path("VID_1.mp4")).unwrap();
+    remove_when_free(&s.path("VID_1.mp4"));
     crate::preview::on_deleted(&[s.path("VID_1.mp4")], None);
     assert_eq!((preview.get_name().as_str(), preview.get_counter().as_str()), ("clip.mp4", "1 of 2"));
     preview.invoke_step(-1);
@@ -235,4 +235,133 @@ fn icon_buttons_work_from_the_keyboard() {
     }
     assert!(preview.get_open());
     assert_eq!(preview.get_name(), "clip.mp4");
+}
+
+/// Deletes a file the preview may still be reading: with every test running at once, its FFmpeg
+/// can take longer to start and end than the app waits.
+fn remove_when_free(path: &std::path::Path) {
+    crate::preview::release_file();
+    for _ in 0..200 {
+        if fs::remove_file(path).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{} stays in use", path.display());
+}
+
+/// `seconds` of a tone too quiet to hear, as `name` in the folder of `s`; `None` without ffmpeg.
+fn quiet_song(s: &Shown, name: &str, seconds: u32) -> Option<PathBuf> {
+    let tools = crate::preview::video::tools()?;
+    let path = s.path(name);
+    let made = std::process::Command::new(&tools.ffmpeg)
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("sine=duration={seconds},volume=0.0001"))
+        .arg(&path)
+        .status();
+    made.is_ok_and(|m| m.success()).then_some(path)
+}
+
+#[test]
+fn an_audio_file_plays_as_soon_as_it_shows() {
+    let s = shown();
+    let (Some(first), Some(second)) = (quiet_song(&s, "one.wav", 30), quiet_song(&s, "two.flac", 1)) else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    crate::preview::connect(&s.page.ui);
+    let p = s.page.ui.global::<crate::PreviewState>();
+    let pass = |ms: u64| {
+        std::thread::sleep(Duration::from_millis(ms));
+        s.page.wait(ms);
+        crate::preview::in_tests::run_delivered();
+    };
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        for _ in 0..500 {
+            if f() {
+                return;
+            }
+            pass(20);
+        }
+        panic!("{what}: note {:?}, time {:?}", p.get_note(), p.get_time_text());
+    };
+    crate::preview::open(vec![first.clone(), second], 0);
+    until("shows", &|| p.get_can_play());
+    assert_eq!(p.get_kind(), 4);
+    assert!(p.get_kind_text().starts_with("Audio · 0:30"), "{}", p.get_kind_text());
+    if p.get_note().contains("Windows could not play sound") {
+        eprintln!("skipped: no sound output");
+        return;
+    }
+    assert!(p.get_playing(), "nobody pressed play");
+    until("time goes on", &|| p.get_position() > 0.02);
+
+    p.invoke_play_toggle();
+    assert!(!p.get_playing());
+    pass(200);
+    let at = p.get_position();
+    pass(300);
+    assert_eq!(p.get_position(), at, "paused");
+    p.invoke_play_toggle();
+    p.invoke_scrub(0.5);
+    p.invoke_seek(0.5);
+    assert!(p.get_playing(), "goes on from the new place");
+    until("time goes on after a seek", &|| p.get_position() > 0.52);
+
+    p.invoke_step(1);
+    until("the next file plays by itself", &|| p.get_can_play() && p.get_kind_text().starts_with("Audio · 0:01"));
+    until("it ends", &|| !p.get_playing() && p.get_position() == 1.0);
+    p.invoke_step(-1);
+    until("back", &|| p.get_playing());
+    crate::preview::release_file();
+    fs::rename(&first, s.path("moved.wav")).expect("nothing holds the file open");
+    p.invoke_close();
+    assert!(!p.get_open());
+}
+
+#[test]
+fn a_song_does_not_start_behind_the_question_about_deleting_it() {
+    let s = shown();
+    let Some(song) = quiet_song(&s, "one.wav", 30) else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    crate::temp_files_view::connect(&s.page.ui);
+    crate::preview::connect(&s.page.ui);
+    let p = s.page.ui.global::<crate::PreviewState>();
+    let ask = s.page.ui.global::<crate::TempFilesState>();
+    crate::preview::open(vec![song], 0);
+    p.invoke_delete_file();
+    assert!(ask.get_confirm_open());
+    for _ in 0..500 {
+        std::thread::sleep(Duration::from_millis(10));
+        crate::preview::in_tests::run_delivered();
+        if p.get_can_play() {
+            break;
+        }
+    }
+    assert!(p.get_can_play() && !p.get_playing());
+    ask.invoke_confirm_cancel();
+}
+
+#[test]
+fn the_preview_puts_a_file_on_the_shrink_list_once() {
+    let s = shown();
+    crate::preview::connect(&s.page.ui);
+    let p = s.page.ui.global::<crate::PreviewState>();
+    let photo = s.path("new.jpg");
+    fs::File::create(&photo).unwrap().set_len(6 << 20).unwrap();
+    fs::write(s.path("notes.txt"), "x").unwrap();
+    crate::preview::open(vec![photo.clone(), s.path("notes.txt"), s.path("clip.mp4")], 0);
+    assert_eq!(p.get_shrink_state(), 1);
+    p.invoke_shrink_file();
+    assert_eq!(p.get_shrink_state(), 2);
+    assert!(p.get_note().starts_with("Added to the Shrink list"), "{}", p.get_note());
+    assert_eq!(add_to_list(vec![photo.clone()]), Ok(0), "it is there already");
+    assert_eq!(with_ctl(|c| c.dropped.iter().filter(|d| **d == photo).count()), 1);
+    p.invoke_step(1);
+    assert_eq!(p.get_shrink_state(), 0, "a text file cannot be shrunk");
+    assert!(add_to_list(vec![s.path("notes.txt")]).is_err());
+    p.invoke_step(1);
+    assert_eq!(p.get_shrink_state(), 2);
 }
