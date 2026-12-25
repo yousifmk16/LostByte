@@ -13,6 +13,10 @@ license = "GPL-3.0-or-later"
 lostbyte-core = { path = "crates/lostbyte-core" }
 rayon = "1.10"
 
+# `cfg(kani)` is set by the Kani proof checker (.github/workflows/proofs.yml).
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [profile.dev]
 opt-level = 2
 

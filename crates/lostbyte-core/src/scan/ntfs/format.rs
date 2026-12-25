@@ -365,9 +365,214 @@ mod tests {
         assert_eq!(decode_name(&utf16(&long), &mut out).len(), 1020);
     }
 
+    /// Every unit there is, alone and between units of every kind, next to the standard
+    /// library's decoder. (Too much for Kani's memory.)
+    #[test]
+    fn every_unit_decodes_as_the_standard_library_does() {
+        let mut out = [0u8; 1024];
+        let mut same = |units: &[u16]| {
+            let bytes: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+            assert_eq!(decode_name(&bytes, &mut out), String::from_utf16_lossy(units), "{units:x?}");
+        };
+        // The edges of each kind: ASCII, two and three bytes, first and second halves of a pair.
+        let edges = [0, 0x41, 0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xD800, 0xDBFF, 0xDC00, 0xDFFF, 0xE000, 0xFFFF];
+        same(&[]);
+        for u in 0..=u16::MAX {
+            same(&[u]);
+            for e in edges {
+                same(&[e, u]);
+                same(&[u, e]);
+            }
+        }
+        for a in edges {
+            for b in edges {
+                for c in edges {
+                    same(&[a, b, c]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_second_starts_where_it_should() {
+        const SECOND: u64 = 10_000_000;
+        let last = u64::MAX / SECOND;
+        // The first and last million seconds, and a million spread over all of them.
+        for k in (1..=1_000_000).chain(last - 1_000_000..=last).chain((1..=last).step_by((last / 1_000_000) as usize)) {
+            let unix = k as i64 - 11_644_473_600;
+            assert_eq!(filetime_to_unix(k * SECOND), unix);
+            assert_eq!(filetime_to_unix(k * SECOND - 1), unix - 1);
+        }
+    }
+
     #[test]
     fn filetime_converts() {
         assert_eq!(filetime_to_unix(116_444_736_000_000_000), 0);
         assert_eq!(filetime_to_unix(116_444_736_000_000_000 + 15_000_000), 1);
+    }
+}
+
+/// Proofs for the bytes read raw from a drive: whatever is on it, damaged or made to do harm,
+/// reading it never crashes and never goes past the end. Kani also checks every addition,
+/// subtraction, shift and index in the code a proof runs. `parse.rs` uses only these to read.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    fn no_text(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    /// Any part of up to `N` bytes, from the start.
+    fn part<const N: usize>(bytes: &[u8; N]) -> &[u8] {
+        let len: usize = kani::any();
+        kani::assume(len <= N);
+        &bytes[..len]
+    }
+
+    #[kani::proof]
+    fn numbers_are_read_inside_the_bytes() {
+        let bytes: [u8; 32] = kani::any();
+        let b = part(&bytes);
+        let o: usize = kani::any();
+        let fits = |n: usize| o <= b.len() && b.len() - o >= n;
+        assert!(u16_at(b, o).is_some() == fits(2));
+        assert!(u32_at(b, o).is_some() == fits(4));
+        assert!(u64_at(b, o).is_some() == fits(8));
+        if let Some(v) = u32_at(b, o) {
+            assert!(v == u32::from(b[o]) | u32::from(b[o + 1]) << 8 | u32::from(b[o + 2]) << 16 | u32::from(b[o + 3]) << 24);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    #[kani::stub(std::fmt::format, no_text)]
+    fn any_boot_sector() {
+        let bytes: [u8; 96] = kani::any();
+        if let Ok(s) = BootSector::parse(part(&bytes)) {
+            assert!(s.bytes_per_sector.is_power_of_two() && s.cluster_size.is_power_of_two());
+            assert!(s.cluster_size >= s.bytes_per_sector && s.cluster_size <= 1 << 21);
+            assert!(valid_record_size(s.record_size) && s.mft_lcn != 0);
+        }
+    }
+
+    /// Records of two blocks (1024 bytes, what drives use): only the protected ends change,
+    /// and only in a record that is whole.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn any_fixups() {
+        let before: [u8; 2 * FIXUP_BLOCK] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= before.len());
+        let mut rec = before;
+        let whole = apply_fixups(&mut rec[..len]);
+        let i: usize = kani::any();
+        kani::assume(i < before.len());
+        if i % FIXUP_BLOCK < FIXUP_BLOCK - 2 {
+            assert!(rec[i] == before[i]);
+        }
+        if whole {
+            let ofs = u16::from_le_bytes([before[4], before[5]]) as usize;
+            assert!(len % FIXUP_BLOCK == 0 && len > 0);
+            assert!(before[FIXUP_BLOCK - 2] == before[ofs] && before[FIXUP_BLOCK - 1] == before[ofs + 1]);
+            assert!(rec[FIXUP_BLOCK - 2] == before[ofs + 2] && rec[FIXUP_BLOCK - 1] == before[ofs + 3]);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn any_record_header() {
+        let bytes: [u8; 64] = kani::any();
+        let rec = part(&bytes);
+        if let Some(h) = record_header(rec) {
+            let a = attributes(rec, &h);
+            assert!(a.rec.len() <= rec.len());
+        }
+    }
+
+    /// One step through the attributes, from any place in a record of any size up to 4096:
+    /// the attribute is inside the record, and the next step starts at least 16 bytes later.
+    /// So a walk always ends, after at most one step per 16 bytes.
+    #[kani::proof]
+    fn any_attribute_step() {
+        let bytes: [u8; 4096] = kani::any();
+        let rec = part(&bytes);
+        let off: usize = kani::any();
+        let mut all = Attributes { rec, off };
+        if let Some(a) = all.next() {
+            assert!(a.raw.len() >= 16 && all.off == off + a.raw.len() && all.off <= rec.len());
+        }
+    }
+
+    #[kani::proof]
+    fn any_attribute_value() {
+        let bytes: [u8; 1024] = kani::any();
+        let a = Attr { kind: kani::any(), raw: part(&bytes) };
+        if let Some(v) = a.value() {
+            assert!(!a.non_resident() && v.len() <= a.raw.len());
+        }
+        assert!(!(a.value().is_some() && a.mapping_pairs().is_some()));
+        let _ = (a.is_unnamed(), a.non_resident_sizes());
+    }
+
+    #[kani::proof]
+    fn any_file_name() {
+        let bytes: [u8; 600] = kani::any();
+        let value = part(&bytes);
+        if let Some(n) = file_name(value) {
+            assert!(n.name.len() == value[64] as usize * 2 && n.rank() <= 2);
+        }
+        let _ = (modified_time(value), si_hidden(value));
+    }
+
+    /// Any time a drive can hold is read without a crash, and never lands before 1601.
+    /// Which second it is: see the test `every_second_starts_where_it_should`.
+    #[kani::proof]
+    fn any_time() {
+        let t: u64 = kani::any();
+        kani::assume(t != 0);
+        assert!(filetime_to_unix(t) >= -11_644_473_600);
+    }
+
+    /// Any 12 bytes as data runs: the runs follow each other without a gap from the start.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn any_data_runs() {
+        let bytes: [u8; 12] = kani::any();
+        let start: u64 = kani::any();
+        if let Some(runs) = decode_runs(&bytes, start) {
+            let mut at = start;
+            for r in &runs {
+                assert!(r.vcn == at && r.len > 0);
+                at += r.len;
+            }
+        }
+    }
+
+    /// One run is read as the format says: its length unsigned, its place signed.
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn one_data_run_is_read_right() {
+        let mut bytes: [u8; 18] = kani::any();
+        let (ln, on): (usize, usize) = (kani::any(), kani::any());
+        kani::assume((1..=8).contains(&ln) && (1..=8).contains(&on));
+        bytes[0] = (on << 4 | ln) as u8;
+        bytes[1 + ln + on] = 0;
+        let number = |from: usize, n: usize| {
+            let mut all = [0u8; 8];
+            let mut i = 0;
+            while i < n {
+                all[i] = bytes[from + i];
+                i += 1;
+            }
+            u64::from_le_bytes(all)
+        };
+        let len = number(1, ln);
+        let unused = 64 - 8 * on as u32;
+        let place = (number(1 + ln, on) << unused) as i64 >> unused;
+        match decode_runs(&bytes, 0) {
+            Some(runs) => assert!(runs.len() == 1 && runs[0].len == len && runs[0].lcn == Some(place as u64) && place >= 0),
+            None => assert!(len == 0 || place < 0),
+        }
     }
 }
