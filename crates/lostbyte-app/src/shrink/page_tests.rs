@@ -185,9 +185,8 @@ fn deleting_asks_about_the_right_file_and_the_preview_moves_on() {
     assert_eq!(ask.get_confirm_detail(), asked, "one question at a time");
     preview.invoke_step(-1);
     ask.invoke_confirm_cancel();
-    crate::preview::release_file();
     for (gone, open) in [("clip.mp4", true), ("VID_1.mp4", false)] {
-        fs::remove_file(s.path(gone)).unwrap();
+        remove_when_free(&s.path(gone));
         crate::preview::on_deleted(&[s.path(gone)], None);
         assert_eq!(preview.get_open(), open);
     }
@@ -200,8 +199,7 @@ fn the_preview_drops_a_deleted_file_that_is_not_on_show() {
     let preview = s.page.ui.global::<crate::PreviewState>();
     crate::preview::open(VIDEOS.map(|n| s.path(n)).to_vec(), 0);
     preview.invoke_step(1);
-    crate::preview::release_file();
-    fs::remove_file(s.path("VID_1.mp4")).unwrap();
+    remove_when_free(&s.path("VID_1.mp4"));
     crate::preview::on_deleted(&[s.path("VID_1.mp4")], None);
     assert_eq!((preview.get_name().as_str(), preview.get_counter().as_str()), ("clip.mp4", "1 of 2"));
     preview.invoke_step(-1);
@@ -237,6 +235,19 @@ fn icon_buttons_work_from_the_keyboard() {
     }
     assert!(preview.get_open());
     assert_eq!(preview.get_name(), "clip.mp4");
+}
+
+/// Deletes a file the preview may still be reading: with every test running at once, its FFmpeg
+/// can take longer to start and end than the app waits.
+fn remove_when_free(path: &std::path::Path) {
+    crate::preview::release_file();
+    for _ in 0..200 {
+        if fs::remove_file(path).is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("{} stays in use", path.display());
 }
 
 /// `seconds` of a tone too quiet to hear, as `name` in the folder of `s`; `None` without ffmpeg.
