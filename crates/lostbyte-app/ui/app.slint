@@ -2,7 +2,7 @@ import { LineEdit, ListView, AboutSlint, Palette, ScrollView } from "std-widgets
 import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
 import { ShrinkState, ShrinkPage, CpuLimit, RunBar } from "shrink.slint";
-import { TempFilesState, TempFilesPage, ConfirmDialog } from "temp_files.slint";
+import { TempFilesState, TempFilesPage, ConfirmDialog, OpStrip } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
@@ -581,7 +581,7 @@ export component AppWindow inherits Window {
         keys.focus();
     }
 
-    in property <string> app-version: "0.3.1";
+    in property <string> app-version: "0.5.0";
     in-out property <int> page: 0;
     callback page-changed(int);
     changed page => {
@@ -2102,6 +2102,9 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
+
+                    // ---------------- a delete or a compression that takes a while
+                    if TempFilesState.op-visible && TempFilesState.op-lasting: OpStrip { }
 
                     // ---------------- status line
                     HorizontalLayout {

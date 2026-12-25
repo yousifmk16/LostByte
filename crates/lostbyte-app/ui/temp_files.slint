@@ -49,6 +49,8 @@ export global TempFilesState {
 
     // ---- Operation strip ----
     in property <bool> op-visible;
+    // It has run for a moment: worth showing on the Analyze page too.
+    in property <bool> op-lasting;
     in property <bool> op-running;
     in property <bool> op-can-cancel;
     in property <string> op-cancel-text: "Cancel";
@@ -247,7 +249,7 @@ component TempSection inherits Card {
 
 // ---------------------------------------------------------------- Shared pieces
 
-component OpStrip inherits Card {
+export component OpStrip inherits Card {
     clip: true;
     vertical-stretch: 0;
     HorizontalLayout {
@@ -264,7 +266,7 @@ component OpStrip inherits Card {
                 font-weight: 700;
                 letter-spacing: 0.6px;
                 color: TempFilesState.op-running ? Theme.accent : Theme.text-muted;
-                width: 96px;
+                min-width: 96px;
             }
         }
         VerticalLayout {
@@ -298,6 +300,7 @@ component OpStrip inherits Card {
         }
         if TempFilesState.op-running && TempFilesState.op-can-cancel: VerticalLayout {
             alignment: center;
+            horizontal-stretch: 0;
             ThemedButton {
                 text: TempFilesState.op-cancel-text;
                 clicked => { TempFilesState.op-cancel(); }
@@ -305,6 +308,7 @@ component OpStrip inherits Card {
         }
         if !TempFilesState.op-running: VerticalLayout {
             alignment: center;
+            horizontal-stretch: 0;
             ThemedButton {
                 text: "Close";
                 accessible-name: "Close the summary";
