@@ -696,7 +696,8 @@ fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
         }
         for item in &mut new_g.items {
             let Some(old) = changed.get(item.path.as_path()) else { continue };
-            if same_files {
+            // A tick from before the file was shrunk does not ask to shrink it again.
+            if same_files && old.done == item.done {
                 item.selected = old.user_override.unwrap_or(item.selected);
                 item.user_override = old.user_override;
             }
@@ -919,7 +920,10 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
     std::thread::Builder::new()
         .name("shrink-plan".into())
         .spawn(move || {
-            let collected = plan::collect_paths(&paths, &opts);
+            let mut collected = plan::collect_paths(&paths, &opts);
+            if let Ok(entries) = lostbyte_shrink::queue::open_journal(&journal_path()).and_then(|j| j.entries()) {
+                collected.mark_already_shrunk(&plan::shrunk_sizes(&entries));
+            }
             let total = collected.total_files();
             if total == 0 {
                 let _ = slint::invoke_from_event_loop(move || {
@@ -2265,8 +2269,8 @@ fn file_rows(c: &Ctl, g: &Group) -> (Vec<ShrinkFile>, String) {
                 } else {
                     "~0 B".into()
                 },
-                warning: i.warnings().join(" · ").into(),
-                warn_kind: i32::from(i.warn_kind),
+                warning: i.done.then_some("Already shrunk by LostByte").into_iter().chain(i.warnings().iter().map(String::as_str)).collect::<Vec<_>>().join(" · ").into(),
+                warn_kind: if i.done && i.warn_kind == 0 { 2 } else { i32::from(i.warn_kind) },
                 checked: i.selected,
                 selected: lists::is_selected(lists::SHRINK, lists::path_key(&i.path)),
                 kind: if g.kind == Kind::Video { i.settings(page).tuning.kind.label() } else { "" }.into(),

@@ -42,7 +42,10 @@ impl Shown {
 
     /// Worked out before anything was deleted.
     fn plan(&self, c: &Ctl) -> Vec<Group> {
-        let o = options::Options::default();
+        plan::estimate_fast(&self.found(), &Capabilities::default(), &options::Options::default(), c.video(), true)
+    }
+
+    fn found(&self) -> plan::Collected {
         let mut found = plan::Collected::default();
         for (kind, names) in [(Kind::Video, &VIDEOS[..]), (Kind::Jpeg, &["photo.jpg"][..])] {
             found.groups[kind.index()].extend(names.iter().zip([300u64, 299, 298]).map(|(n, mb)| plan::Found {
@@ -50,9 +53,10 @@ impl Shown {
                 rel: (*n).into(),
                 size: mb << 20,
                 origin: None,
+                done: false,
             }));
         }
-        plan::estimate_fast(&found, &Capabilities::default(), &o, c.video(), true)
+        found
     }
 
     fn state(&self) -> ShrinkState<'_> {
@@ -140,6 +144,30 @@ fn a_deleted_file_leaves_the_plan_and_never_comes_back() {
     with_ctl(|c| c.land(old, Capabilities::default(), None));
     assert!(!s.names().contains(&"photo.jpg".to_string()), "a plan worked out before the delete lists it");
     assert_eq!(with_ctl(|c| c.dropped.len()), 3);
+}
+
+#[test]
+fn a_video_shrunk_before_starts_unticked_when_files_are_added() {
+    let s = shown();
+    // Ticked by hand, then shrunk; the next plan finds it on the list again.
+    s.state().invoke_file_toggled(1);
+    s.state().invoke_file_toggled(1);
+    let plan = |c: &Ctl| {
+        let mut found = s.found();
+        found.mark_already_shrunk(&HashMap::from([(s.path("clip.mp4"), 299 << 20), (s.path("photo.jpg"), 300 << 20)]));
+        plan::estimate_fast(&found, &Capabilities::default(), &options::Options::default(), c.video(), true)
+    };
+    with_ctl(|c| c.replace(plan(c), Capabilities::default(), None, c.video_mode));
+    refresh(&s.page.ui);
+    let ticked = || with_ctl(|c| c.groups.iter().flat_map(|g| &g.items).filter(|i| i.selected).map(|i| i.rel.clone()).collect::<Vec<_>>());
+    assert_eq!(ticked(), ["VID_1.mp4", "game.DVR.mp4"]);
+    let at = s.state().get_files().iter().position(|f| f.name == "clip.mp4").unwrap();
+    let row = s.state().get_files().row_data(at).unwrap();
+    assert!(row.warning.starts_with("Already shrunk by LostByte"), "{}", row.warning);
+    // It can still be asked for, and stays so when the plan is worked out again.
+    s.state().invoke_file_toggled(at as i32);
+    with_ctl(|c| c.replace(plan(c), Capabilities::default(), None, c.video_mode));
+    assert_eq!(ticked().len(), 3);
 }
 
 #[test]
