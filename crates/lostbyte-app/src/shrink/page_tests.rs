@@ -185,6 +185,7 @@ fn deleting_asks_about_the_right_file_and_the_preview_moves_on() {
     assert_eq!(ask.get_confirm_detail(), asked, "one question at a time");
     preview.invoke_step(-1);
     ask.invoke_confirm_cancel();
+    crate::preview::release_file();
     for (gone, open) in [("clip.mp4", true), ("VID_1.mp4", false)] {
         fs::remove_file(s.path(gone)).unwrap();
         crate::preview::on_deleted(&[s.path(gone)], None);
@@ -199,6 +200,7 @@ fn the_preview_drops_a_deleted_file_that_is_not_on_show() {
     let preview = s.page.ui.global::<crate::PreviewState>();
     crate::preview::open(VIDEOS.map(|n| s.path(n)).to_vec(), 0);
     preview.invoke_step(1);
+    crate::preview::release_file();
     fs::remove_file(s.path("VID_1.mp4")).unwrap();
     crate::preview::on_deleted(&[s.path("VID_1.mp4")], None);
     assert_eq!((preview.get_name().as_str(), preview.get_counter().as_str()), ("clip.mp4", "1 of 2"));
@@ -304,6 +306,31 @@ fn an_audio_file_plays_as_soon_as_it_shows() {
     fs::rename(&first, s.path("moved.wav")).expect("nothing holds the file open");
     p.invoke_close();
     assert!(!p.get_open());
+}
+
+#[test]
+fn a_song_does_not_start_behind_the_question_about_deleting_it() {
+    let s = shown();
+    let Some(song) = quiet_song(&s, "one.wav", 30) else {
+        eprintln!("skipped: no ffmpeg");
+        return;
+    };
+    crate::temp_files_view::connect(&s.page.ui);
+    crate::preview::connect(&s.page.ui);
+    let p = s.page.ui.global::<crate::PreviewState>();
+    let ask = s.page.ui.global::<crate::TempFilesState>();
+    crate::preview::open(vec![song], 0);
+    p.invoke_delete_file();
+    assert!(ask.get_confirm_open());
+    for _ in 0..500 {
+        std::thread::sleep(Duration::from_millis(10));
+        crate::preview::in_tests::run_delivered();
+        if p.get_can_play() {
+            break;
+        }
+    }
+    assert!(p.get_can_play() && !p.get_playing());
+    ask.invoke_confirm_cancel();
 }
 
 #[test]

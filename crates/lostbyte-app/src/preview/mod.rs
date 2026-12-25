@@ -188,9 +188,7 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_delete_file(|| {
         let Some(path) = current() else { return };
-        let mut asking = false;
-        with_ui(|ui, _| asking = ui.global::<TempFilesState>().get_confirm_open());
-        if asking {
+        if asking() {
             return;
         }
         if crate::shrink_view::is_queued(&path) {
@@ -448,6 +446,13 @@ fn load_pdf(serial: u64, path: &Path, _page: u32) {
     fallback(serial, path, "PDF pages are shown on Windows only.".into());
 }
 
+/// A question (delete this file?) is on show over the preview.
+fn asking() -> bool {
+    let mut open = false;
+    with_ui(|ui, _| open = ui.global::<TempFilesState>().get_confirm_open());
+    open
+}
+
 /// Reads a video or an audio file. One with sound only starts to play at once.
 fn load_media(serial: u64, path: &Path) {
     let Some(tools) = video::tools() else {
@@ -467,7 +472,10 @@ fn load_media(serial: u64, path: &Path) {
             p.set_kind_text(format!("Audio{length}").into());
             p.set_can_play(true);
             show_pixels(&p, cover);
-            play();
+            // Not behind a question about deleting it, which came while this was loading.
+            if !asking() {
+                play();
+            }
         });
     };
     let start = (duration * 0.1).min(1.0);
