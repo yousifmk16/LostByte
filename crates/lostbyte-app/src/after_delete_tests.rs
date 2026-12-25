@@ -40,9 +40,17 @@ fn files(dir: &Path) {
 
 impl Scanned {
     fn open() -> Scanned {
+        Scanned::with(&[])
+    }
+
+    /// The usual test files and `more` in the scanned folder.
+    fn with(more: &[&str]) -> Scanned {
         let page = Page::empty();
         let tmp = tempfile::tempdir().unwrap();
         files(&tmp.path().join("data"));
+        for name in more {
+            fs::write(tmp.path().join("data").join(name), "text").unwrap();
+        }
         let ui = &page.ui;
         let model = Rc::new(TreeModel::default());
         ui.set_rows(ModelRc::from(model.clone()));
@@ -386,6 +394,20 @@ fn typed_commands_ask_before_they_delete() {
     assert!(!ask.get_confirm_open());
     for i in 0..40 {
         assert!(s.dir().join("one").join(format!("one {i:02}.bin")).exists());
+    }
+}
+
+#[test]
+fn a_file_named_like_a_command_is_found_not_acted_on() {
+    let s = Scanned::with(&["erase notes.txt", "notes.txt"]);
+    let ui = &s.page.ui;
+    crate::temp_files_view::connect(ui);
+    for text in ["erase notes", "erase notes.txt"] {
+        ui.invoke_search_edited(text.into());
+        ui.invoke_search_accepted(text.into());
+        s.page.wait(300);
+        assert!(!ui.global::<crate::TempFilesState>().get_confirm_open(), "{text}");
+        assert_eq!(s.selected(TREE), ["erase notes.txt"]);
     }
 }
 

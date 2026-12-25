@@ -841,7 +841,9 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
         (a.tree.clone(), a.style.show_hidden)
     };
     let Some(tree) = tree else { return };
-    if let Some(cmd) = commands::parse(text) {
+    // A file really called "scan 001.pdf" is looked for, not scanned.
+    let command = commands::parse(text).filter(|_| finder::search(&tree, text, 1, show).is_empty());
+    if let Some(cmd) = command {
         let selected = lists::selection(lists::TREE).iter().filter_map(|i| NodeId::try_from(i.key).ok()).collect();
         let labels = app.borrow().labels.clone();
         let mut found = commands::look(&tree, &labels, &cmd, selected, show);
