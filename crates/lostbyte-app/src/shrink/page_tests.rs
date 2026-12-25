@@ -320,7 +320,7 @@ fn a_song_does_not_start_behind_the_question_about_deleting_it() {
     let p = s.page.ui.global::<crate::PreviewState>();
     let ask = s.page.ui.global::<crate::TempFilesState>();
     crate::preview::open(vec![song], 0);
-    p.invoke_delete_file();
+    p.invoke_delete_file(false);
     assert!(ask.get_confirm_open());
     for _ in 0..500 {
         std::thread::sleep(Duration::from_millis(10));
