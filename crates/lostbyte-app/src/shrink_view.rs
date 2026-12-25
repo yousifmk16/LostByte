@@ -991,6 +991,10 @@ pub fn on_deleted(paths: &[PathBuf], error: Option<&str>) {
     });
     if none_left {
         with_ui(|ui| clear_dropped(&ui));
+        // Clearing the list takes the note with it, but this one says why the list is empty.
+        if let Some(e) = error {
+            update(|c| c.drop_note = e.into());
+        }
     }
 }
 
