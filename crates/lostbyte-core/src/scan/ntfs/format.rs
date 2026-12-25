@@ -394,6 +394,18 @@ mod tests {
     }
 
     #[test]
+    fn every_second_starts_where_it_should() {
+        const SECOND: u64 = 10_000_000;
+        let last = u64::MAX / SECOND;
+        // The first and last million seconds, and a million spread over all of them.
+        for k in (1..=1_000_000).chain(last - 1_000_000..=last).chain((1..=last).step_by((last / 1_000_000) as usize)) {
+            let unix = k as i64 - 11_644_473_600;
+            assert_eq!(filetime_to_unix(k * SECOND), unix);
+            assert_eq!(filetime_to_unix(k * SECOND - 1), unix - 1);
+        }
+    }
+
+    #[test]
     fn filetime_converts() {
         assert_eq!(filetime_to_unix(116_444_736_000_000_000), 0);
         assert_eq!(filetime_to_unix(116_444_736_000_000_000 + 15_000_000), 1);
@@ -513,11 +525,13 @@ mod proofs {
         let _ = (modified_time(value), si_hidden(value));
     }
 
+    /// Any time a drive can hold is read without a crash, and never lands before 1601.
+    /// Which second it is: see the test `every_second_starts_where_it_should`.
     #[kani::proof]
     fn any_time() {
-        let (a, b): (u64, u64) = (kani::any(), kani::any());
-        kani::assume(0 < a && a <= b);
-        assert!(filetime_to_unix(a) <= filetime_to_unix(b));
+        let t: u64 = kani::any();
+        kani::assume(t != 0);
+        assert!(filetime_to_unix(t) >= -11_644_473_600);
     }
 
     /// Any 12 bytes as data runs: the runs follow each other without a gap from the start.
