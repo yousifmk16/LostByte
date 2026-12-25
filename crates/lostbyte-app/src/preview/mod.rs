@@ -273,7 +273,9 @@ pub fn note(text: &str) {
         if p.get_open() {
             p.set_note(text.into());
         } else if ui.get_page() == 1 {
-            crate::shrink_view::on_deleted(&[], Some(text));
+            // Later: the list that asks is still in use here.
+            let text = text.to_string();
+            slint::Timer::single_shot(Duration::ZERO, move || crate::shrink_view::on_deleted(&[], Some(&text)));
         } else {
             ui.set_status(text.into());
         }
