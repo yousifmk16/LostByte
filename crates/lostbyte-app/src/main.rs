@@ -7,6 +7,7 @@ mod analyze_actions;
 mod analyze_lists;
 mod deep_scan;
 mod clock;
+mod commands;
 mod temp_files_view;
 mod crash;
 mod filetype;
@@ -76,6 +77,8 @@ struct App {
     search_timer: Timer,
     /// What the search box found, in the order shown.
     found: Vec<NodeId>,
+    /// The command typed in the search box, and what it acts on when that is more than one result.
+    command: Option<(commands::Command, Option<Vec<NodeId>>)>,
     /// Biggest files, in the order shown, and their rows.
     biggest: Vec<NodeId>,
     biggest_visible: Vec<NodeId>,
@@ -124,6 +127,7 @@ impl App {
             fresh_timer: Timer::default(),
             search_timer: Timer::default(),
             found: Vec::new(),
+            command: None,
             biggest: Vec::new(),
             biggest_visible: Vec::new(),
             biggest_all: Vec::new(),
@@ -574,9 +578,25 @@ fn connect(ui: &AppWindow, app: &Shared) {
     let (w, a) = (ui.as_weak(), app.clone());
     ui.on_search_chosen(move |i| {
         let Some(ui) = w.upgrade() else { return };
-        let id = a.borrow().found.get(i as usize).copied();
-        if let Some(id) = id {
-            find(&ui, &a, id);
+        choose_found(&ui, &a, i, false);
+    });
+
+    let (w, a) = (ui.as_weak(), app.clone());
+    ui.on_search_accepted(move |text| {
+        let Some(ui) = w.upgrade() else { return };
+        // Typed faster than the search follows: it must not act on what an older text found.
+        let waits = a.borrow().search_timer.running();
+        if waits {
+            a.borrow().search_timer.stop();
+            run_search(&ui, &a, &text);
+        }
+        choose_found(&ui, &a, ui.get_search_current(), true);
+    });
+
+    let (w, a) = (ui.as_weak(), app.clone());
+    ui.on_search_opened(move || {
+        if let Some(ui) = w.upgrade() {
+            run_search(&ui, &a, "");
         }
     });
 
@@ -798,15 +818,50 @@ fn connect(ui: &AppWindow, app: &Shared) {
     });
 }
 
-/// Runs the search box's query over the scan and shows the best matches.
+/// Result `i` was clicked, or Enter pressed on it (`enter`): runs the typed command on it (Enter:
+/// on all it found, when it is for all), or shows it when there is none.
+fn choose_found(ui: &AppWindow, app: &Shared, i: i32, enter: bool) {
+    let (id, command) = {
+        let a = app.borrow();
+        (a.found.get(i as usize).copied(), a.command.clone())
+    };
+    let Some(id) = id else { return };
+    let Some((command, all)) = command else { return find(ui, app, id) };
+    let ids = all.filter(|_| enter).unwrap_or_else(|| vec![id]);
+    let items: Vec<lists::Item> = ids.iter().filter_map(|&id| analyze_lists::item_of(app, id)).collect();
+    // Later: the popup is still closing, and a question opens in its place.
+    Timer::single_shot(Duration::ZERO, move || lists::run_command(command.verb.action(), &items));
+}
+
+/// Runs the search box's query over the scan and shows the best matches, or what a typed command
+/// would act on.
 fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     let (tree, show) = {
         let a = app.borrow();
         (a.tree.clone(), a.style.show_hidden)
     };
     let Some(tree) = tree else { return };
+    // A file really called "scan 001.pdf" is looked for, not scanned.
+    let command = commands::parse(text).filter(|_| finder::search(&tree, text, 1, show).is_empty());
+    if let Some(cmd) = command {
+        let selected = lists::selection(lists::TREE).iter().filter_map(|i| NodeId::try_from(i.key).ok()).collect();
+        let labels = app.borrow().labels.clone();
+        let mut found = commands::look(&tree, &labels, &cmd, selected, show);
+        let all = found.all.then(|| found.ids.clone());
+        found.ids.truncate(finder::MATCHES);
+        show_found(ui, app, &tree, &found.ids);
+        ui.set_search_current(0);
+        ui.set_search_note(found.note.into());
+        let mut a = app.borrow_mut();
+        a.found = found.ids;
+        a.command = Some((cmd, all));
+        return;
+    }
+    let text = text.trim().trim_matches('"');
     let ids = finder::search(&tree, text, finder::MATCHES, show);
-    let note = if text.trim().chars().count() < finder::MIN_QUERY {
+    let note = if text.is_empty() {
+        commands::HINT.to_string()
+    } else if text.trim().chars().count() < finder::MIN_QUERY {
         "Type at least two letters of a file or folder name.".to_string()
     } else if ids.is_empty() {
         format!("Nothing in this scan is called “{}”.", text.trim())
@@ -816,7 +871,9 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     show_found(ui, app, &tree, &ids);
     ui.set_search_current(0);
     ui.set_search_note(note.into());
-    app.borrow_mut().found = ids;
+    let mut a = app.borrow_mut();
+    a.found = ids;
+    a.command = None;
 }
 
 /// Lists `ids` as the search results.
@@ -924,6 +981,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         a.breakdown.clear();
         a.last_treemap_size = (0, 0);
         a.found.clear();
+        a.command = None;
         a.model.set_tree(None, Rc::default(), Arc::default());
     }
     let biggest = app.borrow().biggest_model.clone();

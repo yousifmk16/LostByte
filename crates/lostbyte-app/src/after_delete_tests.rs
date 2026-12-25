@@ -40,9 +40,17 @@ fn files(dir: &Path) {
 
 impl Scanned {
     fn open() -> Scanned {
+        Scanned::with(&[])
+    }
+
+    /// The usual test files and `more` in the scanned folder.
+    fn with(more: &[&str]) -> Scanned {
         let page = Page::empty();
         let tmp = tempfile::tempdir().unwrap();
         files(&tmp.path().join("data"));
+        for name in more {
+            fs::write(tmp.path().join("data").join(name), "text").unwrap();
+        }
         let ui = &page.ui;
         let model = Rc::new(TreeModel::default());
         ui.set_rows(ModelRc::from(model.clone()));
@@ -192,16 +200,9 @@ fn the_list_has_the_keyboard_again_after_the_dialog() {
 #[test]
 fn the_arrow_keys_go_on_from_a_search_result() {
     let s = Scanned::open();
-    let found = {
-        let a = s.app.borrow();
-        let tree = a.tree.clone().unwrap();
-        crate::finder::search(&tree, "one 05", 10, false)
-    };
-    let tree = s.app.borrow().tree.clone().unwrap();
-    s.app.borrow_mut().found = found.clone();
-    crate::show_found(&s.page.ui, &s.app, &tree, &found);
     s.page.ui.invoke_open_search();
-    s.page.wait(300);
+    s.page.ui.invoke_search_edited("one 05".into());
+    s.page.wait(500);
     for k in [Key::Return, Key::DownArrow] {
         s.page.hold(k);
         s.page.let_go(k);
@@ -304,4 +305,126 @@ fn the_preview_goes_through_the_files_of_the_folder() {
     lists::select_only(TREE, key("three/other.log"));
     lists::preview(TREE);
     assert_eq!((p.get_name().as_str(), p.get_counter().as_str()), ("other.log", ""), "folders next to it are left out");
+}
+
+fn menu_ids(s: &Scanned) -> Vec<String> {
+    s.page.ui.global::<crate::ListSel>().get_menu_items().iter().map(|e| e.id.to_string()).collect()
+}
+
+#[test]
+fn a_click_on_a_file_opens_its_menu_and_a_double_click_does_not() {
+    let s = Scanned::open();
+    s.toggle("three");
+    let sel = s.page.ui.global::<crate::ListSel>();
+    crate::preview::connect(&s.page.ui);
+    let row = |rel: &str| s.rows().iter().position(|r| r.0 == rel).unwrap() as i32;
+    let file = row("three/other.log");
+    sel.invoke_clicked(TREE, file, false, false);
+    assert!(!lists::menu_is_open(), "a second click may follow");
+    s.page.wait(400);
+    assert!(lists::menu_is_open());
+    let ids = menu_ids(&s);
+    for id in ["preview", "open", "explorer", "copy", "name", "properties", "pack", "recycle", "erase"] {
+        assert!(ids.iter().any(|i| i == id), "{id} in {ids:?}");
+    }
+    assert!(!ids.iter().any(|i| i == "shrink-list"), "a log cannot be shrunk");
+    // A press beside the menu closes it and still reaches the list; one on the file itself does
+    // not open it again.
+    let at = |x: f32, y: f32| {
+        sel.set_menu_x(500.0);
+        sel.set_menu_y(100.0);
+        lists::pointer_pressed(x, y);
+    };
+    at(520.0, 120.0);
+    assert!(lists::menu_is_open(), "a press on the menu");
+    at(300.0, 120.0);
+    assert!(!lists::menu_is_open());
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    sel.invoke_clicked(TREE, file, false, false);
+    s.page.wait(600);
+    assert!(!lists::menu_is_open());
+    at(300.0, 120.0);
+
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    sel.invoke_clicked(TREE, file, false, false);
+    sel.invoke_clicked(TREE, file, false, false);
+    sel.invoke_activated(TREE, file);
+    s.page.wait(600);
+    assert!(!lists::menu_is_open());
+    assert!(s.page.ui.global::<crate::PreviewState>().get_open());
+    s.page.ui.global::<crate::PreviewState>().invoke_close();
+
+    sel.invoke_clicked(TREE, row("two"), false, false);
+    s.page.wait(600);
+    assert!(!lists::menu_is_open(), "a folder opens instead");
+}
+
+#[test]
+fn typed_commands_ask_before_they_delete() {
+    let s = Scanned::open();
+    let ui = &s.page.ui;
+    crate::temp_files_view::connect(ui);
+    ui.global::<crate::Prefs>().set_confirm_before_delete(false);
+    let ask = ui.global::<crate::TempFilesState>();
+    let enter = |text: &str| {
+        // Enter comes before the search has caught up with the last letters.
+        ui.invoke_search_edited("two".into());
+        ui.invoke_search_edited(text.into());
+        ui.invoke_search_accepted(text.into());
+        s.page.wait(200);
+    };
+    enter("delete one*.bin");
+    assert!(ask.get_confirm_open(), "asks even when questions are off");
+    assert_eq!(ask.get_confirm_title(), "Move 40 items to the Recycle Bin?");
+    ask.invoke_confirm_cancel();
+    enter("erase two 07.bin");
+    assert_eq!(ask.get_confirm_title(), "Delete “two 07.bin” permanently?");
+    assert!(ask.get_confirm_always());
+    ask.invoke_confirm_cancel();
+    ui.invoke_search_edited("erase two*.bin".into());
+    s.page.wait(100);
+    ui.invoke_search_chosen(1);
+    s.page.wait(100);
+    assert!(ask.get_confirm_title().starts_with("Delete “two 01.bin”"), "a click is for that file only: {}", ask.get_confirm_title());
+    ask.invoke_confirm_cancel();
+    enter("erase *");
+    assert!(!ask.get_confirm_open());
+    enter("two 07");
+    assert_eq!(s.selected(TREE), ["two/two 07.bin"], "a search still finds");
+    assert!(!ask.get_confirm_open());
+    for i in 0..40 {
+        assert!(s.dir().join("one").join(format!("one {i:02}.bin")).exists());
+    }
+}
+
+#[test]
+fn a_file_named_like_a_command_is_found_not_acted_on() {
+    let s = Scanned::with(&["erase notes.txt", "notes.txt"]);
+    let ui = &s.page.ui;
+    crate::temp_files_view::connect(ui);
+    for text in ["erase notes", "erase notes.txt"] {
+        ui.invoke_search_edited(text.into());
+        ui.invoke_search_accepted(text.into());
+        s.page.wait(300);
+        assert!(!ui.global::<crate::TempFilesState>().get_confirm_open(), "{text}");
+        assert_eq!(s.selected(TREE), ["erase notes.txt"]);
+    }
+}
+
+#[test]
+fn shift_delete_is_for_good_and_asks() {
+    let s = Scanned::open();
+    s.toggle("three");
+    crate::temp_files_view::connect(&s.page.ui);
+    s.page.ui.global::<crate::Prefs>().set_confirm_before_delete(false);
+    let ask = s.page.ui.global::<crate::TempFilesState>();
+    let row = s.rows().iter().position(|r| r.0 == "three/other.log").unwrap() as i32;
+    let sel = s.page.ui.global::<crate::ListSel>();
+    sel.invoke_clicked(TREE, row, false, false);
+    sel.invoke_key(TREE, "delete".into(), false, true);
+    s.page.wait(600);
+    assert_eq!(ask.get_confirm_title(), "Delete “other.log” permanently?");
+    assert!(!lists::menu_is_open(), "the menu does not cover the question");
+    ask.invoke_confirm_cancel();
+    assert!(s.dir().join("three").join("other.log").exists());
 }

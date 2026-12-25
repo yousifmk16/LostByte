@@ -24,6 +24,7 @@ pub fn sane(w: u32, h: u32) -> bool {
 pub fn install(window: &slint::Window, mut on_drop: impl FnMut(DropEvent) + 'static) {
     let last = Cell::new(PhysicalSize::new(window.size().width, window.size().height));
     let last_max = Cell::new(false);
+    let pointer = Cell::new((0.0, 0.0));
     window.on_winit_window_event(move |w, e| match e {
         WindowEvent::Resized(s) => {
             if sane(s.width, s.height) {
@@ -54,7 +55,14 @@ pub fn install(window: &slint::Window, mut on_drop: impl FnMut(DropEvent) + 'sta
             EventResult::Propagate
         }
         WindowEvent::CursorMoved { position, .. } => {
-            crate::lists::pointer_moved((position.y / f64::from(w.scale_factor().max(0.1))) as f32);
+            let at = position.to_logical::<f32>(f64::from(w.scale_factor().max(0.1)));
+            pointer.set((at.x, at.y));
+            crate::lists::pointer_moved(at.y);
+            EventResult::Propagate
+        }
+        WindowEvent::MouseInput { state: ElementState::Pressed, .. } => {
+            let (x, y) = pointer.get();
+            crate::lists::pointer_pressed(x, y);
             EventResult::Propagate
         }
         WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } | WindowEvent::Focused(false) => {

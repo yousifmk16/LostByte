@@ -677,6 +677,9 @@ export component AppWindow inherits Window {
     callback biggest-clicked(int);
     callback search-edited(string);
     callback search-chosen(int);
+    // Enter: the text, so that what was typed last counts; a command may act on every result.
+    callback search-accepted(string);
+    callback search-opened();
 
     // The tree gets the keyboard, once what has it now has closed.
     function keys-to-tree() {
@@ -701,6 +704,7 @@ export component AppWindow inherits Window {
     public function open-search() {
         if (!root.has-tree) { return; }
         root.page = 0;
+        root.search-opened();
         search-popup.show();
     }
 
@@ -799,11 +803,11 @@ export component AppWindow inherits Window {
                 padding: 10px;
                 spacing: 8px;
                 search-edit := LineEdit {
-                    placeholder-text: "Search files and folders in this scan";
+                    placeholder-text: "Search, or type a command";
                     edited(t) => { root.search-edited(t); }
-                    accepted => {
+                    accepted(t) => {
+                        root.search-accepted(t);
                         if (root.search-results.length > 0) {
-                            root.search-chosen(root.search-current);
                             search-popup.close();
                             root.keys-to-tree();
                         }
@@ -830,7 +834,8 @@ export component AppWindow inherits Window {
                     color: Theme.text-muted;
                     font-size: Theme.font-small + 1px;
                     horizontal-alignment: center;
-                    height: 34px;
+                    wrap: word-wrap;
+                    min-height: 34px;
                     vertical-alignment: center;
                 }
                 if root.search-results.length > 0: search-scroll := ScrollView {
@@ -996,7 +1001,7 @@ export component AppWindow inherits Window {
     file-menu := PopupWindow {
         x: max(8px, min(ListSel.menu-x, root.width - self.width - 8px));
         y: max(8px, min(ListSel.menu-y, root.height - self.height - 8px));
-        width: 340px;
+        width: ListSel.menu-width;
         height: menu-body.preferred-height;
         close-policy: close-on-click-outside;
         PopBody {
@@ -1006,6 +1011,11 @@ export component AppWindow inherits Window {
                 chosen(id) => {
                     file-menu.close();
                     ListSel.menu-chosen(id);
+                }
+                key(name, ctrl, shift) => {
+                    file-menu.close();
+                    ListSel.menu-closed();
+                    if (name != "esc") { ListSel.key(ListSel.menu-list, name, ctrl, shift); }
                 }
             }
         }
@@ -1856,7 +1866,7 @@ export component AppWindow inherits Window {
                                 spacing: 4px;
                                 HorizontalLayout {
                                     height: 28px;
-                                    CardTitle { title: "Biggest files"; note: root.biggest.length > 0 ? "click to find · right-click for more" : ""; }
+                                    CardTitle { title: "Biggest files"; note: root.biggest.length > 0 ? "click for more" : ""; }
                                 }
                                 if root.scanning && root.biggest.length == 0: VerticalLayout {
                                     spacing: 16px;

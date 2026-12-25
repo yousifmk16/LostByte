@@ -43,7 +43,7 @@ pub fn search(tree: &Tree, query: &str, n: usize, show_hidden: bool) -> Vec<Node
 type Heap = BinaryHeap<Reverse<(u64, NodeId)>>;
 
 /// The `n` biggest shown entries that `wanted` accepts, biggest first.
-fn biggest_where(tree: &Tree, n: usize, show_hidden: bool, wanted: impl Fn(NodeId, &Node) -> bool + Sync) -> Vec<NodeId> {
+pub fn biggest_where(tree: &Tree, n: usize, show_hidden: bool, wanted: impl Fn(NodeId, &Node) -> bool + Sync) -> Vec<NodeId> {
     if tree.is_empty() || n == 0 {
         return Vec::new();
     }

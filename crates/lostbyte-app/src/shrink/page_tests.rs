@@ -177,11 +177,11 @@ fn deleting_asks_about_the_right_file_and_the_preview_moves_on() {
     assert!(s.path("clip.mp4").exists());
 
     crate::preview::open(vec![s.path("clip.mp4"), s.path("VID_1.mp4")], 0);
-    preview.invoke_delete_file();
+    preview.invoke_delete_file(false);
     assert!(ask.get_confirm_open());
     let asked = ask.get_confirm_detail();
     preview.invoke_step(1);
-    preview.invoke_delete_file();
+    preview.invoke_delete_file(false);
     assert_eq!(ask.get_confirm_detail(), asked, "one question at a time");
     preview.invoke_step(-1);
     ask.invoke_confirm_cancel();
@@ -331,7 +331,7 @@ fn a_song_does_not_start_behind_the_question_about_deleting_it() {
     let p = s.page.ui.global::<crate::PreviewState>();
     let ask = s.page.ui.global::<crate::TempFilesState>();
     crate::preview::open(vec![song], 0);
-    p.invoke_delete_file();
+    p.invoke_delete_file(false);
     assert!(ask.get_confirm_open());
     for _ in 0..500 {
         std::thread::sleep(Duration::from_millis(10));

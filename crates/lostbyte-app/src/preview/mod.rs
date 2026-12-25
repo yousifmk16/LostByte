@@ -186,7 +186,7 @@ pub fn connect(ui: &AppWindow) {
             }
         }
     });
-    p.on_delete_file(|| {
+    p.on_delete_file(|forever| {
         let Some(path) = current() else { return };
         if asking() {
             return;
@@ -196,7 +196,11 @@ pub fn connect(ui: &AppWindow) {
             return;
         }
         release_file();
-        crate::analyze_lists::recycle_files(&[path]);
+        if forever {
+            crate::analyze_lists::erase_files(&[path]);
+        } else {
+            crate::analyze_lists::recycle_files(&[path]);
+        }
     });
     p.on_open_folder(|| {
         if let Some(path) = current() {

@@ -199,6 +199,8 @@ fn arrow_keys_go_through_the_search_results() {
     let chosen = Rc::new(Cell::new(-1));
     let c = chosen.clone();
     p.ui.on_search_chosen(move |i| c.set(i));
+    let (c, w) = (chosen.clone(), p.ui.as_weak());
+    p.ui.on_search_accepted(move |_| c.set(w.unwrap().get_search_current()));
     let open = || {
         p.ui.invoke_open_search();
         p.wait(200);
