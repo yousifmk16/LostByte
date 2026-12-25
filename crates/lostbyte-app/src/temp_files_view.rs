@@ -454,6 +454,8 @@ fn accept() {
 }
 
 fn start(op: Op) {
+    // The preview may have gone on to read a file while the question was open.
+    crate::preview::release_file();
     let control = Arc::new(Control::default());
     with_ctl(|c| {
         c.op = Some(OpRun { op: op.clone(), control: Arc::clone(&control) });
