@@ -68,7 +68,8 @@ mod tests {
 
     #[test]
     fn every_short_name_and_pattern() {
-        // Only whether two characters are the same matters, so a few letters stand for all.
+        // Only whether two characters are the same matters, so the letters stand for any others.
+        // `c` is in no pattern: it stands for every character that the pattern does not name.
         let names = texts(&['a', 'b', 'c'], 6);
         let patterns = texts(&['a', 'b', '*', '?'], 6);
         assert_eq!((names.len(), patterns.len()), (1093, 5461));
