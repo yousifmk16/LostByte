@@ -57,7 +57,8 @@ pub fn total_size(items: &[Item]) -> u64 {
 }
 
 pub fn recycle_extra(items: &[Item], root: Option<u64>) -> Vec<Extra> {
-    if items.iter().any(|i| Some(i.key) == root) {
+    // Neither the whole scan nor a drive in it.
+    if items.iter().any(|i| Some(i.key) == root || i.path.parent().is_none()) {
         return Vec::new();
     }
     let size = total_size(items);
@@ -170,7 +171,7 @@ fn remove_files(paths: &[PathBuf], forever: bool) {
 fn ask(picked: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>, forever: bool) {
     if forever {
         if warning.as_ref().is_some_and(|w| w.danger) {
-            crate::after_delete::with(|ui, _| ui.set_status("Parts of Windows cannot be deleted permanently here.".into()));
+            crate::preview::note("Parts of Windows cannot be deleted permanently here.");
         } else {
             crate::temp_files_view::request_erase(picked, warning);
         }
@@ -205,7 +206,9 @@ impl FileList for TreeList {
     fn show(&self, sel: &Selection<u64>) {
         let model = self.app.borrow().model.clone();
         let marked: HashSet<NodeId> = sel.keys().filter_map(|&k| NodeId::try_from(k).ok()).collect();
-        let focus = sel.focus().and_then(|&k| NodeId::try_from(k).ok());
+        let focus = sel.focus().filter(|&k| sel.contains(k)).and_then(|&k| NodeId::try_from(k).ok());
+        // Ctrl+click took the focused row out: the one that is left is what the buttons act on.
+        let focus = focus.or_else(|| if marked.len() == 1 { marked.iter().next().copied() } else { None });
         model.set_marked(marked);
         if focus.is_some() || sel.is_empty() {
             model.select(focus);
@@ -360,6 +363,14 @@ pub fn register(ui: &AppWindow, app: &Shared, biggest: Rc<VecModel<FileItem>>) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_drive_of_an_all_drives_scan_is_never_offered_for_deleting() {
+        let item = |path: &str| Item { key: 7, path: PathBuf::from(path), size: 500, is_dir: true };
+        assert!(analyze_extras(&[item(r"C:\")], Some(0)).is_empty());
+        assert!(analyze_extras(&[item(r"C:\Photos"), item(r"D:\")], Some(0)).is_empty());
+        assert_eq!(analyze_extras(&[item(r"C:\Photos")], Some(0)).len(), 2);
+    }
 
     #[test]
     fn top_items_dedups_and_prunes_nested_case_insensitively() {

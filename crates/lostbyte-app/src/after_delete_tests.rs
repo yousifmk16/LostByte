@@ -446,3 +446,40 @@ fn shift_delete_is_for_good_and_asks() {
     ask.invoke_confirm_cancel();
     assert!(s.dir().join("three").join("other.log").exists());
 }
+
+#[test]
+fn the_action_bar_is_about_what_is_selected_after_a_ctrl_click_takes_one_out() {
+    let s = Scanned::open();
+    s.toggle("three");
+    s.toggle("one");
+    crate::temp_files_view::connect(&s.page.ui);
+    let rows = s.rows();
+    let row = |rel: &str| rows.iter().position(|r| r.0 == rel).unwrap() as i32;
+    let sel = s.page.ui.global::<crate::ListSel>();
+    sel.invoke_clicked(TREE, row("one/one 01.bin"), false, false);
+    sel.invoke_clicked(TREE, row("one/one 03.bin"), true, false);
+    sel.invoke_clicked(TREE, row("one/one 03.bin"), true, false);
+    s.page.wait(100);
+    assert_eq!(s.selected(TREE), ["one/one 01.bin"]);
+    let text = s.page.ui.get_selection_text();
+    assert!(text.starts_with("one 01.bin"), "{text}");
+    let picked = s.app.borrow().model.selected().unwrap();
+    assert_eq!(s.app.borrow().tree.as_ref().unwrap().name(picked), "one 01.bin", "the bar's buttons act on this");
+    sel.invoke_clicked(TREE, row("one/one 01.bin"), true, false);
+    s.page.wait(100);
+    assert_eq!(s.page.ui.get_selection_text(), "", "nothing is selected any more");
+}
+
+#[test]
+fn space_on_a_folder_does_not_preview_a_file_next_to_it() {
+    let s = Scanned::open();
+    s.toggle("three");
+    crate::preview::connect(&s.page.ui);
+    let rows = s.rows();
+    let row = rows.iter().position(|r| r.0 == "three/deep").unwrap() as i32;
+    let sel = s.page.ui.global::<crate::ListSel>();
+    sel.invoke_clicked(TREE, row, false, false);
+    sel.invoke_key(TREE, "space".into(), false, false);
+    let p = s.page.ui.global::<crate::PreviewState>();
+    assert!(!p.get_open(), "shows {}", p.get_name());
+}

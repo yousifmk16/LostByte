@@ -136,10 +136,9 @@ pub fn play(
 #[cfg(windows)]
 mod output {
     use windows_sys::Win32::Media::Audio::{
-        CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, waveOutClose, waveOutGetPosition, waveOutOpen,
+        CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR, waveOutClose, waveOutOpen,
         waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader, waveOutWrite,
     };
-    use windows_sys::Win32::Media::{MMTIME, TIME_BYTES};
 
     use super::{FRAME_BYTES, RATE};
 
@@ -161,6 +160,7 @@ mod output {
         device: HWAVEOUT,
         blocks: [Option<Block>; BLOCKS],
         next: usize,
+        written: u64,
     }
 
     fn check(code: u32) -> Result<(), String> {
@@ -181,7 +181,7 @@ mod output {
             let mut device: HWAVEOUT = std::ptr::null_mut();
             // SAFETY: both pointers are valid for the call; no callback is used.
             check(unsafe { waveOutOpen(&mut device, WAVE_MAPPER, &format, 0, 0, CALLBACK_NULL) })?;
-            Ok(Output { device, blocks: Default::default(), next: 0 })
+            Ok(Output { device, blocks: Default::default(), next: 0, written: 0 })
         }
 
         fn done(block: &Block) -> bool {
@@ -216,6 +216,7 @@ mod output {
             }
             self.blocks[at] = Some(Block { head, _data: data });
             self.next = (at + 1) % BLOCKS;
+            self.written += samples.len() as u64;
             Ok(())
         }
 
@@ -226,15 +227,11 @@ mod output {
             }
         }
 
-        /// How much was heard so far.
+        /// How much was heard so far, to a block. Windows' own count starts over after 4 GB,
+        /// which an audio book of over six hours reaches.
         pub fn played_bytes(&self) -> u64 {
-            // SAFETY: all-zero is a valid MMTIME, and it is valid for the call.
-            unsafe {
-                let mut t: MMTIME = std::mem::zeroed();
-                t.wType = TIME_BYTES;
-                let ok = waveOutGetPosition(self.device, &mut t, size_of::<MMTIME>() as u32) == 0;
-                if ok && t.wType == TIME_BYTES { u64::from(t.u.cb) } else { 0 }
-            }
+            let waiting: u64 = self.blocks.iter().flatten().filter(|b| !Self::done(b)).map(|b| u64::from(b.head.dwBufferLength)).sum();
+            self.written - waiting
         }
     }
 
