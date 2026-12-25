@@ -105,6 +105,30 @@ fn own_settings_survive_the_better_estimate() {
 }
 
 #[test]
+fn dropping_more_files_keeps_what_was_chosen() {
+    let s = shown();
+    with_ctl(|c| c.groups[Kind::Video.index()].items.retain(|i| i.rel != "game.DVR.mp4"));
+    s.state().invoke_file_settings(1);
+    s.state().invoke_own_quality_chosen(2);
+    with_ctl(|c| {
+        let first = &mut c.groups[Kind::Video.index()].items[0];
+        first.selected = false;
+        first.user_override = Some(false);
+        c.groups[Kind::Jpeg.index()].selected = false;
+        // The instant plan, then the better one.
+        for _ in 0..2 {
+            let (more, mode) = (s.plan(c), c.video_mode);
+            c.replace(more, Capabilities::default(), None, mode);
+        }
+        let find = |name: &str| c.groups.iter().flat_map(|g| &g.items).find(|i| i.rel == name).unwrap();
+        assert!(matches!(find("clip.mp4").own().quality, Some(Quality::Fixed(_))));
+        assert_eq!(find("game.DVR.mp4").own(), plan::OwnSettings::default());
+        assert!(!find("VID_1.mp4").selected);
+        assert!(!c.groups[Kind::Jpeg.index()].selected);
+    });
+}
+
+#[test]
 fn a_deleted_file_leaves_the_plan_and_never_comes_back() {
     let s = shown();
     let old = with_ctl(|c| s.plan(c));
@@ -155,10 +179,71 @@ fn deleting_asks_about_the_right_file_and_the_preview_moves_on() {
     crate::preview::open(vec![s.path("clip.mp4"), s.path("VID_1.mp4")], 0);
     preview.invoke_delete_file();
     assert!(ask.get_confirm_open());
+    let asked = ask.get_confirm_detail();
+    preview.invoke_step(1);
+    preview.invoke_delete_file();
+    assert_eq!(ask.get_confirm_detail(), asked, "one question at a time");
+    preview.invoke_step(-1);
     ask.invoke_confirm_cancel();
     for (gone, open) in [("clip.mp4", true), ("VID_1.mp4", false)] {
         fs::remove_file(s.path(gone)).unwrap();
         crate::preview::on_deleted(&[s.path(gone)], None);
         assert_eq!(preview.get_open(), open);
     }
+}
+
+#[test]
+fn the_preview_drops_a_deleted_file_that_is_not_on_show() {
+    let s = shown();
+    crate::preview::connect(&s.page.ui);
+    let preview = s.page.ui.global::<crate::PreviewState>();
+    crate::preview::open(VIDEOS.map(|n| s.path(n)).to_vec(), 0);
+    preview.invoke_step(1);
+    fs::remove_file(s.path("VID_1.mp4")).unwrap();
+    crate::preview::on_deleted(&[s.path("VID_1.mp4")], None);
+    assert_eq!((preview.get_name().as_str(), preview.get_counter().as_str()), ("clip.mp4", "1 of 2"));
+    preview.invoke_step(-1);
+    assert_eq!(preview.get_name(), "game.DVR.mp4");
+}
+
+#[test]
+fn deleting_a_file_that_is_already_gone_takes_it_off_the_list() {
+    let s = shown();
+    crate::temp_files_view::connect(&s.page.ui);
+    fs::remove_file(s.path("clip.mp4")).unwrap();
+    s.state().invoke_file_delete(1);
+    s.page.wait(100);
+    assert!(!s.page.ui.global::<crate::TempFilesState>().get_confirm_open());
+    assert_eq!(s.names(), ["VID_1.mp4", "game.DVR.mp4", "photo.jpg"]);
+    assert_eq!(s.state().get_drop_note(), "clip.mp4 is no longer there.");
+}
+
+#[test]
+fn the_page_says_why_when_the_last_file_is_gone() {
+    let s = shown();
+    fs::remove_dir_all(s.dir.path()).unwrap();
+    on_deleted(&[s.dir.path().to_path_buf()], Some("clip.mp4 is no longer there."));
+    assert_eq!(s.state().get_phase(), 0);
+    assert_eq!(s.state().get_drop_note(), "clip.mp4 is no longer there.");
+    with_ui(|ui| clear_dropped(&ui));
+    assert_eq!(s.state().get_drop_note(), "", "Clear takes the note away");
+}
+
+#[test]
+fn icon_buttons_work_from_the_keyboard() {
+    use slint::platform::Key;
+    let s = shown();
+    crate::preview::connect(&s.page.ui);
+    let preview = s.page.ui.global::<crate::PreviewState>();
+    s.page.ui.show().unwrap();
+    crate::preview::open(VIDEOS.map(|n| s.path(n)).to_vec(), 0);
+    s.page.wait(500);
+    // From the preview itself, Tab goes to "Previous file" and then "Next file".
+    for key in [Key::Tab, Key::Tab, Key::Return] {
+        s.page.hold(key);
+        s.page.let_go(key);
+        s.page.wait(100);
+    }
+    assert!(preview.get_open());
+    assert_eq!(preview.get_name(), "clip.mp4");
 }

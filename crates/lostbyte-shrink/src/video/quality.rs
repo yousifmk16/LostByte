@@ -38,7 +38,8 @@ pub fn vmaf_args(candidate: &Path, original: &Path, width: u32, height: u32, sub
 
 /// ffmpeg arguments that run `filter` on the two videos, frame against frame. Each frame meets
 /// the latest one of the original up to its time, and MKV rounds times to milliseconds: the
-/// original runs 2 ms ahead, or a third of the frames would meet the one before theirs.
+/// original runs 2 ms ahead, or a third of the frames would meet the one before theirs. It is
+/// counted in microseconds for that: AVI counts time in whole frames, and 2 ms would become one.
 fn compare_args(candidate: &Path, original: &Path, width: u32, height: u32, filter: &str) -> Vec<OsString> {
     let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-noautorotate", "-i"].iter().map(OsString::from).collect();
     args.push(crate::path_arg(candidate));
@@ -46,7 +47,7 @@ fn compare_args(candidate: &Path, original: &Path, width: u32, height: u32, filt
     args.push(crate::path_arg(original));
     let graph = format!(
         "[0:V:0]setpts=PTS-STARTPTS,format=yuv420p[d];\
-         [1:V:0]setpts=PTS-STARTPTS-0.002/TB,crop=min(iw\\,{width}):min(ih\\,{height}):0:0,scale={width}:{height}:flags=bicubic,format=yuv420p[r];\
+         [1:V:0]settb=1/1000000,setpts=PTS-STARTPTS-2000,crop=min(iw\\,{width}):min(ih\\,{height}):0:0,scale={width}:{height}:flags=bicubic,format=yuv420p[r];\
          [d][r]{filter}"
     );
     for a in ["-lavfi", graph.as_str(), "-f", "null", "-"] {

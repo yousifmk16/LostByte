@@ -64,6 +64,7 @@ fn tick(items: &[Item], on: bool) {
             for it in &mut g.items {
                 if keys.contains(&lists::path_key(&it.path)) {
                     it.selected = on;
+                    it.user_override = Some(on);
                 }
             }
         }

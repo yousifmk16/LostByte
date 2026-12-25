@@ -752,7 +752,7 @@ pub fn video_after(size: u64, probe: Option<&ProbeInfo>, s: VideoSettings) -> u6
             1.0
         }
         Some(info) => estimate_ratio(info, preset, s.expert, s.tuning),
-        None => fallback_ratio("", preset, s.expert),
+        None => fallback_ratio("", preset, s.tuning.quality),
     };
     scaled(size, ratio)
 }

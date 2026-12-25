@@ -259,9 +259,10 @@ fn real_ffmpeg_skips_tiny_clip() {
     assert!(matches!(r, Err(Skip::NotWorthIt(ref m)) if m.contains("short")), "{r:?}");
 }
 
-/// MKV rounds frame times, which must not pair frames with their neighbours.
+/// MKV rounds frame times and AVI counts them in whole frames; neither may pair frames with
+/// their neighbours.
 #[test]
-fn the_same_video_in_mkv_scores_as_the_same() {
+fn the_same_video_in_another_container_scores_as_the_same() {
     let Some(tools) = ffmpeg_with(&["aac"]) else {
         eprintln!("skipped: ffmpeg not on PATH");
         return;
@@ -270,10 +271,22 @@ fn the_same_video_in_mkv_scores_as_the_same() {
     let mp4 = dir.path().join("clip.mp4");
     make_clip(&tools, &mp4);
     let mkv = dir.path().join("clip.mkv");
-    let copied = Command::new(&tools.ffmpeg).args(["-v", "error", "-noautorotate", "-i"]).arg(&mp4).args(["-map", "0:v", "-c", "copy"]).arg(&mkv).status().unwrap();
-    assert!(copied.success());
+    let copy = |from: &Path, to: &Path| {
+        let copied = Command::new(&tools.ffmpeg).args(["-v", "error", "-noautorotate", "-i"]).arg(from).args(["-map", "0:v", "-c", "copy"]).arg(to).status().unwrap();
+        assert!(copied.success());
+    };
+    copy(&mp4, &mkv);
+    let avi = dir.path().join("old.avi");
+    let made = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=60:duration=2", "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "2"])
+        .arg(&avi)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let avi_in_mkv = dir.path().join("old.mkv");
+    copy(&avi, &avi_in_mkv);
     let never = std::sync::atomic::AtomicBool::new(false);
-    for (a, b) in [(&mp4, &mkv), (&mkv, &mp4)] {
+    for (a, b) in [(&mp4, &mkv), (&mkv, &mp4), (&avi_in_mkv, &avi)] {
         assert_eq!(quality::psnr_cancel(&tools.ffmpeg, a, b, 640, 360, 0, &never), Ok(f64::INFINITY));
     }
 }

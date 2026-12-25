@@ -184,11 +184,17 @@ fn child_threads_follow_the_limit() {
 #[cfg(windows)]
 #[test]
 fn live_limit_changes_a_running_child() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Threading::{HIGH_PRIORITY_CLASS, SetPriorityClass};
     let limit = CpuLimit::new(100);
     let mut cmd = Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", "while ($true) {}"]).stdin(std::process::Stdio::null());
     let (mut child, adopted) = scoped(&limit, || spawn(&mut cmd)).expect("powershell runs");
     assert!(adopted.is_some());
+    // Other tests encode on every processor meanwhile. Ahead of them, only the limit decides
+    // what the child gets.
+    // SAFETY: valid process handle.
+    assert_ne!(unsafe { SetPriorityClass(child.as_raw_handle(), HIGH_PRIORITY_CLASS) }, 0);
     let used_over = |child: &Child| {
         let t0 = cpu_time(child);
         std::thread::sleep(Duration::from_millis(1500));
