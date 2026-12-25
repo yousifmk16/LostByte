@@ -19,7 +19,7 @@ use std::time::UNIX_EPOCH;
 use lostbyte_core::format;
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Weak};
 
-use crate::{AppWindow, PreviewState};
+use crate::{AppWindow, PreviewState, TempFilesState};
 
 pub type Pixels = SharedPixelBuffer<Rgba8Pixel>;
 
@@ -144,6 +144,11 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_delete_file(|| {
         let Some(path) = current() else { return };
+        let mut asking = false;
+        with_ui(|ui, _| asking = ui.global::<TempFilesState>().get_confirm_open());
+        if asking {
+            return;
+        }
         if crate::shrink_view::is_queued(&path) {
             with_ui(|_, p| p.set_note("This file is being shrunk or waits for it. Leave it out of the run first.".into()));
             return;
@@ -189,22 +194,37 @@ pub fn open(files: Vec<PathBuf>, at: usize) {
     show_current(0);
 }
 
-/// Something was deleted at `paths`: the preview goes on to the next file, or closes after the
-/// last. `error`: why it could not be deleted.
+/// "2 of 5", or nothing for a single file.
+fn counter(s: &State) -> String {
+    if s.items.len() > 1 { format!("{} of {}", s.at + 1, s.items.len()) } else { String::new() }
+}
+
+/// Something was deleted at `paths`: what is gone leaves the preview. When that is the file on
+/// show, the next one takes its place, and after the last the preview closes. `error`: why it
+/// could not be deleted.
 pub fn on_deleted(paths: &[PathBuf], error: Option<&str>) {
-    let Some(path) = current().filter(|p| paths.iter().any(|d| p.starts_with(d))) else { return };
-    if !lostbyte_core::deleted::is_gone(&path) {
-        return with_ui(|_, p| p.set_note(error.unwrap_or_default().into()));
-    }
-    let left = with(|s| {
-        s.items.remove(s.at);
+    let Some(path) = current() else { return };
+    let hit = |p: &Path| paths.iter().any(|d| p.starts_with(d));
+    let (left, stays, counter) = with(|s| {
+        let stays: Vec<bool> = s.items.iter().map(|p| !(hit(p) && lostbyte_core::deleted::is_gone(p))).collect();
+        let shown_stays = stays[s.at];
+        s.at = stays[..s.at].iter().filter(|&&k| k).count();
+        let mut keep = stays.into_iter();
+        s.items.retain(|_| keep.next().unwrap_or(true));
         s.at = s.at.min(s.items.len().saturating_sub(1));
-        s.items.len()
+        (s.items.len(), shown_stays, counter(s))
     });
     if left == 0 {
         close();
-    } else {
+    } else if !stays {
         show_current(0);
+    } else {
+        with_ui(|_, p| {
+            p.set_counter(counter.into());
+            if hit(&path) {
+                p.set_note(error.unwrap_or_default().into());
+            }
+        });
     }
 }
 
@@ -256,8 +276,7 @@ fn show_current(page: u32) {
             s.pages = 0;
         }
         s.page = page;
-        let counter = if s.items.len() > 1 { format!("{} of {}", s.at + 1, s.items.len()) } else { String::new() };
-        (s.serial, counter)
+        (s.serial, counter(s))
     });
     #[cfg(windows)]
     if kind != Kind::Pdf {

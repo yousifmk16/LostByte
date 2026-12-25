@@ -41,6 +41,7 @@ use slint::{Color, ComponentHandle, FilterModel, Model, ModelRc, SharedString, T
 
 use self::options::VideoSettings;
 use self::plan::{Capabilities, Group};
+use crate::analyze_lists::norm_path;
 use crate::{AppWindow, lists, RunFile, RunGroup, ShrinkFile, ShrinkGroup, ShrinkState, VideoCodecCard};
 
 pub use self::jobs::{journal_path, recycler};
@@ -622,21 +623,17 @@ fn show_plans(collected: plan::Collected, opts: &options::Options, free: Option<
     let caps = cached.unwrap_or_default();
     let groups = plan::estimate_fast(&collected, &caps, opts, first, explicit);
     show_plan(generation, move |c| {
-        c.land(groups, caps, free);
+        c.replace(groups, caps, free, first.mode);
         c.expanded = first_to_expand(c, explicit);
-        c.video_mode = first.mode;
     });
 
     // Phase 2: resolve capabilities (disk-cached / parallel GPU probe) and refine estimates in parallel.
     let caps = capabilities().clone();
     let better = with_mode(plan::video_mode_available(video.mode, &caps));
-    let mut groups = plan::estimate(collected, &caps, opts, better, explicit);
+    let groups = plan::estimate(collected, &caps, opts, better, explicit);
     show_plan(generation, move |c| {
-        merge_selection_state(&c.groups, &mut groups);
-        c.land(groups, caps, free);
+        c.replace(groups, caps, free, better.mode);
         c.expanded = c.expanded.or_else(|| first_to_expand(c, explicit));
-        c.video_mode = better.mode;
-        c.reestimate_videos();
     });
     if !explicit {
         let _ = slint::invoke_from_event_loop(move || {
@@ -672,14 +669,19 @@ fn first_to_expand(c: &Ctl, explicit: bool) -> Option<usize> {
     c.groups.iter().take(if explicit { usize::MAX } else { 1 }).position(|g| !g.items.is_empty())
 }
 
-/// Preserves group toggles, manual item checkbox overrides and videos' own settings made on the
-/// instant fast plan when refined background estimates arrive; untouched items take their refined probed default.
+/// Carries group toggles, ticks the user changed and videos' own settings over to a plan that
+/// takes the place of `old`: better estimates, or more files dropped in. The rest takes the new
+/// plan's defaults. Files dropped over a scan's plan keep only their settings: dropping a file
+/// asks for it, ticked or not before.
 fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
     if old.is_empty() {
         return;
     }
     for (old_g, new_g) in old.iter().zip(refined.iter_mut()) {
-        new_g.selected = old_g.selected;
+        let same_files = old_g.explicit == new_g.explicit;
+        if same_files {
+            new_g.selected = old_g.selected;
+        }
         if old_g.items.is_empty() || new_g.items.is_empty() {
             continue;
         }
@@ -694,8 +696,10 @@ fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
         }
         for item in &mut new_g.items {
             let Some(old) = changed.get(item.path.as_path()) else { continue };
-            item.selected = old.user_override.unwrap_or(item.selected);
-            item.user_override = old.user_override;
+            if same_files {
+                item.selected = old.user_override.unwrap_or(item.selected);
+                item.user_override = old.user_override;
+            }
             if let Some(v) = item.video.as_mut() {
                 v.own = old.own();
             }
@@ -1000,9 +1004,11 @@ pub fn on_tree_changed(tree: Arc<Tree>, labels: Arc<Labels>) {
 
 /// Whether the run that is going still has to shrink `path`.
 pub fn is_queued(path: &Path) -> bool {
+    // The same file can be spelled in other letter case here than in the run.
+    let wanted = norm_path(path);
     with_ctl(|c| {
         let run = c.run.as_ref().filter(|r| r.ended.is_none());
-        run.is_some_and(|r| r.ids.get(path).is_some_and(|&id| !r.views[id].is_final()))
+        run.is_some_and(|r| r.ids.iter().any(|(p, &id)| !r.views[id].is_final() && norm_path(p) == wanted))
     })
 }
 
@@ -1018,6 +1024,14 @@ impl Ctl {
         self.groups = groups;
         self.caps = caps;
         self.free = free;
+    }
+
+    /// Shows a plan in place of the one on show, with what the user chose for its files.
+    fn replace(&mut self, mut groups: Vec<Group>, caps: Capabilities, free: Option<(u64, u64)>, video_mode: usize) {
+        merge_selection_state(&self.groups, &mut groups);
+        self.land(groups, caps, free);
+        self.video_mode = video_mode;
+        self.reestimate_videos();
     }
 
     fn reestimate_videos(&mut self) {

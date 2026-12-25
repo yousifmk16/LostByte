@@ -26,7 +26,8 @@ fn item_of(app: &Shared, id: NodeId) -> Option<Item> {
     Some(Item { key: u64::from(id), path: tree.path_buf(id), size: n.size, is_dir: n.is_dir })
 }
 
-fn norm_path(p: &std::path::Path) -> std::path::PathBuf {
+/// `p` as Windows compares paths: letter case and the kind of slash do not matter.
+pub fn norm_path(p: &std::path::Path) -> std::path::PathBuf {
     #[cfg(windows)]
     {
         std::path::PathBuf::from(p.to_string_lossy().replace('/', "\\").to_lowercase())
@@ -94,16 +95,33 @@ fn strongest_warning(tree: &Tree, labels: &Labels, ids: &[NodeId]) -> Option<War
     warnings.iter().find(|w| w.danger).or(warnings.first()).cloned()
 }
 
-/// Asks to move files of another page (Shrink, the preview) to the Recycle Bin.
+/// Asks to move files of another page (Shrink, the preview) to the Recycle Bin. Those that are
+/// gone already leave the lists.
 pub fn recycle_files(paths: &[PathBuf]) {
-    let picked = paths
-        .iter()
-        .filter_map(|p| {
-            let m = std::fs::metadata(p).ok()?;
-            let modified = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-            Some((p.clone(), m.len(), modified, m.is_dir()))
-        })
-        .collect();
+    let mut picked = Vec::new();
+    let mut unread = Vec::new();
+    let mut problem = String::new();
+    for p in paths {
+        match std::fs::metadata(p).and_then(|m| Ok((m.modified()?, m))) {
+            Ok((modified, m)) => {
+                let modified = modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+                picked.push((p.clone(), m.len(), modified, m.is_dir()));
+            }
+            Err(e) => {
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                problem = if e.kind() == std::io::ErrorKind::NotFound { format!("{name} is no longer there.") } else { format!("Could not read {name}: {e}") };
+                unread.push(p.clone());
+            }
+        }
+    }
+    if !unread.is_empty() {
+        // Later: the list that asks is still in use here.
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            crate::shrink_view::on_deleted(&unread, Some(&problem));
+            crate::preview::on_deleted(&unread, Some(&problem));
+            crate::after_delete::changed(unread);
+        });
+    }
     let mut warning = None;
     crate::after_delete::with(|_, app| {
         let a = app.borrow();

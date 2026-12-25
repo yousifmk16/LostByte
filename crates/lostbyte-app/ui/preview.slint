@@ -115,6 +115,8 @@ export component PreviewOverlay inherits Rectangle {
     }
     keys := FocusScope {
         key-pressed(e) => {
+            // The delete question is about the file on show: nothing may change it meanwhile.
+            if (root.asking) { return reject; }
             if (e.text == Key.Escape) { PreviewState.close(); return accept; }
             if (e.text == Key.LeftArrow) { PreviewState.step(-1); return accept; }
             if (e.text == Key.RightArrow) { PreviewState.step(1); return accept; }
