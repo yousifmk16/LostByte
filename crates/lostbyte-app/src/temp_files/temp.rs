@@ -388,6 +388,11 @@ fn clean_dir(
 
 // ---------------------------------------------------------------- History log
 
+/// [`LogEntry::place`] of what was deleted for good on Analyze or in the preview, and of a build
+/// folder; otherwise it names the temporary-file folder.
+pub const ERASED: &str = "Deleted permanently";
+pub const BUILD: &str = "Build folder";
+
 /// One temp clean, as listed in History (cannot be undone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogEntry {

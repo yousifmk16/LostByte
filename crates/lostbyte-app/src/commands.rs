@@ -243,14 +243,18 @@ pub struct Found {
 /// Looks up what `cmd` acts on. `selected`: the list's selection.
 pub fn look(tree: &Tree, labels: &Labels, cmd: &Command, selected: Vec<NodeId>, show_hidden: bool) -> Found {
     let none = |note: String| Found { note, ..Found::default() };
+    // A drive, or the whole scan, is never deleted.
+    let deletes = matches!(cmd.verb, Verb::Recycle | Verb::Erase);
+    let allowed = |id: &NodeId| !deletes || (*id != tree.root() && tree.path_buf(*id).parent().is_some());
     match &cmd.target {
         Target::Selection if selected.is_empty() => none("Nothing is selected in the list.".into()),
+        Target::Selection if !selected.iter().all(allowed) => none("A drive or the whole scan cannot be deleted.".into()),
         Target::Selection => {
             let what = if selected.len() == 1 { "the selected item".into() } else { format!("the {} selected items", selected.len()) };
             Found { ids: selected, all: true, note: format!("Enter: {}.", cmd.verb.says(&what)) }
         }
         Target::One(name) => {
-            let ids = one(tree, name, show_hidden);
+            let ids: Vec<NodeId> = one(tree, name, show_hidden).into_iter().filter(allowed).collect();
             if ids.is_empty() {
                 return none(format!("Nothing in this scan is called “{name}”."));
             }
@@ -346,6 +350,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_drive_of_an_all_drives_scan_is_not_deleted() {
+        let e = entry;
+        let drive = |name: &str| Tree::build(vec![e(name, NO_PARENT, 0, true, false), e("a.txt", 0, 10, false, false)], 0);
+        let t = Tree::combine(r"C:\; D:\", vec![drive(r"C:\"), drive(r"D:\")]);
+        let ids = |text: &str| look(&t, &Labels::default(), &parse(text).unwrap(), Vec::new(), false).ids;
+        assert!(ids("erase C:").is_empty());
+        assert_eq!(ids("copy C:").len(), 1);
+        assert_eq!(ids("erase a.txt").len(), 2);
+    }
+
     fn tree() -> Tree {
         let e = entry;
         Tree::build(
@@ -387,5 +402,10 @@ mod tests {
             assert!(found(everything).0.is_empty(), "{everything}");
         }
         assert_eq!(found("delete this").2, "Nothing is selected in the list.");
+        let t = tree();
+        let this = |text: &str, id| look(&t, &Labels::default(), &parse(text).unwrap(), vec![id], false);
+        assert_eq!(this("delete this", 0), Found { note: "A drive or the whole scan cannot be deleted.".into(), ..Found::default() });
+        assert_eq!(this("copy this", 0).ids, [0]);
+        assert_eq!(this("erase this", 1).ids, [1]);
     }
 }

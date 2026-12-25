@@ -193,7 +193,7 @@ fn erase(items: Vec<(PathBuf, u64)>, log: &Path, c: &Control) -> Done {
                 bytes += r.freed;
                 let entry = temp::LogEntry {
                     time: lostbyte_core::cache::now().max(0) as u64,
-                    place: "Deleted permanently".into(),
+                    place: temp::ERASED.into(),
                     path: path.display().to_string(),
                     freed: r.freed,
                     deleted: r.deleted,
@@ -337,7 +337,7 @@ fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], 
                 problems.extend(partly(dir, &r));
                 let entry = temp::LogEntry {
                     time: now.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
-                    place: "Build folder".into(),
+                    place: temp::BUILD.into(),
                     path: dir.display().to_string(),
                     freed: r.freed,
                     deleted: r.deleted,

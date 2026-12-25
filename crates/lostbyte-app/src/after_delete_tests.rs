@@ -483,3 +483,28 @@ fn space_on_a_folder_does_not_preview_a_file_next_to_it() {
     let p = s.page.ui.global::<crate::PreviewState>();
     assert!(!p.get_open(), "shows {}", p.get_name());
 }
+
+#[test]
+fn the_search_does_not_open_over_the_preview_or_a_question() {
+    let s = Scanned::open();
+    s.toggle("three");
+    let ui = &s.page.ui;
+    crate::preview::connect(ui);
+    crate::temp_files_view::connect(ui);
+    // The search belongs to the Analyze page and switches to it.
+    let opens = || {
+        ui.set_page(3);
+        ui.invoke_open_search();
+        ui.get_page() == 0
+    };
+    ui.global::<crate::PreviewState>().set_open(true);
+    s.page.wait(50);
+    assert!(!opens(), "over the preview");
+    ui.global::<crate::PreviewState>().set_open(false);
+    ui.global::<crate::TempFilesState>().set_confirm_open(true);
+    s.page.wait(50);
+    assert!(!opens(), "over a question");
+    ui.global::<crate::TempFilesState>().set_confirm_open(false);
+    s.page.wait(50);
+    assert!(opens());
+}
