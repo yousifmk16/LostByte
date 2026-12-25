@@ -16,7 +16,7 @@ use crate::selection::Selection;
 use crate::temp_files_view::Warning;
 use crate::{AppWindow, FileItem, Shared};
 
-fn item_of(app: &Shared, id: NodeId) -> Option<Item> {
+pub fn item_of(app: &Shared, id: NodeId) -> Option<Item> {
     let a = app.borrow();
     let tree = a.tree.as_ref()?;
     if id as usize >= tree.len() {
@@ -69,9 +69,35 @@ pub fn recycle_extra(items: &[Item], root: Option<u64>) -> Vec<Extra> {
     }]
 }
 
+/// The Analyze lists' own menu lines.
+fn analyze_extras(items: &[Item], root: Option<u64>) -> Vec<Extra> {
+    let mut out = recycle_extra(items, root);
+    if !out.is_empty() {
+        out.push(Extra {
+            id: "erase",
+            label: "Delete permanently…".into(),
+            detail: "Skips the Recycle Bin · cannot be undone".into(),
+            danger: true,
+        });
+    }
+    out
+}
+
+fn run_analyze_extra(app: &Shared, id: &str, items: &[Item]) {
+    match id {
+        "recycle" => remove(app, items, false),
+        "erase" => remove(app, items, true),
+        _ => {}
+    }
+}
+
 /// Moves `items` (tree nodes) to the Recycle Bin after the usual confirmation, with the Deep
 /// scan warning of the most sensitive one.
 pub fn recycle(app: &Shared, items: &[Item]) {
+    remove(app, items, false);
+}
+
+fn remove(app: &Shared, items: &[Item], forever: bool) {
     let (picked, warning) = {
         let a = app.borrow();
         let Some(tree) = a.tree.as_ref() else { return };
@@ -87,7 +113,7 @@ pub fn recycle(app: &Shared, items: &[Item]) {
             .collect();
         (picked, warning)
     };
-    ask(picked, warning);
+    ask(picked, warning, forever);
 }
 
 fn strongest_warning(tree: &Tree, labels: &Labels, ids: &[NodeId]) -> Option<Warning> {
@@ -98,6 +124,15 @@ fn strongest_warning(tree: &Tree, labels: &Labels, ids: &[NodeId]) -> Option<War
 /// Asks to move files of another page (Shrink, the preview) to the Recycle Bin. Those that are
 /// gone already leave the lists.
 pub fn recycle_files(paths: &[PathBuf]) {
+    remove_files(paths, false);
+}
+
+/// Like [`recycle_files`], but for good.
+pub fn erase_files(paths: &[PathBuf]) {
+    remove_files(paths, true);
+}
+
+fn remove_files(paths: &[PathBuf], forever: bool) {
     let mut picked = Vec::new();
     let mut unread = Vec::new();
     let mut problem = String::new();
@@ -129,10 +164,18 @@ pub fn recycle_files(paths: &[PathBuf]) {
             warning = strongest_warning(tree, &a.labels, &lostbyte_core::deleted::locate(tree, paths));
         }
     });
-    ask(picked, warning);
+    ask(picked, warning, forever);
 }
 
-fn ask(picked: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>) {
+fn ask(picked: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>, forever: bool) {
+    if forever {
+        if warning.as_ref().is_some_and(|w| w.danger) {
+            crate::after_delete::with(|ui, _| ui.set_status("Parts of Windows cannot be deleted permanently here.".into()));
+        } else {
+            crate::temp_files_view::request_erase(picked, warning);
+        }
+        return;
+    }
     match picked.len() {
         0 => {}
         1 => {
@@ -236,17 +279,19 @@ impl FileList for TreeList {
 
     fn extras(&self, items: &[Item]) -> Vec<Extra> {
         let root = self.app.borrow().tree.as_ref().map(|t| u64::from(t.root()));
-        recycle_extra(items, root)
+        analyze_extras(items, root)
     }
 
     fn run_extra(&self, id: &str, items: &[Item]) {
-        if id == "recycle" {
-            recycle(&self.app, items);
-        }
+        run_analyze_extra(&self.app, id, items);
     }
 
     fn delete_id(&self) -> Option<&'static str> {
         Some("recycle")
+    }
+
+    fn is_scan(&self) -> bool {
+        true
     }
 }
 
@@ -290,17 +335,19 @@ impl FileList for BiggestList {
     }
 
     fn extras(&self, items: &[Item]) -> Vec<Extra> {
-        recycle_extra(items, None)
+        analyze_extras(items, None)
     }
 
     fn run_extra(&self, id: &str, items: &[Item]) {
-        if id == "recycle" {
-            recycle(&self.app, items);
-        }
+        run_analyze_extra(&self.app, id, items);
     }
 
     fn delete_id(&self) -> Option<&'static str> {
         Some("recycle")
+    }
+
+    fn is_scan(&self) -> bool {
+        true
     }
 }
 

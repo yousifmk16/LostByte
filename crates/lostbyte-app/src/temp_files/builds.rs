@@ -288,6 +288,19 @@ impl Count {
     }
 }
 
+/// Deletes `path` for good: a file, a link itself, or a folder with everything in it. Links are
+/// never followed. `cancel` stops between files.
+pub fn erase(path: &Path, cancel: &AtomicBool, freed: &Freed) -> io::Result<Removed> {
+    let (Some(name), Some(parent)) = (path.file_name(), path.parent()) else {
+        return Err(io::Error::other(format!("{} is not a file or folder", path.display())));
+    };
+    let parent = Dir::open_without_links(parent)?;
+    parent.look(name)?;
+    let count = Count::default();
+    remove_entry(&parent, name, cancel, freed, &count);
+    Ok(count.report())
+}
+
 fn remove_entry(dir: &Dir, name: &OsStr, cancel: &AtomicBool, freed: &Freed, count: &Count) {
     if cancel.load(Ordering::Relaxed) {
         return;

@@ -55,6 +55,9 @@ export global ListSel {
     callback activated(int, int);
     // list, row, where in the window
     callback menu(int, int, length, length);
+    // Where in the window the last plain click was.
+    in-out property <length> click-x;
+    in-out property <length> click-y;
     // list, key name ("up", "down", "left", "right", "home", "end", "esc", "space",
     // "enter", "delete", "a"), Ctrl, Shift; true when handled
     callback key(int, string, bool, bool) -> bool;
@@ -138,6 +141,8 @@ export component RowTouch inherits TouchArea {
             return;
         }
         if (!self.dragging) {
+            ListSel.click-x = self.absolute-position.x + self.mouse-x;
+            ListSel.click-y = self.absolute-position.y + self.mouse-y;
             ListSel.clicked(root.list, root.index, self.ctrl, self.shift);
         }
         self.dragging = false;

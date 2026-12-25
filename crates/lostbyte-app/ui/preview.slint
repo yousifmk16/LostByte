@@ -35,7 +35,8 @@ export global PreviewState {
     callback close();
     callback open-file();
     callback open-folder();
-    callback delete-file();
+    // For good (true), or to the Recycle Bin.
+    callback delete-file(bool);
     callback shrink-file();
     callback page-step(int);
     callback play-toggle();
@@ -130,7 +131,7 @@ export component PreviewOverlay inherits Rectangle {
                 if (PreviewState.can-play) { PreviewState.play-toggle(); } else { PreviewState.close(); }
                 return accept;
             }
-            if (e.text == Key.Delete) { PreviewState.delete-file(); return accept; }
+            if (e.text == Key.Delete) { PreviewState.delete-file(e.modifiers.shift); return accept; }
             if (e.text == Key.Return) { PreviewState.open-file(); return accept; }
             if ((e.text == "s" || e.text == "S") && PreviewState.shrink-state == 1) { PreviewState.shrink-file(); return accept; }
             reject
@@ -233,7 +234,7 @@ export component PreviewOverlay inherits Rectangle {
                             height: 32px;
                             text: "Delete";
                             accessible-name: "Move to Recycle Bin";
-                            clicked => { PreviewState.delete-file(); }
+                            clicked => { PreviewState.delete-file(false); }
                         }
                     }
                     VerticalLayout {

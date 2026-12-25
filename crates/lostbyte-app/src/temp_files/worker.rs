@@ -59,6 +59,10 @@ pub enum Op {
         items: Vec<(PathBuf, u64)>,
         windows_ok: bool,
     },
+    /// Files or folders to delete for good (path, size), logged for History.
+    Erase { items: Vec<(PathBuf, u64)>, log: PathBuf },
+    /// Compresses files and folders in place with Windows, or takes that back.
+    Pack { items: Vec<PathBuf>, undo: bool },
     /// Empties temporary-file folders (deleted for good, logged for History).
     CleanTemp {
         places: Vec<(super::temp::Place, PathBuf)>,
@@ -75,6 +79,9 @@ impl Op {
     pub fn label(&self) -> &'static str {
         match self {
             Op::Trash { .. } | Op::TrashMany { .. } => "RECYCLING",
+            Op::Erase { .. } => "DELETING",
+            Op::Pack { undo: false, .. } => "COMPRESSING",
+            Op::Pack { undo: true, .. } => "UNCOMPRESSING",
             Op::CleanTemp { .. } => "CLEANING",
         }
     }
@@ -89,7 +96,10 @@ impl Op {
         };
         match self {
             Op::Trash { path, .. } => name(path),
-            Op::TrashMany { items, .. } => format!("{} items", items.len()),
+            Op::Erase { items, .. } if items.len() == 1 => name(&items[0].0),
+            Op::Pack { items, .. } if items.len() == 1 => name(&items[0]),
+            Op::TrashMany { items, .. } | Op::Erase { items, .. } => format!("{} items", items.len()),
+            Op::Pack { items, .. } => format!("{} items", items.len()),
             Op::CleanTemp { places, builds, .. } => match (places.as_slice(), builds.as_slice()) {
                 ([(p, _)], []) => p.label().to_string(),
                 ([], [b]) => b.display().to_string(),
@@ -103,7 +113,8 @@ impl Op {
     pub fn paths(&self) -> Vec<PathBuf> {
         match self {
             Op::Trash { path, .. } => vec![path.clone()],
-            Op::TrashMany { items, .. } => items.iter().map(|(p, _)| p.clone()).collect(),
+            Op::TrashMany { items, .. } | Op::Erase { items, .. } => items.iter().map(|(p, _)| p.clone()).collect(),
+            Op::Pack { .. } => Vec::new(),
             Op::CleanTemp { places, builds, .. } => places.iter().map(|(_, p)| p).chain(builds).cloned().collect(),
         }
     }
@@ -112,7 +123,7 @@ impl Op {
     pub fn cancel_text(&self) -> Option<&'static str> {
         match self {
             Op::Trash { .. } | Op::TrashMany { .. } => None,
-            Op::CleanTemp { .. } => Some("Stop"),
+            Op::Erase { .. } | Op::Pack { .. } | Op::CleanTemp { .. } => Some("Stop"),
         }
     }
 }
@@ -143,7 +154,9 @@ pub fn start(op: Op, control: Arc<Control>, finish: impl FnOnce(Done) + Send + '
             let paths = op.paths();
             let done = run(op, &control);
             // Saved scans still list what is gone now.
-            let _ = lostbyte_core::deleted::note(&lostbyte_core::cache::default_dir(), &paths, lostbyte_core::cache::now());
+            if !paths.is_empty() {
+                let _ = lostbyte_core::deleted::note(&lostbyte_core::cache::default_dir(), &paths, lostbyte_core::cache::now());
+            }
             finish(done);
         })
         .expect("spawn temporary files thread");
@@ -153,8 +166,118 @@ fn run(op: Op, c: &Control) -> Done {
     match op {
         Op::Trash { path, size, windows_ok } => trash(&path, size, windows_ok, c),
         Op::TrashMany { items, windows_ok } => trash_many(&items, windows_ok, c),
+        Op::Erase { items, log } => erase(items, &log, c),
+        Op::Pack { items, undo } => pack(&items, undo, c),
         Op::CleanTemp { places, builds, size, log } => clean_temp(&places, &builds, size, &log, c),
     }
+}
+
+/// Deletes each item for good; one that is refused or fails does not stop the rest.
+fn erase(items: Vec<(PathBuf, u64)>, log: &Path, c: &Control) -> Done {
+    use super::{builds, temp};
+    let items = prune_nested(items);
+    c.total.store(items.iter().map(|i| i.1).sum::<u64>().max(1), Ordering::Relaxed);
+    let freed = lostbyte_core::safe_dir::Freed::new(&c.done);
+    let (mut gone, mut problems, mut bytes) = (Vec::new(), Vec::new(), 0);
+    for (path, _) in &items {
+        if c.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        // Parts of Windows are never deleted for good.
+        if let Some(why) = trash_refusal(path, false) {
+            problems.push(why);
+            continue;
+        }
+        match builds::erase(path, &c.cancel, &freed) {
+            Ok(r) => {
+                bytes += r.freed;
+                let entry = temp::LogEntry {
+                    time: lostbyte_core::cache::now().max(0) as u64,
+                    place: "Deleted permanently".into(),
+                    path: path.display().to_string(),
+                    freed: r.freed,
+                    deleted: r.deleted,
+                    skipped: r.in_use,
+                };
+                if r.deleted > 0
+                    && let Err(e) = temp::append_log(log, &entry)
+                {
+                    problems.push(format!("History not updated: {e}"));
+                }
+                if lostbyte_core::deleted::is_gone(path) {
+                    gone.push(path.clone());
+                } else if !c.cancel.load(Ordering::Relaxed) {
+                    problems.push(format!("{} is in use, locked or partly unreadable.", path.display()));
+                }
+            }
+            Err(e) => problems.push(format!("Could not delete {}: {e}", path.display())),
+        }
+    }
+    let mut message = match (items.as_slice(), gone.as_slice()) {
+        ([_], [one]) => format!("Deleted {} permanently. Freed {}.", one.display(), format::bytes(bytes)),
+        _ => format!("Deleted {} of {} items permanently. Freed {}.", gone.len(), items.len(), format::bytes(bytes)),
+    };
+    if c.cancel.load(Ordering::Relaxed) {
+        message.push_str(" Stopped before the end.");
+    }
+    add_problems(&mut message, &problems);
+    Done { ok: problems.is_empty(), message, gone }
+}
+
+fn add_problems(message: &mut String, problems: &[String]) {
+    if let Some(first) = problems.first() {
+        message.push_str(&format!(" {first}"));
+        if problems.len() > 1 {
+            message.push_str(&format!(" (and {} more)", problems.len() - 1));
+        }
+    }
+}
+
+fn pack(items: &[PathBuf], undo: bool, c: &Control) -> Done {
+    use super::pack;
+    let mut problems = Vec::new();
+    let items: Vec<PathBuf> = items
+        .iter()
+        .filter(|p| match trash_refusal(p, false) {
+            Some(why) => {
+                problems.push(why);
+                false
+            }
+            None => true,
+        })
+        .cloned()
+        .collect();
+    let files = pack::files(&items, &c.cancel);
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    c.total.store(total.max(1), Ordering::Relaxed);
+    let (mut before, mut after) = (0, 0);
+    for group in pack::groups(&files) {
+        if c.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let was = pack::on_disk(group);
+        if let Err(e) = pack::run(group.iter().map(|f| f.0.as_path()), undo) {
+            problems.push(format!("Windows' compression could not start: {e}"));
+            break;
+        }
+        before += was;
+        after += pack::on_disk(group);
+        c.done.fetch_add(group.iter().map(|f| f.1).sum(), Ordering::Relaxed);
+    }
+    let mut message = if files.is_empty() {
+        "No file there can be compressed by Windows.".to_string()
+    } else if undo {
+        format!("Took Windows compression back: {} on disk before, {} now.", format::bytes(before), format::bytes(after))
+    } else if after < before {
+        format!("Compressed with Windows: freed {}. The files open as before.", format::bytes(before - after))
+    } else {
+        "Windows could not make this any smaller.".to_string()
+    };
+    if c.cancel.load(Ordering::Relaxed) {
+        message.push_str(" Stopped before the end.");
+    }
+    add_problems(&mut message, &problems);
+    Done { ok: problems.is_empty(), message, ..Done::default() }
 }
 
 fn clean_temp(places: &[(super::temp::Place, PathBuf)], build_dirs: &[PathBuf], size: u64, log: &Path, c: &Control) -> Done {
@@ -497,5 +620,39 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&d);
         }
+    }
+
+    #[test]
+    fn erasing_takes_files_and_folders_but_never_what_a_link_points_to() {
+        let d = tmp("erase");
+        let keep = d.join("keep");
+        std::fs::create_dir_all(d.join("dir").join("deep")).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        std::fs::write(keep.join("mine.txt"), "mine").unwrap();
+        std::fs::write(d.join("dir").join("deep").join("a.bin"), vec![1u8; 9000]).unwrap();
+        std::fs::write(d.join("one.bin"), vec![1u8; 5000]).unwrap();
+        let mut locked = std::fs::metadata(d.join("one.bin")).unwrap().permissions();
+        locked.set_readonly(true);
+        std::fs::set_permissions(d.join("one.bin"), locked).unwrap();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([d.join("dir").join("link"), keep.clone()])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&keep, d.join("dir").join("link")).is_ok();
+        assert!(linked);
+        let log = d.join("log.jsonl");
+        let items = vec![(d.join("dir"), 9000), (d.join("dir").join("deep"), 9000), (d.join("one.bin"), 5000), (d.join("gone.bin"), 1)];
+        let done = run(Op::Erase { items, log: log.clone() }, &Control::default());
+        assert!(!done.ok, "one was not there");
+        assert!(done.message.starts_with("Deleted 2 of 3 items permanently."), "{}", done.message);
+        assert!(!d.join("dir").exists() && !d.join("one.bin").exists());
+        assert_eq!(std::fs::read_to_string(keep.join("mine.txt")).unwrap(), "mine");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2, "in History");
+        #[cfg(windows)]
+        assert!(!run(Op::Erase { items: vec![(PathBuf::from(r"C:\Windows\notepad.exe.lostbyte-none"), 1)], log }, &Control::default()).ok);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
