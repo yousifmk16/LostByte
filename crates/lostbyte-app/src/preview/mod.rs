@@ -1,8 +1,9 @@
 //! In-app preview of files from any list (Analyze tree, Biggest files, Shrink, History):
-//! pictures, PDF pages, videos with muted playback and a seek bar, and for anything else the
-//! thumbnail Explorer shows. Files are read on worker threads; results reach the window
+//! pictures, PDF pages, videos, audio files (which play as soon as they show), and for anything
+//! else the thumbnail Explorer shows. Files are read on worker threads; results reach the window
 //! through `invoke_from_event_loop` and are dropped when the preview moved on meanwhile.
 
+pub mod audio;
 pub mod picture;
 pub mod video;
 #[cfg(windows)]
@@ -13,8 +14,8 @@ pub mod shell;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::UNIX_EPOCH;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use lostbyte_core::format;
 use slint::{ComponentHandle, Image, Rgba8Pixel, SharedPixelBuffer, Weak};
@@ -35,6 +36,7 @@ pub enum Kind {
     Picture,
     Pdf,
     Video,
+    Audio,
 }
 
 impl Kind {
@@ -44,12 +46,16 @@ impl Kind {
             Kind::Picture => 1,
             Kind::Pdf => 2,
             Kind::Video => 3,
+            Kind::Audio => 4,
         }
     }
 }
 
 const PICTURES: &[&str] = &["jpg", "jpeg", "jpe", "jfif", "png", "gif", "bmp", "webp", "tif", "tiff", "ico"];
 const MORE_VIDEOS: &[&str] = &["avi", "wmv", "flv", "ts", "mts", "m2ts", "mpg", "mpeg", "vob", "3gp", "ogv", "asf"];
+const SOUNDS: &[&str] = &[
+    "mp3", "m4a", "m4b", "aac", "flac", "wav", "ogg", "oga", "opus", "wma", "aif", "aiff", "ape", "wv", "mka", "mp2", "ac3", "dts", "amr", "caf", "au",
+];
 
 pub fn kind_of(path: &Path) -> Kind {
     let Some(ext) = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase) else {
@@ -62,20 +68,21 @@ pub fn kind_of(path: &Path) -> Kind {
         Kind::Pdf
     } else if lostbyte_shrink::video::presets::VIDEO_EXTENSIONS.contains(&ext) || MORE_VIDEOS.contains(&ext) {
         Kind::Video
+    } else if SOUNDS.contains(&ext) {
+        Kind::Audio
     } else {
         Kind::Other
     }
 }
 
-struct Video {
+/// The video or audio file on show.
+struct Media {
     info: video::Info,
-    size: (u32, u32),
-    fps: f64,
     pos: f64,
     playing: bool,
     resume_after_scrub: bool,
     seek_serial: u64,
-    /// Set to end the running stream.
+    /// Set to end the running playback.
     stop: Arc<AtomicBool>,
     scrubbing: Arc<AtomicBool>,
 }
@@ -89,7 +96,7 @@ struct State {
     serial: u64,
     page: u32,
     pages: u32,
-    video: Option<Video>,
+    media: Option<Media>,
 }
 
 thread_local! {
@@ -109,15 +116,50 @@ fn with_ui(f: impl FnOnce(&AppWindow, PreviewState)) {
 
 /// Runs `f` on the UI thread if the preview still shows what `serial` was made for.
 fn deliver(serial: u64, f: impl FnOnce(PreviewState) + Send + 'static) {
-    let _ = slint::invoke_from_event_loop(move || {
+    let job = move || {
         if with(|s| s.serial) == serial {
             with_ui(|_, p| f(p));
         }
-    });
+    };
+    #[cfg(not(test))]
+    let _ = slint::invoke_from_event_loop(job);
+    #[cfg(test)]
+    in_tests::post(serial, Box::new(job));
+}
+
+/// Tests have no event loop, and each has a window on a thread of its own: what was delivered
+/// waits here until the test runs it.
+#[cfg(test)]
+pub mod in_tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    static JOBS: Mutex<Vec<(u64, Job)>> = Mutex::new(Vec::new());
+    static WINDOWS: AtomicU64 = AtomicU64::new(1);
+
+    /// A first serial that no other test's window comes near.
+    pub fn first_serial() -> u64 {
+        WINDOWS.fetch_add(1, Ordering::Relaxed) << 32
+    }
+
+    pub fn post(serial: u64, job: Job) {
+        JOBS.lock().unwrap().push((serial >> 32, job));
+    }
+
+    /// Runs what was delivered to this test's window.
+    pub fn run_delivered() {
+        let own = super::with(|s| s.serial) >> 32;
+        let mine: Vec<(u64, Job)> = JOBS.lock().unwrap().extract_if(.., |j| j.0 == own).collect();
+        mine.into_iter().for_each(|(_, job)| job());
+    }
 }
 
 pub fn connect(ui: &AppWindow) {
     with(|s| s.ui = Some(ui.as_weak()));
+    #[cfg(test)]
+    with(|s| s.serial = in_tests::first_serial());
     let p = ui.global::<PreviewState>();
     p.on_close(close);
     p.on_step(|d| {
@@ -136,6 +178,8 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_open_file(|| {
         if let Some(path) = current() {
+            // Two players at once would talk over each other.
+            pause();
             let shown = path.display().to_string();
             if let Err(e) = crate::deep_scan::shell_open(&shown, "") {
                 with_ui(|_, p| p.set_note(e.to_string().into()));
@@ -153,10 +197,7 @@ pub fn connect(ui: &AppWindow) {
             with_ui(|_, p| p.set_note("This file is being shrunk or waits for it. Leave it out of the run first.".into()));
             return;
         }
-        // Nothing here may hold the file open while it is moved.
-        pause();
-        #[cfg(windows)]
-        pdf::clear();
+        release_file();
         crate::analyze_lists::recycle_files(&[path]);
     });
     p.on_open_folder(|| {
@@ -164,8 +205,19 @@ pub fn connect(ui: &AppWindow) {
             crate::temp_files_view::open_folder(&path);
         }
     });
+    p.on_shrink_file(|| {
+        let Some(path) = current() else { return };
+        let note = match crate::shrink_view::add_to_list(vec![path.clone()]) {
+            Ok(_) => "Added to the Shrink list. Start it on the Shrink page when you are ready.".to_string(),
+            Err(e) => e,
+        };
+        with_ui(|_, p| {
+            p.set_note(note.into());
+            p.set_shrink_state(shrink_state(&path));
+        });
+    });
     p.on_play_toggle(|| {
-        let playing = with(|s| s.video.as_ref().map(|v| v.playing));
+        let playing = with(|s| s.media.as_ref().map(|m| m.playing));
         match playing {
             Some(true) => pause(),
             Some(false) => play(),
@@ -174,6 +226,17 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_seek(|f| seek(f64::from(f), true));
     p.on_scrub(|f| seek(f64::from(f), false));
+}
+
+/// The Shrink button: 0 not for this file, 1 adds it to the list, 2 it is on the list.
+fn shrink_state(path: &Path) -> i32 {
+    if !crate::shrink_view::can_shrink(path) {
+        0
+    } else if crate::shrink_view::is_listed(path) {
+        2
+    } else {
+        1
+    }
 }
 
 fn current() -> Option<PathBuf> {
@@ -228,9 +291,9 @@ pub fn on_deleted(paths: &[PathBuf], error: Option<&str>) {
     }
 }
 
-fn stop_video(s: &mut State) {
-    if let Some(v) = s.video.take() {
-        v.stop.store(true, Ordering::Relaxed);
+fn stop_media(s: &mut State) {
+    if let Some(m) = s.media.take() {
+        m.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -238,7 +301,7 @@ fn close() {
     with(|s| {
         s.serial += 1;
         s.items.clear();
-        stop_video(s);
+        stop_media(s);
     });
     #[cfg(windows)]
     pdf::clear();
@@ -271,7 +334,7 @@ fn show_current(page: u32) {
     let kind = kind_of(&path);
     let (serial, counter) = with(|s| {
         s.serial += 1;
-        stop_video(s);
+        stop_media(s);
         if page == 0 {
             s.pages = 0;
         }
@@ -297,13 +360,13 @@ fn show_current(page: u32) {
         p.set_page(page as i32);
         if page == 0 {
             p.set_kind_text("".into());
+            p.set_shrink_state(shrink_state(&path));
             p.set_pages(0);
             p.set_has_picture(false);
             p.set_picture(Image::default());
         }
     });
-    let spawned = std::thread::Builder::new().name("preview-load".into()).spawn(move || load(serial, path, kind, page));
-    if spawned.is_err() {
+    if !read_on_thread("preview-load", move || load(serial, path, kind, page)) {
         with_ui(|_, p| {
             p.set_loading(false);
             p.set_note("Could not start reading the file.".into());
@@ -358,7 +421,7 @@ fn load(serial: u64, path: PathBuf, kind: Kind, page: u32) {
             Err(e) => fallback(serial, &path, format!("This picture could not be read ({e}). Explorer's thumbnail is shown instead.")),
         },
         Kind::Pdf => load_pdf(serial, &path, page),
-        Kind::Video => load_video(serial, &path),
+        Kind::Video | Kind::Audio => load_media(serial, &path),
         Kind::Other => fallback(serial, &path, "There is no preview for this kind of file. Open shows it in its usual app.".into()),
     }
 }
@@ -385,48 +448,42 @@ fn load_pdf(serial: u64, path: &Path, _page: u32) {
     fallback(serial, path, "PDF pages are shown on Windows only.".into());
 }
 
-fn load_video(serial: u64, path: &Path) {
+/// Reads a video or an audio file. One with sound only starts to play at once.
+fn load_media(serial: u64, path: &Path) {
     let Some(tools) = video::tools() else {
-        return fallback(
-            serial,
-            path,
-            "FFmpeg was not found, so only the thumbnail shows. Open plays it in your usual player.".into(),
-        );
+        return fallback(serial, path, "FFmpeg was not found, so this cannot play here. Open plays it in your usual player.".into());
     };
     let info = match video::probe(tools, path) {
         Ok(i) => i,
-        Err(e) => return fallback(serial, path, format!("This video could not be read ({e}).")),
+        Err(e) => return fallback(serial, path, format!("This file could not be played ({e}).")),
     };
-    let size = video::out_size(info.width, info.height, VIDEO_SIDE);
-    let fps = info.fps.min(video::MAX_FPS);
-    let start = (info.duration * 0.1).min(1.0);
+    let duration = info.duration;
+    let Some(shape) = info.picture else {
+        let cover = thumbnail(path);
+        return deliver(serial, move |p| {
+            set_media(&p, info, 0.0);
+            p.set_kind(Kind::Audio.index());
+            let length = if duration > 0.0 { format!(" · {}", video::clock(duration.round())) } else { String::new() };
+            p.set_kind_text(format!("Audio{length}").into());
+            p.set_can_play(true);
+            show_pixels(&p, cover);
+            play();
+        });
+    };
+    let start = (duration * 0.1).min(1.0);
     let stop = AtomicBool::new(false);
     let mut poster = None;
-    let r = video::Request { start, size, fps, frames: Some(1), paced: false };
+    let (size, fps) = frames_of(shape);
+    let r = video::Request { start, size, fps, frames: Some(1), paced: false, gate: None };
     let _ = video::stream(tools, path, r, &stop, |px, _| {
         poster = Some(px);
         false
     });
-    let duration = info.duration;
     deliver(serial, move |p| {
-        with(|s| {
-            s.video = Some(Video {
-                info,
-                size,
-                fps,
-                pos: start,
-                playing: false,
-                resume_after_scrub: false,
-                seek_serial: 0,
-                stop: Arc::new(AtomicBool::new(true)),
-                scrubbing: Arc::new(AtomicBool::new(false)),
-            });
-        });
-        let secs = duration.round() as u64;
-        p.set_kind_text(format!("Video · {} × {} · {}", info.width, info.height, video::clock(secs as f64)).into());
+        set_media(&p, info, start);
+        p.set_kind(Kind::Video.index());
+        p.set_kind_text(format!("Video · {} × {} · {}", shape.width, shape.height, video::clock(duration.round())).into());
         p.set_can_play(duration > 0.0);
-        p.set_position(if duration > 0.0 { (start / duration) as f32 } else { 0.0 });
-        p.set_time_text(format!("{} / {}", video::clock(start), video::clock(duration)).into());
         let none = poster.is_none();
         show_pixels(&p, poster);
         if none {
@@ -435,73 +492,182 @@ fn load_video(serial: u64, path: &Path) {
     });
 }
 
+/// Size and rate of the frames a picture is shown with.
+fn frames_of(p: video::Picture) -> ((u32, u32), f64) {
+    (video::out_size(p.width, p.height, VIDEO_SIDE), p.fps.min(video::MAX_FPS))
+}
+
+fn set_media(p: &PreviewState, info: video::Info, pos: f64) {
+    with(|s| {
+        s.media = Some(Media {
+            info,
+            pos,
+            playing: false,
+            resume_after_scrub: false,
+            seek_serial: 0,
+            stop: Arc::new(AtomicBool::new(true)),
+            scrubbing: Arc::new(AtomicBool::new(false)),
+        });
+    });
+    p.set_has_sound(info.sound);
+    show_time(p, pos, info.duration);
+}
+
+/// The seek bar and the "0:05 / 1:20" next to it.
+fn show_time(p: &PreviewState, at: f64, duration: f64) {
+    if duration > 0.0 {
+        let at = at.clamp(0.0, duration);
+        p.set_position((at / duration) as f32);
+        p.set_time_text(format!("{} / {}", video::clock(at), video::clock(duration)).into());
+    } else {
+        p.set_position(0.0);
+        p.set_time_text(video::clock(at).into());
+    }
+}
+
+/// Playback that `stop` belongs to is at `at` seconds.
+fn on_played(p: &PreviewState, stop: &AtomicBool, at: f64) {
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let duration = with(|s| {
+        s.media.as_mut().map_or(0.0, |m| {
+            m.pos = at;
+            m.info.duration
+        })
+    });
+    show_time(p, at, duration);
+}
+
+/// Playback that `stop` belongs to came to the end of the file.
+fn on_ended(p: &PreviewState, stop: &AtomicBool) {
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    let (at, duration) = with(|s| {
+        s.media.as_mut().map_or((0.0, 0.0), |m| {
+            m.playing = false;
+            m.pos = m.info.duration;
+            (m.pos, m.info.duration)
+        })
+    });
+    p.set_playing(false);
+    show_time(p, at, duration);
+}
+
 fn play() {
     let Some(path) = current() else { return };
     let Some(tools) = video::tools() else { return };
     let started = with(|s| {
         let serial = s.serial;
-        let v = s.video.as_mut()?;
-        v.stop.store(true, Ordering::Relaxed);
-        if v.pos >= v.info.duration - 0.05 {
-            v.pos = 0.0;
+        let m = s.media.as_mut()?;
+        m.stop.store(true, Ordering::Relaxed);
+        if m.info.duration > 0.0 && m.pos >= m.info.duration - 0.05 {
+            m.pos = 0.0;
         }
-        v.stop = Arc::new(AtomicBool::new(false));
-        v.playing = true;
-        v.resume_after_scrub = false;
-        v.seek_serial += 1;
-        Some((serial, v.stop.clone(), video::Request { start: v.pos, size: v.size, fps: v.fps, frames: None, paced: true }, v.info.duration))
+        m.stop = Arc::new(AtomicBool::new(false));
+        m.playing = true;
+        m.resume_after_scrub = false;
+        m.seek_serial += 1;
+        Some((serial, m.stop.clone(), m.pos, m.info))
     });
-    let Some((serial, stop, req, duration)) = started else { return };
+    let Some((serial, stop, start, info)) = started else { return };
     with_ui(|_, p| p.set_playing(true));
-    let path2 = path.clone();
-    let _ = std::thread::Builder::new().name("preview-play".into()).spawn(move || {
+    let sides = u32::from(info.sound) + u32::from(info.picture.is_some());
+    let gate = Arc::new(audio::Gate::new(sides));
+    // Picture and sound can differ in length: the file ends with the longer one.
+    let playing = Arc::new(AtomicU32::new(sides));
+    if info.sound {
+        let (path, stop, gate, playing) = (path.clone(), stop.clone(), gate.clone(), playing.clone());
+        read_on_thread("preview-sound", move || {
+            let result = audio::play(tools, &path, start, &stop, Some(&gate), |t| {
+                // While there are frames, they tell the time.
+                if playing.load(Ordering::Acquire) == 1 {
+                    let stop = stop.clone();
+                    deliver(serial, move |p| on_played(&p, &stop, t));
+                }
+            });
+            gate.open();
+            let last = playing.fetch_sub(1, Ordering::AcqRel) == 1;
+            deliver(serial, move |p| {
+                if let Err(e) = &result
+                    && !stop.load(Ordering::Relaxed)
+                {
+                    p.set_note(format!("The sound could not be played: {e}.").into());
+                }
+                if last {
+                    on_ended(&p, &stop);
+                }
+            });
+        });
+    }
+    let Some(shape) = info.picture else { return };
+    read_on_thread("preview-play", move || {
+        let (size, fps) = frames_of(shape);
+        let r = video::Request { start, size, fps, frames: None, paced: true, gate: Some(&gate) };
         // One frame on its way to the window at a time; frames that would queue are dropped.
         let in_flight = Arc::new(AtomicBool::new(false));
-        let _ = video::stream(tools, &path2, req, &stop, |px, t| {
+        let _ = video::stream(tools, &path, r, &stop, |px, t| {
             if in_flight.swap(true, Ordering::AcqRel) {
                 return true;
             }
-            let (flag, stop2) = (in_flight.clone(), stop.clone());
+            let (flag, stop) = (in_flight.clone(), stop.clone());
             deliver(serial, move |p| {
                 flag.store(false, Ordering::Release);
-                if stop2.load(Ordering::Relaxed) {
-                    return;
+                if !stop.load(Ordering::Relaxed) {
+                    p.set_picture(Image::from_rgba8(px));
+                    p.set_has_picture(true);
+                    on_played(&p, &stop, t);
                 }
-                with(|s| {
-                    if let Some(v) = s.video.as_mut() {
-                        v.pos = t;
-                    }
-                });
-                p.set_picture(Image::from_rgba8(px));
-                p.set_has_picture(true);
-                p.set_position(if duration > 0.0 { (t / duration).clamp(0.0, 1.0) as f32 } else { 0.0 });
-                p.set_time_text(format!("{} / {}", video::clock(t), video::clock(duration)).into());
             });
             true
         });
-        let ended = stop.clone();
-        deliver(serial, move |p| {
-            if ended.load(Ordering::Relaxed) {
-                return;
-            }
-            with(|s| {
-                if let Some(v) = s.video.as_mut() {
-                    v.playing = false;
-                    v.pos = v.info.duration;
-                }
-            });
-            p.set_playing(false);
-            p.set_position(1.0);
-        });
+        gate.open();
+        if playing.fetch_sub(1, Ordering::AcqRel) == 1 {
+            deliver(serial, move |p| on_ended(&p, &stop));
+        }
     });
+}
+
+/// Threads that may hold the file on show open.
+static READERS: AtomicUsize = AtomicUsize::new(0);
+
+struct Reading;
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Runs `f`, which reads the file on show, on a thread. Returns whether it started.
+fn read_on_thread(name: &str, f: impl FnOnce() + Send + 'static) -> bool {
+    READERS.fetch_add(1, Ordering::AcqRel);
+    let reading = Reading;
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _reading = reading;
+        f();
+    });
+    spawned.is_ok()
+}
+
+/// Lets go of the file on show, so it can be moved or deleted.
+pub fn release_file() {
+    pause();
+    #[cfg(windows)]
+    pdf::clear();
+    let until = Instant::now() + Duration::from_millis(700);
+    while READERS.load(Ordering::Acquire) > 0 && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn pause() {
     with(|s| {
-        if let Some(v) = s.video.as_mut() {
-            v.stop.store(true, Ordering::Relaxed);
-            v.playing = false;
-            v.resume_after_scrub = false;
+        if let Some(m) = s.media.as_mut() {
+            m.stop.store(true, Ordering::Relaxed);
+            m.playing = false;
+            m.resume_after_scrub = false;
         }
     });
     with_ui(|_, p| p.set_playing(false));
@@ -540,7 +706,7 @@ fn plan_seek(
     }
 }
 
-/// Moves to `fraction` of the video. `done`: the seek bar was let go (playback resumes if it
+/// Moves to `fraction` of the video or audio. `done`: the seek bar was let go (playback resumes if it
 /// was playing before the drag); otherwise it is being dragged and one frame is shown when the
 /// decoder is free.
 fn seek(fraction: f64, done: bool) {
@@ -548,19 +714,18 @@ fn seek(fraction: f64, done: bool) {
     let Some(tools) = video::tools() else { return };
     let job = with(|s| {
         let serial = s.serial;
-        let v = s.video.as_mut()?;
-        v.pos = (fraction.clamp(0.0, 1.0) * v.info.duration).max(0.0);
-        if !done && v.playing {
-            v.stop.store(true, Ordering::Relaxed);
+        let m = s.media.as_mut()?;
+        m.pos = (fraction.clamp(0.0, 1.0) * m.info.duration).max(0.0);
+        if !done && m.playing {
+            m.stop.store(true, Ordering::Relaxed);
         }
-        let action = plan_seek(&mut v.seek_serial, &mut v.playing, &mut v.resume_after_scrub, &v.scrubbing, done);
-        Some((serial, action, v.pos, v.info.duration, v.size, v.fps, v.scrubbing.clone()))
+        let action = plan_seek(&mut m.seek_serial, &mut m.playing, &mut m.resume_after_scrub, &m.scrubbing, done);
+        Some((serial, action, m.pos, m.info, m.scrubbing.clone()))
     });
-    let Some((serial, action, pos, duration, size, fps, scrubbing)) = job else { return };
+    let Some((serial, action, pos, info, scrubbing)) = job else { return };
     with_ui(|_, p| {
         p.set_playing(false);
-        p.set_position(fraction.clamp(0.0, 1.0) as f32);
-        p.set_time_text(format!("{} / {}", video::clock(pos), video::clock(duration)).into());
+        show_time(&p, pos, info.duration);
     });
     let seek_serial = match action {
         SeekAction::Resume => {
@@ -570,10 +735,15 @@ fn seek(fraction: f64, done: bool) {
         SeekAction::Coalesced => return,
         SeekAction::Decode(n) => n,
     };
-    let _ = std::thread::Builder::new().name("preview-seek".into()).spawn(move || {
+    let Some(shape) = info.picture else {
+        scrubbing.store(false, Ordering::Release);
+        return;
+    };
+    read_on_thread("preview-seek", move || {
+        let (size, fps) = frames_of(shape);
         let stop = AtomicBool::new(false);
         let mut frame = None;
-        let r = video::Request { start: pos, size, fps, frames: Some(1), paced: false };
+        let r = video::Request { start: pos, size, fps, frames: Some(1), paced: false, gate: None };
         let _ = video::stream(tools, &path, r, &stop, |px, _| {
             frame = Some(px);
             false
@@ -581,7 +751,7 @@ fn seek(fraction: f64, done: bool) {
         scrubbing.store(false, Ordering::Release);
         if let Some(px) = frame {
             deliver(serial, move |p| {
-                let fresh = with(|s| s.video.as_ref().is_some_and(|v| v.seek_serial == seek_serial && !v.playing));
+                let fresh = with(|s| s.media.as_ref().is_some_and(|m| m.seek_serial == seek_serial && !m.playing));
                 if fresh {
                     p.set_picture(Image::from_rgba8(px));
                     p.set_has_picture(true);
@@ -602,9 +772,10 @@ mod tests {
         assert_eq!(kind_of(Path::new("book.pdf")), Kind::Pdf);
         assert_eq!(kind_of(Path::new("clip.mkv")), Kind::Video);
         assert_eq!(kind_of(Path::new("old.avi")), Kind::Video);
+        assert_eq!(kind_of(Path::new("Song.MP3")), Kind::Audio);
         assert_eq!(kind_of(Path::new("setup.exe")), Kind::Other);
         assert_eq!(kind_of(Path::new("README")), Kind::Other);
-        assert_eq!([Kind::Other, Kind::Picture, Kind::Pdf, Kind::Video].map(Kind::index), [0, 1, 2, 3]);
+        assert_eq!([Kind::Other, Kind::Picture, Kind::Pdf, Kind::Video, Kind::Audio].map(Kind::index), [0, 1, 2, 3, 4]);
     }
 
     #[test]

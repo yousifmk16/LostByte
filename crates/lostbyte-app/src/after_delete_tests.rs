@@ -282,3 +282,26 @@ fn what_could_not_be_deleted_stays() {
     assert_eq!(s.selected(TREE), ["one"], "still there, still selected");
     assert!(s.rows().contains(&("one/one 39.bin".into(), false)));
 }
+
+#[test]
+fn the_preview_goes_through_the_files_of_the_folder() {
+    let s = Scanned::open();
+    s.toggle("three");
+    s.toggle("one");
+    crate::preview::connect(&s.page.ui);
+    let p = s.page.ui.global::<crate::PreviewState>();
+    let key = |rel: &str| {
+        let a = s.app.borrow();
+        let tree = a.tree.clone().unwrap();
+        a.model.ids().into_iter().find(|&id| s.rel(&tree.path_buf(id)) == rel).map(u64::from).unwrap()
+    };
+    lists::select_only(TREE, key("one/one 01.bin"));
+    lists::preview(TREE);
+    assert_eq!((p.get_name().as_str(), p.get_counter().as_str()), ("one 01.bin", "2 of 40"));
+    p.invoke_step(1);
+    assert_eq!(p.get_name(), "one 02.bin");
+    p.invoke_close();
+    lists::select_only(TREE, key("three/other.log"));
+    lists::preview(TREE);
+    assert_eq!((p.get_name().as_str(), p.get_counter().as_str()), ("other.log", ""), "folders next to it are left out");
+}
