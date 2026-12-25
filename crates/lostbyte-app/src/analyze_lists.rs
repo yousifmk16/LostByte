@@ -76,7 +76,7 @@ fn analyze_extras(items: &[Item], root: Option<u64>) -> Vec<Extra> {
         out.push(Extra {
             id: "erase",
             label: "Delete permanently…".into(),
-            detail: "Skips the Recycle Bin · cannot be undone".into(),
+            detail: "Not to the bin · cannot be undone".into(),
             danger: true,
         });
     }

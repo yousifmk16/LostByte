@@ -1001,7 +1001,7 @@ export component AppWindow inherits Window {
     file-menu := PopupWindow {
         x: max(8px, min(ListSel.menu-x, root.width - self.width - 8px));
         y: max(8px, min(ListSel.menu-y, root.height - self.height - 8px));
-        width: 340px;
+        width: ListSel.menu-width;
         height: menu-body.preferred-height;
         close-policy: close-on-click-outside;
         PopBody {
@@ -1011,6 +1011,11 @@ export component AppWindow inherits Window {
                 chosen(id) => {
                     file-menu.close();
                     ListSel.menu-chosen(id);
+                }
+                key(name, ctrl, shift) => {
+                    file-menu.close();
+                    ListSel.menu-closed();
+                    if (name != "esc") { ListSel.key(ListSel.menu-list, name, ctrl, shift); }
                 }
             }
         }
@@ -1861,7 +1866,7 @@ export component AppWindow inherits Window {
                                 spacing: 4px;
                                 HorizontalLayout {
                                     height: 28px;
-                                    CardTitle { title: "Biggest files"; note: root.biggest.length > 0 ? "click to find · right-click for more" : ""; }
+                                    CardTitle { title: "Biggest files"; note: root.biggest.length > 0 ? "click for more" : ""; }
                                 }
                                 if root.scanning && root.biggest.length == 0: VerticalLayout {
                                     spacing: 16px;

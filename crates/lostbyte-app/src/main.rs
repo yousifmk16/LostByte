@@ -818,7 +818,6 @@ fn connect(ui: &AppWindow, app: &Shared) {
     });
 }
 
-/// Runs the search box's query over the scan and shows the best matches.
 /// Result `i` was clicked, or Enter pressed on it (`enter`): runs the typed command on it (Enter:
 /// on all it found, when it is for all), or shows it when there is none.
 fn choose_found(ui: &AppWindow, app: &Shared, i: i32, enter: bool) {
@@ -834,6 +833,8 @@ fn choose_found(ui: &AppWindow, app: &Shared, i: i32, enter: bool) {
     Timer::single_shot(Duration::ZERO, move || lists::run_command(command.verb.action(), &items));
 }
 
+/// Runs the search box's query over the scan and shows the best matches, or what a typed command
+/// would act on.
 fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     let (tree, show) = {
         let a = app.borrow();

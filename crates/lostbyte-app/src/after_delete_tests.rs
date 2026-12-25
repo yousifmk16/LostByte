@@ -192,16 +192,9 @@ fn the_list_has_the_keyboard_again_after_the_dialog() {
 #[test]
 fn the_arrow_keys_go_on_from_a_search_result() {
     let s = Scanned::open();
-    let found = {
-        let a = s.app.borrow();
-        let tree = a.tree.clone().unwrap();
-        crate::finder::search(&tree, "one 05", 10, false)
-    };
-    let tree = s.app.borrow().tree.clone().unwrap();
-    s.app.borrow_mut().found = found.clone();
-    crate::show_found(&s.page.ui, &s.app, &tree, &found);
     s.page.ui.invoke_open_search();
-    s.page.wait(300);
+    s.page.ui.invoke_search_edited("one 05".into());
+    s.page.wait(500);
     for k in [Key::Return, Key::DownArrow] {
         s.page.hold(k);
         s.page.let_go(k);
@@ -327,7 +320,22 @@ fn a_click_on_a_file_opens_its_menu_and_a_double_click_does_not() {
         assert!(ids.iter().any(|i| i == id), "{id} in {ids:?}");
     }
     assert!(!ids.iter().any(|i| i == "shrink-list"), "a log cannot be shrunk");
-    lists::close_scan_menu(&s.page.ui);
+    // A press beside the menu closes it and still reaches the list; one on the file itself does
+    // not open it again.
+    let at = |x: f32, y: f32| {
+        sel.set_menu_x(500.0);
+        sel.set_menu_y(100.0);
+        lists::pointer_pressed(x, y);
+    };
+    at(520.0, 120.0);
+    assert!(lists::menu_is_open(), "a press on the menu");
+    at(300.0, 120.0);
+    assert!(!lists::menu_is_open());
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    sel.invoke_clicked(TREE, file, false, false);
+    s.page.wait(600);
+    assert!(!lists::menu_is_open());
+    at(300.0, 120.0);
 
     std::thread::sleep(std::time::Duration::from_millis(520));
     sel.invoke_clicked(TREE, file, false, false);

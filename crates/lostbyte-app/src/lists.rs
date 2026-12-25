@@ -110,7 +110,12 @@ struct Lists {
     /// Opens the menu a moment after a click, unless a second click makes it a double-click.
     click_menu: Option<slint::Timer>,
     last_click: Option<(i32, u64, std::time::Instant)>,
+    /// The file whose menu the mouse button now down closed: its click does not open it again.
+    menu_shut: Option<(i32, u64)>,
 }
+
+/// Least distance of the menu to the edges of the window, as in app.slint.
+const MENU_EDGE: f32 = 8.0;
 
 /// Windows' usual time between the two clicks of a double-click.
 const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
@@ -302,6 +307,10 @@ pub fn connect(ui: &AppWindow) {
     s.on_key(key);
     s.on_page(page);
     s.on_menu(|id, row, x, y| open_menu(id, row.max(0) as usize, x, y));
+    s.on_menu_closed(|| {
+        cancel_menu_estimate();
+        with(|l| l.menu = None);
+    });
     s.on_menu_chosen(|what| {
         let Some((id, items)) = with(|l| {
             if let Some(c) = l.menu_cancel.take() {
@@ -329,6 +338,9 @@ fn click_menu(id: i32, row: usize, l: &dyn FileList) {
     if before.is_some_and(|(list, key, at)| (list, key) == (id, item.key) && now - at < DOUBLE_CLICK) {
         return;
     }
+    if with(|s| s.menu_shut.take()) == Some((id, item.key)) {
+        return;
+    }
     let timer = slint::Timer::default();
     timer.start(slint::TimerMode::SingleShot, MENU_AFTER, move || {
         let Some(ui) = ui() else { return };
@@ -351,6 +363,26 @@ pub fn pointer_moved(y: f32) {
     if s.get_drag_list() >= 0 {
         s.set_drag_y(y);
     }
+}
+
+/// A mouse button went down at `x`, `y` in the window, before Slint sees it. Slint would use up
+/// a click beside the open menu to close it, and every click on a file opens one: it closes here,
+/// so that the click still reaches the row under it.
+pub fn pointer_pressed(x: f32, y: f32) {
+    with(|l| l.menu_shut = None);
+    let Some(ui) = ui() else { return };
+    let Some((list, only)) = with(|l| l.menu.as_ref().map(|(id, items)| (*id, (items.len() == 1).then(|| items[0].key)))) else { return };
+    let s = ui.global::<ListSel>();
+    let window = ui.window().size().to_logical(ui.window().scale_factor());
+    let (w, h) = (s.get_menu_width(), s.get_menu_height());
+    let left = s.get_menu_x().min(window.width - w - MENU_EDGE).max(MENU_EDGE);
+    let top = s.get_menu_y().min(window.height - h - MENU_EDGE).max(MENU_EDGE);
+    let inside = (left..left + w).contains(&x) && (top..top + h).contains(&y);
+    if inside || !matches!(list, TREE | BIGGEST) {
+        return;
+    }
+    close_scan_menu(&ui);
+    with(|l| l.menu_shut = only.map(|key| (list, key)));
 }
 
 /// The left button came up, or the window lost the pointer: ends a drag.
@@ -626,6 +658,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
     let s = ui.global::<ListSel>();
     s.set_menu_title(title.into());
     s.set_menu_items(ModelRc::new(VecModel::from(lines)));
+    s.set_menu_list(id);
     s.set_menu_x(x);
     s.set_menu_y(y);
     ui.invoke_show_file_menu();

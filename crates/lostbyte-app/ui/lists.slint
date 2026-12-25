@@ -70,6 +70,28 @@ export global ListSel {
     in property <length> menu-x;
     in property <length> menu-y;
     callback menu-chosen(string);
+    callback menu-closed();
+    // Size of the open menu.
+    out property <length> menu-width: 340px;
+    in-out property <length> menu-height;
+    // The list the menu is for.
+    in property <int> menu-list;
+
+    // Name of the key for `key`; empty for keys lists do not use.
+    public pure function key-name(t: string) -> string {
+        if (t == Key.UpArrow) { return "up"; }
+        if (t == Key.DownArrow) { return "down"; }
+        if (t == Key.LeftArrow) { return "left"; }
+        if (t == Key.RightArrow) { return "right"; }
+        if (t == Key.Home) { return "home"; }
+        if (t == Key.End) { return "end"; }
+        if (t == Key.Escape) { return "esc"; }
+        if (t == Key.Return) { return "enter"; }
+        if (t == Key.Delete) { return "delete"; }
+        if (t == " ") { return "space"; }
+        if (t == "a" || t == "A") { return "a"; }
+        return "";
+    }
 }
 
 // Background of a list row: hover, and the selection in the accent colors.
@@ -232,26 +254,12 @@ export component ListKeys inherits FocusScope {
     focus-gained(_) => { ListSel.keys-list = root.list; }
     width: 0px;
     height: 0px;
-    function name(t: string) -> string {
-        if (t == Key.UpArrow) { return "up"; }
-        if (t == Key.DownArrow) { return "down"; }
-        if (t == Key.LeftArrow) { return "left"; }
-        if (t == Key.RightArrow) { return "right"; }
-        if (t == Key.Home) { return "home"; }
-        if (t == Key.End) { return "end"; }
-        if (t == Key.Escape) { return "esc"; }
-        if (t == Key.Return) { return "enter"; }
-        if (t == Key.Delete) { return "delete"; }
-        if (t == " ") { return "space"; }
-        if (t == "a" || t == "A") { return "a"; }
-        return "";
-    }
     key-pressed(e) => {
         if (e.text == Key.PageUp || e.text == Key.PageDown) {
             ListSel.page(root.list, e.text == Key.PageDown, e.modifiers.shift, root.view-height, root.row-height);
             return accept;
         }
-        if (ListSel.key(root.list, root.name(e.text), e.modifiers.control, e.modifiers.shift)) {
+        if (ListSel.key(root.list, ListSel.key-name(e.text), e.modifiers.control, e.modifiers.shift)) {
             return accept;
         }
         reject
@@ -308,8 +316,23 @@ component MenuRow inherits Rectangle {
 // Body of the right-click menu (the PopupWindow lives in AppWindow).
 export component FileMenuBody inherits VerticalLayout {
     callback chosen(string);
+    // A key for the list was pressed: its name, Ctrl, Shift.
+    callback key(string, bool, bool);
     padding: 6px;
     spacing: 0px;
+    changed height => { ListSel.menu-height = self.height; }
+    init => { ListSel.menu-height = self.height; }
+    // A click opens this menu too, so the keys must go on working as they do on the list.
+    FocusScope {
+        height: 0px;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            let name = ListSel.key-name(e.text);
+            if (name == "") { return reject; }
+            root.key(name, e.modifiers.control, e.modifiers.shift);
+            accept
+        }
+    }
     if ListSel.menu-title != "": HorizontalLayout {
         padding-left: 12px;
         padding-right: 12px;
