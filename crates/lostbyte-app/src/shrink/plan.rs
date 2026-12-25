@@ -134,6 +134,8 @@ pub struct Found {
     pub size: u64,
     /// Game or app origin for videos found inside program/game folders.
     pub origin: Option<SourceOrigin>,
+    /// An earlier shrink made it, and it has not changed since.
+    pub done: bool,
 }
 
 /// Files per group, straight from the tree.
@@ -160,9 +162,16 @@ impl Collected {
             *done += before - group.len();
         }
     }
+
+    /// The same for dropped files, which all stay on the list: marks them, so they start unticked.
+    pub fn mark_already_shrunk(&mut self, shrunk: &HashMap<PathBuf, u64>) {
+        for f in self.groups.iter_mut().flatten() {
+            f.done = shrunk.get(&f.path) == Some(&f.size);
+        }
+    }
 }
 
-/// Size each file was left at by its latest finished shrink.
+/// Size each shrunk file was left at by its latest finished shrink, under the name it has now.
 pub fn shrunk_sizes(entries: &[Entry]) -> HashMap<PathBuf, u64> {
     let mut out = HashMap::new();
     for e in entries {
@@ -171,9 +180,9 @@ pub fn shrunk_sizes(entries: &[Entry]) -> HashMap<PathBuf, u64> {
             SwapState::Swapped | SwapState::OriginalRecycled | SwapState::OriginalDeleted | SwapState::Confirmed
         );
         if kept {
-            out.insert(e.original.clone(), e.size_after);
+            out.insert(e.dest().to_path_buf(), e.size_after);
         } else if e.state == SwapState::Undone {
-            out.remove(&e.original);
+            out.remove(e.dest());
         }
     }
     out
@@ -217,13 +226,15 @@ pub struct Item {
     pub warn_kind: u8,
     /// Tracks manual checkbox toggles so switching presets preserves the user's explicit choice.
     pub user_override: Option<bool>,
+    /// See [`Found::done`].
+    pub done: bool,
 }
 
 impl Item {
     /// `found` with its estimated size, ticked.
     fn new(found: Found, after: u64) -> Item {
         let video = found.origin.map(|o| Box::new(VideoItemData { origin: Some(o), ..Default::default() }));
-        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None }
+        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done }
     }
 
     pub fn saving(&self) -> u64 {
@@ -415,6 +426,7 @@ pub fn collect(tree: &Tree, labels: &Labels, opts: &Options) -> Collected {
                 rel: join_rel(&dir_rel, name),
                 size: node.size,
                 origin,
+                done: false,
             });
         }
     }
@@ -522,7 +534,7 @@ pub fn collect_paths(paths: &[PathBuf], opts: &Options) -> Collected {
         if seen.insert(key) {
             let rel = rel_display(&path, base.as_deref());
             let origin = (kind == Kind::Video).then(|| detect_game_origin_from_path(&path)).flatten();
-            out.groups[kind.index()].push(Found { path, rel, size, origin });
+            out.groups[kind.index()].push(Found { path, rel, size, origin, done: false });
         }
     };
 
@@ -796,7 +808,7 @@ pub fn apply_video_tradeoff(item: &mut Item, page: VideoSettings, min_saving: f6
     item.warn_kind = warn_kind;
     item.selected = item
         .user_override
-        .unwrap_or(!has_origin && !has_warnings && worth_it(item.size, item.after, min_saving));
+        .unwrap_or(!item.done && !has_origin && !has_warnings && worth_it(item.size, item.after, min_saving));
 }
 
 /// Instant ratio for JPEG presets (0 Balanced, 1 Gentle, 2 Smaller, 3 Lossless).
@@ -1052,7 +1064,7 @@ fn finish_group(kind: Kind, mut items: Vec<Item>, unavailable: Option<String>, m
     let before = items.len();
     if explicit {
         for item in &mut items {
-            item.selected = match kind {
+            item.selected = !item.done && match kind {
                 Kind::Video => item.origin().is_none() && item.warnings().is_empty() && item.after < item.size,
                 Kind::Pdf => true,
                 Kind::Jpeg | Kind::Png => item.after < item.size,
@@ -1239,7 +1251,7 @@ mod tests {
     #[test]
     fn pdfs_are_queued_whatever_the_estimate() {
         let mut c = Collected::default();
-        c.groups[Kind::Pdf.index()].push(Found { path: "/d/a.pdf".into(), rel: "a.pdf".into(), size: MB, origin: None });
+        c.groups[Kind::Pdf.index()].push(Found { path: "/d/a.pdf".into(), rel: "a.pdf".into(), size: MB, origin: None, done: false });
         let o = Options { min_saving: 3, ..Options::default() };
         let groups = estimate(c, &Capabilities::default(), &o, page(), false);
         assert_eq!(groups[Kind::Pdf.index()].items.len(), 1);
@@ -1275,6 +1287,7 @@ mod tests {
             video: None,
             warn_kind: 0,
             user_override: None,
+            done: false,
         };
         let mut groups = vec![
             finish_group(
@@ -1325,12 +1338,14 @@ mod tests {
             rel: "x.png".into(),
             size: 100 * KB,
             origin: None,
+            done: false,
         });
         c.groups[Kind::Video.index()].push(Found {
             path: dir.join("v.mp4"),
             rel: "v.mp4".into(),
             size: 100 * MB,
             origin: None,
+            done: false,
         });
         let caps = Capabilities {
             video_unavailable: Some("no ffmpeg".into()),
@@ -1364,6 +1379,7 @@ mod tests {
             video: None,
             warn_kind: 0,
             user_override: None,
+            done: false,
         };
         let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0, false);
         assert_eq!((g.items.len(), g.already_small), (2, 0));
@@ -1413,6 +1429,13 @@ mod tests {
         assert!(c.groups[Kind::Png.index()].is_empty());
         assert_eq!(c.already_done[Kind::Png.index()], 1);
         assert_eq!(c.groups[Kind::Jpeg.index()].len(), 1);
+
+        // One that changed its extension is known by its new name.
+        let mut converted = logged(1, "/data/film.avi", 7, SwapState::Swapped);
+        converted.target = Some("/data/film.mp4".into());
+        assert_eq!(shrunk_sizes(&[converted.clone()]).into_iter().collect::<Vec<_>>(), [(PathBuf::from("/data/film.mp4"), 7)]);
+        converted.state = SwapState::Undone;
+        assert!(shrunk_sizes(&[converted]).is_empty());
 
         let changed = shrunk_sizes(&[logged(1, b.to_str().unwrap(), b_size - 1, SwapState::Swapped)]);
         let mut c = collect(&sample_tree(), &sample_labels(), &Options::default());
@@ -1467,6 +1490,7 @@ mod tests {
                 rel: name.into(),
                 size: 500 * KB,
                 origin: None,
+                done: false,
             });
         }
         let caps = Capabilities {
@@ -1503,12 +1527,14 @@ mod tests {
             rel: "nonexistent_video.mp4".into(),
             size: 100 * MB,
             origin: None,
+            done: false,
         });
         c.groups[Kind::Jpeg.index()].push(Found {
             path: PathBuf::from("nonexistent_photo.jpg"),
             rel: "nonexistent_photo.jpg".into(),
             size: 2 * MB,
             origin: None,
+            done: false,
         });
         let groups = estimate_fast(&c, &Capabilities::default(), &Options::default(), page(), false);
         assert_eq!(groups.len(), 4);
@@ -1580,6 +1606,7 @@ mod tests {
             })),
             warn_kind: 0,
             user_override: None,
+            done: false,
         };
         apply_video_tradeoff(&mut item, VideoSettings { mode: 4, ..page() }, 0.10);
         assert!(!item.selected, "warned video starts unchecked");
@@ -1607,6 +1634,7 @@ mod tests {
             video: Some(Box::new(VideoItemData { kind: VideoKind::Game, ..VideoItemData::default() })),
             warn_kind: 0,
             user_override: None,
+            done: false,
         };
         assert_eq!(item.settings(page()).tuning, Tuning { kind: VideoKind::Game, ..Tuning::default() });
         item.video.as_mut().unwrap().own = OwnSettings { mode: Some(0), lower_fps: Some(true), ..OwnSettings::default() };
@@ -1627,6 +1655,7 @@ mod tests {
             video: None,
             warn_kind: 0,
             user_override: ov,
+            done: false,
         };
         let mut jpeg_g = Group {
             kind: Kind::Jpeg,
