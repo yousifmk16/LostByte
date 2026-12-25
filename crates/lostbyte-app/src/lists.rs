@@ -71,9 +71,9 @@ pub trait FileList {
     fn row_at(&self, y: f32, h: f32) -> i64 {
         (y / h.max(1.0)).floor() as i64
     }
-    /// ← and → in the preview go through every row, not only the selected ones.
-    fn browse_all(&self) -> bool {
-        true
+    /// The rows ← and → in the preview go through when only `row` is selected.
+    fn browse(&self, _row: usize) -> Vec<usize> {
+        (0..self.keys().len()).collect()
     }
     fn can_shrink(&self) -> bool {
         false
@@ -86,6 +86,11 @@ pub trait FileList {
         Vec::new()
     }
     fn run_extra(&self, _id: &str, _items: &[Item]) {}
+    /// Shows files of the scan (the Analyze page): a plain click on a file opens the menu, and
+    /// the menu has more to offer.
+    fn is_scan(&self) -> bool {
+        false
+    }
     /// Delete key: the list's Recycle Bin entry, if it has one.
     fn delete_id(&self) -> Option<&'static str> {
         None
@@ -102,7 +107,20 @@ struct Lists {
     menu: Option<(i32, Vec<Item>)>,
     menu_serial: u64,
     menu_cancel: Option<Arc<AtomicBool>>,
+    /// Opens the menu a moment after a click, unless a second click makes it a double-click.
+    click_menu: Option<slint::Timer>,
+    last_click: Option<(i32, u64, std::time::Instant)>,
+    /// The file whose menu the mouse button now down closed: its click does not open it again.
+    menu_shut: Option<(i32, u64)>,
 }
+
+/// Least distance of the menu to the edges of the window, as in app.slint.
+const MENU_EDGE: f32 = 8.0;
+
+/// Windows' usual time between the two clicks of a double-click.
+const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a click waits for a second one before its menu opens.
+const MENU_AFTER: std::time::Duration = std::time::Duration::from_millis(260);
 
 thread_local! {
     static LISTS_STATE: RefCell<Lists> = RefCell::new(Lists {
@@ -266,10 +284,12 @@ pub fn connect(ui: &AppWindow) {
             && let Some(l) = list(id)
         {
             l.clicked(row);
+            click_menu(id, row, &*l);
         }
     });
     s.on_dragged(|id, from, y, h| {
         cancel_menu_estimate();
+        no_click_menu();
         let Some(to) = list(id).map(|l| l.row_at(y, h)) else { return };
         change(id, |s, keys| s.drag(keys, i64::from(from), to));
     });
@@ -278,6 +298,7 @@ pub fn connect(ui: &AppWindow) {
         RowSpan { top, height }
     });
     s.on_activated(|id, row| {
+        no_click_menu();
         let item = list(id).and_then(|l| l.item(row.max(0) as usize));
         if item.is_some_and(|i| !i.is_dir) {
             preview(id);
@@ -286,6 +307,10 @@ pub fn connect(ui: &AppWindow) {
     s.on_key(key);
     s.on_page(page);
     s.on_menu(|id, row, x, y| open_menu(id, row.max(0) as usize, x, y));
+    s.on_menu_closed(|| {
+        cancel_menu_estimate();
+        with(|l| l.menu = None);
+    });
     s.on_menu_chosen(|what| {
         let Some((id, items)) = with(|l| {
             if let Some(c) = l.menu_cancel.take() {
@@ -299,6 +324,38 @@ pub fn connect(ui: &AppWindow) {
     });
 }
 
+fn no_click_menu() {
+    with(|l| l.click_menu = None);
+}
+
+/// A plain click on a file of the scan: its menu opens beside the pointer. Folders open or close
+/// instead, and a double-click shows the preview.
+fn click_menu(id: i32, row: usize, l: &dyn FileList) {
+    no_click_menu();
+    let Some(item) = l.item(row).filter(|i| l.is_scan() && !i.is_dir) else { return };
+    let now = std::time::Instant::now();
+    let before = with(|s| s.last_click.replace((id, item.key, now)));
+    if before.is_some_and(|(list, key, at)| (list, key) == (id, item.key) && now - at < DOUBLE_CLICK) {
+        return;
+    }
+    if with(|s| s.menu_shut.take()) == Some((id, item.key)) {
+        return;
+    }
+    let timer = slint::Timer::default();
+    timer.start(slint::TimerMode::SingleShot, MENU_AFTER, move || {
+        let Some(ui) = ui() else { return };
+        let busy = ui.global::<crate::PreviewState>().get_open() || ui.global::<crate::TempFilesState>().get_confirm_open() || ui.get_page() != 0;
+        // The rows may have changed since.
+        let same = list(id).and_then(|l| l.item(row)).is_some_and(|i| i.key == item.key && i.path == item.path);
+        // So may the selection, with the keyboard.
+        if !busy && same && selected_count(id) == 1 && is_selected(id, item.key) {
+            let s = ui.global::<ListSel>();
+            open_menu(id, row, s.get_click_x() + 10.0, s.get_click_y() + 6.0);
+        }
+    });
+    with(|s| s.click_menu = Some(timer));
+}
+
 /// The pointer moved to `y` in the window. While rows are being selected by dragging, the list
 /// follows it even after the row the drag started on scrolled away.
 pub fn pointer_moved(y: f32) {
@@ -307,6 +364,26 @@ pub fn pointer_moved(y: f32) {
     if s.get_drag_list() >= 0 {
         s.set_drag_y(y);
     }
+}
+
+/// A mouse button went down at `x`, `y` in the window, before Slint sees it. Slint would use up
+/// a click beside the open menu to close it, and every click on a file opens one: it closes here,
+/// so that the click still reaches the row under it.
+pub fn pointer_pressed(x: f32, y: f32) {
+    with(|l| l.menu_shut = None);
+    let Some(ui) = ui() else { return };
+    let Some((list, only)) = with(|l| l.menu.as_ref().map(|(id, items)| (*id, (items.len() == 1).then(|| items[0].key)))) else { return };
+    let s = ui.global::<ListSel>();
+    let window = ui.window().size().to_logical(ui.window().scale_factor());
+    let (w, h) = (s.get_menu_width(), s.get_menu_height());
+    let left = s.get_menu_x().min(window.width - w - MENU_EDGE).max(MENU_EDGE);
+    let top = s.get_menu_y().min(window.height - h - MENU_EDGE).max(MENU_EDGE);
+    let inside = (left..left + w).contains(&x) && (top..top + h).contains(&y);
+    if inside || !matches!(list, TREE | BIGGEST) {
+        return;
+    }
+    close_scan_menu(&ui);
+    with(|l| l.menu_shut = only.map(|key| (list, key)));
 }
 
 /// The left button came up, or the window lost the pointer: ends a drag.
@@ -376,6 +453,7 @@ fn rows_in_view(l: &dyn FileList, from: usize, last: usize, down: bool, view: f3
 /// Page Up and Page Down: as many rows as the list shows at once.
 fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
     cancel_menu_estimate();
+    no_click_menu();
     let Some(l) = list(id) else { return };
     let at = change(id, |s, keys| {
         let rows = s.focus_index(keys).map_or(1, |from| rows_in_view(&*l, from, keys.len() - 1, down, view, h));
@@ -388,6 +466,7 @@ fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
 
 fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     cancel_menu_estimate();
+    no_click_menu();
     let Some(l) = list(id) else { return false };
     let step = |delta: i64| {
         let at = change(id, |s, keys| s.step(keys, delta, shift)).flatten();
@@ -433,6 +512,7 @@ fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
         }
         "delete" => match l.delete_id() {
             Some(what) => {
+                let what = if shift && l.is_scan() { "erase" } else { what };
                 let items = selection(id);
                 if !items.is_empty() {
                     run(id, what, &items);
@@ -445,15 +525,18 @@ fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     }
 }
 
-/// Opens the preview on the focused row; ← → go through the selection, or the whole list
-/// when only one row is selected and the list allows it.
+/// Opens the preview on the focused row; ← → go through the selection, or through the rows the
+/// list gives when only one is selected.
 pub fn preview(id: i32) {
     let Some(l) = list(id) else { return };
     let keys = l.keys();
     let s = sel_of(id);
     let focus = s.focus_index(&keys);
     let picked = s.indices(&keys);
-    let rows: Vec<usize> = if picked.len() > 1 || !l.browse_all() { picked } else { (0..keys.len()).collect() };
+    let rows: Vec<usize> = match picked.as_slice() {
+        [one] => l.browse(*one),
+        _ => picked,
+    };
     let items: Vec<Item> = l.items(&rows).into_iter().filter(|i| !i.is_dir).collect();
     let at_path = focus.and_then(|r| l.item(r)).map(|i| i.path);
     let at = at_path.and_then(|p| items.iter().position(|i| i.path == p)).unwrap_or(0);
@@ -508,6 +591,15 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         entry("explorer", "Open in Explorer", String::new(), "", true, false),
         entry("copy", if items.len() == 1 { "Copy path" } else { "Copy paths" }, String::new(), "", true, false),
     ];
+    if l.is_scan() {
+        lines.push(entry("name", if items.len() == 1 { "Copy name" } else { "Copy names" }, String::new(), "", true, false));
+        if let [one] = items.as_slice() {
+            lines.push(entry("properties", "Properties", String::new(), "", true, false));
+            if one.is_dir {
+                lines.push(entry("scan", "Scan this folder", String::new(), "", true, false));
+            }
+        }
+    }
     let shrinkable: Vec<(PathBuf, u64, crate::shrink_view::Kind)> = if l.can_shrink() {
         l.shrink_files(&items)
             .into_iter()
@@ -522,8 +614,31 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         let count = kinds.iter().filter(|&&k| m.applies(k)).count();
         lines.push(entry(m.id(), m.label(), mode_detail(*m, count, None), "", true, n == 0));
     }
+    if l.is_scan() {
+        if !menu_modes.is_empty() {
+            let line = entry("shrink-list", "Add to Shrink list", String::new(), "", true, false);
+            let at = lines.len() - menu_modes.len();
+            lines.insert(at, MenuEntry { gap: true, ..line });
+            lines[at + 1].gap = false;
+        }
+        // Videos, pictures and PDFs are packed already: Windows would gain nothing.
+        if items.iter().any(|i| i.is_dir || modes::kind_of(&i.path).is_none()) {
+            lines.push(entry("pack", "Compress with Windows", "Stays in place and opens as before".into(), "", true, menu_modes.is_empty()));
+        }
+        if let [one] = items.as_slice()
+            && !one.is_dir
+            && lostbyte_core::space::size_on_disk(&one.path).is_ok_and(|b| b > 0 && b + 4096 < one.size)
+        {
+            lines.push(entry("unpack", "Undo Windows compression", String::new(), "", true, false));
+        }
+    }
     for (n, e) in l.extras(&items).into_iter().enumerate() {
-        let mut line = entry(e.id, &e.label, e.detail, if Some(e.id) == l.delete_id() { "Del" } else { "" }, true, n == 0);
+        let keys = match e.id {
+            "erase" => "Shift+Del",
+            id if Some(id) == l.delete_id() => "Del",
+            _ => "",
+        };
+        let mut line = entry(e.id, &e.label, e.detail, keys, true, n == 0);
         line.danger = e.danger;
         lines.push(line);
     }
@@ -545,6 +660,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
     let s = ui.global::<ListSel>();
     s.set_menu_title(title.into());
     s.set_menu_items(ModelRc::new(VecModel::from(lines)));
+    s.set_menu_list(id);
     s.set_menu_x(x);
     s.set_menu_y(y);
     ui.invoke_show_file_menu();
@@ -627,8 +743,71 @@ fn status(text: String) {
     }
 }
 
+/// Runs a typed command's action on files of the scan. Deleting always asks first.
+pub fn run_command(what: &str, items: &[Item]) {
+    if items.is_empty() {
+        return;
+    }
+    match what {
+        "preview" => {
+            let files: Vec<PathBuf> = items.iter().filter(|i| !i.is_dir).map(|i| i.path.clone()).collect();
+            if files.is_empty() {
+                status("Only files have a preview.".into());
+            }
+            crate::preview::open(files, 0);
+        }
+        "recycle" => {
+            crate::temp_files_view::ask_anyway(true);
+            run(TREE, what, items);
+            // Nothing was asked when nothing could be deleted.
+            crate::temp_files_view::ask_anyway(false);
+        }
+        // LostByte's own lossless way for the files it knows, Windows' for the rest.
+        "compress-any" => {
+            let own = items.iter().all(|i| !i.is_dir && modes::kind_of(&i.path).is_some_and(|k| Mode::Compress.applies(k)));
+            run(TREE, if own { "compress" } else { "pack" }, items);
+        }
+        _ => run(TREE, what, items),
+    }
+}
+
 fn run(id: i32, what: &str, items: &[Item]) {
     match what {
+        "name" => {
+            let names: Vec<_> = items.iter().map(|i| i.path.file_name().unwrap_or(i.path.as_os_str()).to_string_lossy()).collect();
+            status(match crate::analyze_actions::copy_text(&names.join("\r\n")) {
+                Ok(()) if items.len() == 1 => format!("Copied {}", names[0]),
+                Ok(()) => format!("Copied {} names", format::count(items.len() as u64)),
+                Err(e) => format!("Could not copy: {e}"),
+            });
+        }
+        "properties" => {
+            if let Err(e) = crate::deep_scan::show_properties(&items[0].path) {
+                status(e.to_string());
+            }
+        }
+        "scan" => {
+            if let (Some(ui), Some(folder)) = (ui(), items.iter().find(|i| i.is_dir)) {
+                let path: slint::SharedString = folder.path.display().to_string().into();
+                ui.set_path(path.clone());
+                ui.invoke_scan(path);
+            } else {
+                status("Only a folder can be scanned.".into());
+            }
+        }
+        "shrink-list" => {
+            let files = list(id).map(|l| l.shrink_files(items)).unwrap_or_default();
+            status(match crate::shrink_view::add_to_list(files.into_iter().map(|f| f.0).collect()) {
+                Ok(0) => "Already on the Shrink list.".into(),
+                Ok(n) => format!("Added {} to the Shrink list. Start it on the Shrink page.", plural(n, "file", "files")),
+                Err(e) => e,
+            });
+        }
+        "pack" | "unpack" => {
+            if !crate::temp_files_view::compress_in_place(items.iter().map(|i| i.path.clone()).collect(), what == "unpack") {
+                status("Another operation is still running. Try again when it ends.".into());
+            }
+        }
         "preview" => preview(id),
         "open" => {
             for i in items.iter().take(OPEN_AT_MOST) {

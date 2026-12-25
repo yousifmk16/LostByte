@@ -1,5 +1,5 @@
-// In-app preview of a file from any list: pictures, PDF pages, videos (muted playback with a
-// seek bar), and for everything else the shell thumbnail with name, size and dates.
+// In-app preview of a file from any list: pictures, PDF pages, videos and audio files (with a
+// seek bar; audio plays as soon as it shows), and for everything else the shell thumbnail with name, size and dates.
 // Space, double-click or the right-click menu opens it; Esc closes. Logic in src/preview/.
 
 import { Theme, ThemedButton, Shimmer } from "theme.slint";
@@ -13,7 +13,7 @@ export global PreviewState {
     in property <string> detail;
     // "Video · 1920 × 1080 · 2 min 10 s"
     in property <string> kind-text;
-    // 0 other, 1 picture, 2 PDF, 3 video
+    // 0 other, 1 picture, 2 PDF, 3 video, 4 audio
     in property <int> kind;
     in property <image> picture;
     in property <bool> has-picture;
@@ -24,6 +24,9 @@ export global PreviewState {
     in property <int> pages;
     in property <bool> can-play;
     in property <bool> playing;
+    in property <bool> has-sound;
+    // Shrink button: 0 not for this file, 1 adds it to the Shrink list, 2 it is on the list.
+    in property <int> shrink-state;
     in property <float> position;
     in property <string> time-text;
     // "2 of 5" when several files are picked; empty for one.
@@ -32,7 +35,9 @@ export global PreviewState {
     callback close();
     callback open-file();
     callback open-folder();
-    callback delete-file();
+    // For good (true), or to the Recycle Bin.
+    callback delete-file(bool);
+    callback shrink-file();
     callback page-step(int);
     callback play-toggle();
     callback seek(float);
@@ -126,8 +131,9 @@ export component PreviewOverlay inherits Rectangle {
                 if (PreviewState.can-play) { PreviewState.play-toggle(); } else { PreviewState.close(); }
                 return accept;
             }
-            if (e.text == Key.Delete) { PreviewState.delete-file(); return accept; }
+            if (e.text == Key.Delete) { PreviewState.delete-file(e.modifiers.shift); return accept; }
             if (e.text == Key.Return) { PreviewState.open-file(); return accept; }
+            if ((e.text == "s" || e.text == "S") && PreviewState.shrink-state == 1) { PreviewState.shrink-file(); return accept; }
             reject
         }
         card := Rectangle {
@@ -168,24 +174,38 @@ export component PreviewOverlay inherits Rectangle {
                             overflow: elide;
                         }
                     }
-                    if PreviewState.counter != "": HorizontalLayout {
-                        spacing: 2px;
+                    if PreviewState.counter != "": VerticalLayout {
                         alignment: center;
-                        IconButton {
-                            commands: "M15 6 L9 12 L15 18";
-                            label: "Previous file";
-                            clicked => { PreviewState.step(-1); }
+                        HorizontalLayout {
+                            spacing: 2px;
+                            alignment: center;
+                            IconButton {
+                                commands: "M15 6 L9 12 L15 18";
+                                label: "Previous file";
+                                clicked => { PreviewState.step(-1); }
+                            }
+                            Text {
+                                text: PreviewState.counter;
+                                vertical-alignment: center;
+                                color: Theme.text-muted;
+                                font-size: Theme.font-small + 1px;
+                            }
+                            IconButton {
+                                commands: "M9 6 L15 12 L9 18";
+                                label: "Next file";
+                                clicked => { PreviewState.step(1); }
+                            }
                         }
-                        Text {
-                            text: PreviewState.counter;
-                            vertical-alignment: center;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-small + 1px;
-                        }
-                        IconButton {
-                            commands: "M9 6 L15 12 L9 18";
-                            label: "Next file";
-                            clicked => { PreviewState.step(1); }
+                    }
+                    if PreviewState.shrink-state != 0: VerticalLayout {
+                        alignment: center;
+                        ThemedButton {
+                            width: self.min-width;
+                            height: 32px;
+                            text: PreviewState.shrink-state == 2 ? "On Shrink list" : "Add to Shrink";
+                            accessible-name: PreviewState.shrink-state == 2 ? "This file is on the Shrink list" : "Add to the Shrink list";
+                            enabled: PreviewState.shrink-state == 1;
+                            clicked => { PreviewState.shrink-file(); }
                         }
                     }
                     VerticalLayout {
@@ -214,7 +234,7 @@ export component PreviewOverlay inherits Rectangle {
                             height: 32px;
                             text: "Delete";
                             accessible-name: "Move to Recycle Bin";
-                            clicked => { PreviewState.delete-file(); }
+                            clicked => { PreviewState.delete-file(false); }
                         }
                     }
                     VerticalLayout {
@@ -234,10 +254,12 @@ export component PreviewOverlay inherits Rectangle {
                     border-color: Theme.line;
                     clip: true;
                     if PreviewState.has-picture: Image {
-                        x: 12px;
-                        y: 12px;
-                        width: parent.width - 24px;
-                        height: parent.height - 24px;
+                        // Covers and file icons are small: an audio file's keeps its size.
+                        property <length> side: min(256px, min(parent.width, parent.height) - 24px);
+                        width: PreviewState.kind == 4 ? self.side : parent.width - 24px;
+                        height: PreviewState.kind == 4 ? self.side : parent.height - 24px;
+                        x: (parent.width - self.width) / 2;
+                        y: (parent.height - self.height) / 2;
                         source: PreviewState.picture;
                         image-fit: contain;
                         // Small icons and thumbnails stay sharp instead of being blown up.
@@ -313,7 +335,7 @@ export component PreviewOverlay inherits Rectangle {
                         color: Theme.text-muted;
                         font-size: Theme.font-small + 1px;
                     }
-                    Text {
+                    if !PreviewState.has-sound: Text {
                         text: "No sound";
                         vertical-alignment: center;
                         color: Theme.text-faint;

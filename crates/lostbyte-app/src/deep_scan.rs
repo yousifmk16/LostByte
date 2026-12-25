@@ -181,6 +181,22 @@ pub fn shell_open(file: &str, _args: &str) -> std::io::Result<()> {
     Err(std::io::Error::other(format!("opening {file} is only supported on Windows")))
 }
 
+/// Opens Windows' Properties window of a file or folder.
+#[cfg(windows)]
+pub fn show_properties(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated; no owner window and no page name are given.
+    let shown = unsafe { SHObjectProperties(std::ptr::null_mut(), SHOP_FILEPATH as u32, wide.as_ptr(), std::ptr::null()) };
+    if shown != 0 { Ok(()) } else { Err(std::io::Error::other(format!("Windows could not show the properties of {}", path.display()))) }
+}
+
+#[cfg(not(windows))]
+pub fn show_properties(_path: &std::path::Path) -> std::io::Result<()> {
+    Err(std::io::Error::other("properties are only supported on Windows"))
+}
+
 /// Starts a program's own uninstaller.
 pub fn run_uninstaller(cmd: &str) -> std::io::Result<()> {
     let (file, args) = split_command(cmd);

@@ -696,7 +696,8 @@ fn merge_selection_state(old: &[Group], refined: &mut [Group]) {
         }
         for item in &mut new_g.items {
             let Some(old) = changed.get(item.path.as_path()) else { continue };
-            if same_files {
+            // A tick from before the file was shrunk does not ask to shrink it again.
+            if same_files && old.done == item.done {
                 item.selected = old.user_override.unwrap_or(item.selected);
                 item.user_override = old.user_override;
             }
@@ -874,6 +875,40 @@ fn add_dropped_paths(ui: &AppWindow, incoming: Vec<PathBuf>) {
     build_dropped_plan(ui, Some(previous));
 }
 
+/// Whether LostByte can shrink the file at `path`, by its name and place.
+pub fn can_shrink(path: &Path) -> bool {
+    modes::kind_of(path).is_some() && !lostbyte_shrink::is_protected_path(path)
+}
+
+/// Whether `path` was put on the page's list, itself or with its folder.
+pub fn is_listed(path: &Path) -> bool {
+    let wanted = norm_path(path);
+    with_ctl(|c| c.dropped.iter().any(|d| wanted.starts_with(norm_path(d))))
+}
+
+/// Puts files on the page's list, like dropping them there. Returns how many are new on it, or
+/// why nothing was added.
+pub fn add_to_list(files: Vec<PathBuf>) -> Result<usize, String> {
+    let mut fresh: Vec<PathBuf> = files.into_iter().filter(|p| can_shrink(p)).collect();
+    if fresh.is_empty() {
+        return Err("LostByte can shrink videos, JPEG and PNG pictures, and PDFs only.".into());
+    }
+    if with_ctl(|c| c.running()) {
+        return Err("A shrink run is going. Add files when it ends.".into());
+    }
+    fresh.retain(|p| !is_listed(p));
+    if fresh.is_empty() {
+        return Ok(0);
+    }
+    // The list leaves some files out, such as those in excluded folders.
+    let n = plan::collect_paths(&fresh, &options::current()).total_files();
+    if n == 0 {
+        return Err("The Shrink list leaves this out: it is in an excluded folder, or too small.".into());
+    }
+    with_ui(|ui| add_dropped_paths(&ui, fresh));
+    Ok(n)
+}
+
 fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
     let (generation, paths, label) = with_ctl(|c| {
         c.generation += 1;
@@ -892,7 +927,10 @@ fn build_dropped_plan(ui: &AppWindow, revert_on_empty: Option<Vec<PathBuf>>) {
     std::thread::Builder::new()
         .name("shrink-plan".into())
         .spawn(move || {
-            let collected = plan::collect_paths(&paths, &opts);
+            let mut collected = plan::collect_paths(&paths, &opts);
+            if let Ok(entries) = lostbyte_shrink::queue::open_journal(&journal_path()).and_then(|j| j.entries()) {
+                collected.mark_already_shrunk(&plan::shrunk_sizes(&entries));
+            }
             let total = collected.total_files();
             if total == 0 {
                 let _ = slint::invoke_from_event_loop(move || {
@@ -2238,8 +2276,8 @@ fn file_rows(c: &Ctl, g: &Group) -> (Vec<ShrinkFile>, String) {
                 } else {
                     "~0 B".into()
                 },
-                warning: i.warnings().join(" · ").into(),
-                warn_kind: i32::from(i.warn_kind),
+                warning: i.done.then_some("Already shrunk by LostByte").into_iter().chain(i.warnings().iter().map(String::as_str)).collect::<Vec<_>>().join(" · ").into(),
+                warn_kind: if i.done && i.warn_kind == 0 { 2 } else { i32::from(i.warn_kind) },
                 checked: i.selected,
                 selected: lists::is_selected(lists::SHRINK, lists::path_key(&i.path)),
                 kind: if g.kind == Kind::Video { i.settings(page).tuning.kind.label() } else { "" }.into(),

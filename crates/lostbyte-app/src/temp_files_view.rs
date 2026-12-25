@@ -9,6 +9,8 @@
 mod worker;
 #[path = "temp_files/builds.rs"]
 mod builds;
+#[path = "temp_files/pack.rs"]
+mod pack;
 #[path = "temp_files/temp.rs"]
 pub(crate) mod temp;
 
@@ -18,7 +20,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
 use rayon::prelude::*;
@@ -51,6 +53,8 @@ enum Pending {
     Trash(TrashItem, Option<Warning>),
     /// Several items picked together in a list.
     TrashMany(Vec<TrashItem>, Option<Warning>),
+    /// Items to delete for good.
+    Erase(Vec<TrashItem>, Option<Warning>),
     /// `builds`: build folders are among the ticked ones.
     CleanTemp { builds: bool },
     /// Run a program's own uninstaller (name, command line).
@@ -72,7 +76,7 @@ impl Pending {
     /// Whether the dialog must be shown even with "Confirm before deleting" off.
     fn forced(&self) -> bool {
         matches!(self, Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w)) if w.danger)
-            || matches!(self, Pending::Uninstall(..) | Pending::CleanTemp { builds: true })
+            || matches!(self, Pending::Uninstall(..) | Pending::Erase(..) | Pending::CleanTemp { builds: true })
     }
 }
 
@@ -123,6 +127,14 @@ enum BuildsFrom {
 struct OpRun {
     op: Op,
     control: Arc<Control>,
+    started: Instant,
+}
+
+impl OpRun {
+    /// Long enough to show on the Analyze page, which a quick delete leaves as it is.
+    fn lasting(&self) -> bool {
+        self.started.elapsed() >= Duration::from_millis(600)
+    }
 }
 
 /// UI-thread state of the page.
@@ -146,6 +158,8 @@ struct Ctl {
     /// once after the first measurement (`auto_open`).
     auto_confirm: bool,
     auto_open: bool,
+    /// The next question is shown even with "Confirm before deleting" off.
+    ask_anyway: bool,
 }
 
 thread_local! {
@@ -167,6 +181,7 @@ fn update(f: impl FnOnce(&mut Ctl)) {
     with_ctl(f);
     let mut ask = true;
     with_ui(|ui| ask = ui.global::<Prefs>().get_confirm_before_delete());
+    ask |= with_ctl(|c| std::mem::take(&mut c.ask_anyway));
     if with_ctl(|c| skip_dialog(c.pending.as_ref().is_some_and(|p| !p.forced()), ask, c.auto_confirm)) {
         accept();
         return;
@@ -425,6 +440,10 @@ fn accept() {
                 }
                 Op::TrashMany { items: items.into_iter().map(|it| (it.path, it.size)).collect(), windows_ok }
             }
+            Pending::Erase(items, _) => Op::Erase {
+                items: items.into_iter().map(|it| (it.path, it.size)).collect(),
+                log: temp::log_path(&crate::shrink_view::journal_path()),
+            },
             Pending::CleanTemp { .. } => {
                 let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
                 Op::CleanTemp {
@@ -436,13 +455,18 @@ fn accept() {
             }
         })
     });
-    let Some(op) = op else {
-        with_ui(|ui| refresh(&ui));
-        return;
-    };
+    match op {
+        Some(op) => start(op),
+        None => with_ui(|ui| refresh(&ui)),
+    }
+}
+
+fn start(op: Op) {
+    // The preview may have gone on to read a file while the question was open.
+    crate::preview::release_file();
     let control = Arc::new(Control::default());
     with_ctl(|c| {
-        c.op = Some(OpRun { op: op.clone(), control: Arc::clone(&control) });
+        c.op = Some(OpRun { op: op.clone(), control: Arc::clone(&control), started: Instant::now() });
         c.notice = None;
     });
     with_ui(|ui| refresh(&ui));
@@ -472,6 +496,32 @@ pub fn request_trash(path: PathBuf, size: u64, modified: i64, is_dir: bool, warn
     });
 }
 
+/// Asks to delete items for good. The question is always shown.
+pub fn request_erase(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>) {
+    let items: Vec<TrashItem> = items.into_iter().map(|(path, size, modified, is_dir)| TrashItem { path, size, modified, is_dir }).collect();
+    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
+    update(|c| {
+        if !c.busy() && !items.is_empty() {
+            c.pending = Some(Pending::Erase(items, warning));
+        }
+    });
+}
+
+/// The next request shows its question whatever the setting says (typed commands).
+pub fn ask_anyway(on: bool) {
+    with_ctl(|c| c.ask_anyway = on);
+}
+
+/// Compresses files and folders in place with Windows, or takes that back. Returns whether it
+/// started: one operation runs at a time.
+pub fn compress_in_place(items: Vec<PathBuf>, undo: bool) -> bool {
+    let free = with_ctl(|c| !c.busy() && c.pending.is_none());
+    if free {
+        start(Op::Pack { items, undo });
+    }
+    free
+}
+
 /// Several items from a list (path, size, modified, folder?) to the Recycle Bin, after the
 /// same confirmation as one; `warning` is the strongest any of them needs.
 pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>) {
@@ -490,9 +540,10 @@ pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option
 fn op_done(done: Done) {
     let message = done.message.clone();
     let error = (!done.ok).then(|| message.clone());
-    let (was_temp, paths) = with_ctl(|c| {
+    let (was_temp, logged, paths) = with_ctl(|c| {
         let op = c.op.as_ref().map(|r| &r.op);
-        (matches!(op, Some(Op::CleanTemp { .. })), op.map(Op::paths).unwrap_or_default())
+        let was_temp = matches!(op, Some(Op::CleanTemp { .. }));
+        (was_temp, was_temp || matches!(op, Some(Op::Erase { .. })), op.map(Op::paths).unwrap_or_default())
     });
     with_ui(|ui| {
         if ui.get_page() == 0 {
@@ -509,7 +560,12 @@ fn op_done(done: Done) {
     });
     if was_temp {
         measure_temp();
+    }
+    if logged {
         with_ui(|ui| crate::history_view::refresh(&ui));
+    }
+    if paths.is_empty() {
+        return;
     }
     crate::shrink_view::on_deleted(&paths, error.as_deref());
     crate::preview::on_deleted(&paths, error.as_deref());
@@ -658,13 +714,15 @@ fn refresh_status(ui: &AppWindow) {
                 let done = run.control.done.load(Ordering::Relaxed);
                 let total = run.control.total.load(Ordering::Relaxed);
                 s.set_op_visible(true);
+                s.set_op_lasting(run.lasting());
                 s.set_op_running(true);
                 s.set_op_label(run.op.label().into());
                 s.set_op_item(run.op.item().into());
                 let step = match &run.op {
                     Op::Trash { .. } | Op::TrashMany { .. } => "Moving to the Recycle Bin…".to_string(),
                     _ if run.control.cancel.load(Ordering::Relaxed) => "Stopping safely…".to_string(),
-                    Op::CleanTemp { .. } => {
+                    Op::Pack { .. } => format!("{} of {} done", format::bytes(done), format::bytes(total)),
+                    Op::Erase { .. } | Op::CleanTemp { .. } => {
                         format!("{} freed of up to {}", format::bytes(done), format::bytes(total))
                     }
                 };
@@ -695,7 +753,7 @@ fn refresh_status(ui: &AppWindow) {
             }
         };
         let warning = match &c.pending {
-            Some(Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w))) => Some(w.clone()),
+            Some(Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w)) | Pending::Erase(_, Some(w))) => Some(w.clone()),
             _ => None,
         };
         s.set_confirm_warning(warning.as_ref().map(|w| w.text.clone()).unwrap_or_default().into());
@@ -744,6 +802,25 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
                 ),
                 detail.join("\n"),
                 "Move to Recycle Bin".into(),
+            )
+        }
+        Pending::Erase(items, _) => {
+            let size: u64 = items.iter().map(|i| i.size).sum();
+            let title = match items.as_slice() {
+                [one] => format!("Delete “{}” permanently?", one.name()),
+                _ => format!("Delete {} permanently?", plural(items.len(), "item", "items")),
+            };
+            let folders = if items.iter().any(|i| i.is_dir) { " Folders go with everything in them." } else { "" };
+            const LISTED: usize = 12;
+            let mut detail: Vec<String> = items.iter().take(LISTED).map(|i| i.path.display().to_string()).collect();
+            if items.len() > LISTED {
+                detail.push(format!("and {} more", items.len() - LISTED));
+            }
+            (
+                title,
+                format!("{} is deleted for good. It does not go to the Recycle Bin and this cannot be undone.{folders}", format::bytes(size)),
+                detail.join("\n"),
+                "Delete permanently".into(),
             )
         }
         Pending::CleanTemp { builds: true } => {
@@ -804,6 +881,17 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_work_that_takes_a_while_shows_on_analyze() {
+        let run = |ago| OpRun {
+            op: Op::Pack { items: Vec::new(), undo: false },
+            control: Arc::default(),
+            started: Instant::now().checked_sub(Duration::from_millis(ago)).unwrap(),
+        };
+        assert!(!run(0).lasting());
+        assert!(run(700).lasting());
+    }
 
     #[test]
     fn dialog_is_skipped_only_when_the_setting_is_off() {

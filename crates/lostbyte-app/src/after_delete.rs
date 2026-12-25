@@ -124,6 +124,11 @@ pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
         });
         // The treemap leaves a folder that is gone for the one it was in.
         a.focus = std::iter::once(a.focus).chain(base.ancestors(a.focus)).find_map(to).unwrap_or(tree.root());
+        // What a typed command found is out of date, and so is the line that says what Enter does.
+        if a.command.take().is_some() {
+            a.found.clear();
+            ui.set_search_note("The files changed. Type the command again.".into());
+        }
         a.found = a.found.iter().filter_map(|&id| to(id)).collect();
         a.hold(tree.clone(), derived);
         model.replace_tree(tree.clone(), a.kinds.clone(), a.labels.clone(), &to);
