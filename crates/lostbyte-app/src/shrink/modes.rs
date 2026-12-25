@@ -148,7 +148,7 @@ pub fn fallback_ratio(kind: Kind, mode: Mode, preset: Preset) -> f64 {
         return 1.0;
     }
     let r = match kind {
-        Kind::Video => lostbyte_shrink::video::presets::fallback_ratio("", preset, None),
+        Kind::Video => lostbyte_shrink::video::presets::fallback_ratio("", preset, lostbyte_shrink::video::Quality::NearLossless),
         Kind::Jpeg => match mode {
             Mode::Compress => 0.93,
             Mode::Encode | Mode::Both => 0.70,

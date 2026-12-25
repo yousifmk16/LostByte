@@ -148,7 +148,18 @@ export component IconButton inherits Rectangle {
     animate background { duration: Theme.anim-fast; }
     accessible-role: button;
     accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: fs;
+
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    // A click leaves the keyboard where it is: with the list or the preview around the button.
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
@@ -164,6 +175,7 @@ export component IconButton inherits Rectangle {
         stroke-width: 2px;
         fill: transparent;
     }
+    FocusRing { visible: fs.has-focus; radius: Theme.radius + 3px; }
 }
 
 // Compact button for list rows: same states as ThemedButton, shorter.

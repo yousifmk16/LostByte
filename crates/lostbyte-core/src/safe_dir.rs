@@ -8,7 +8,6 @@
 //!
 //! LostByte is a Windows program: off Windows this is a stand-in for the tests that goes by path.
 
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -140,37 +139,30 @@ pub fn is_link(meta: &fs::Metadata) -> bool {
 /// bytes come back only when the last one is gone, and never while a name elsewhere remains.
 pub struct Freed<'a> {
     total: &'a AtomicU64,
-    /// Files with several names: how many names each had, and how many of them are deleted.
-    shared: Mutex<HashMap<(u64, u64), (u64, u64)>>,
+    /// Files with several names lose them one at a time, or two threads would each see the
+    /// other's name and neither count the bytes. Files share these locks by their number.
+    locks: [Mutex<()>; 64],
 }
 
 impl<'a> Freed<'a> {
     /// `total` rises as bytes come back.
     pub fn new(total: &'a AtomicU64) -> Self {
-        Freed { total, shared: Mutex::default() }
+        Freed { total, locks: [const { Mutex::new(()) }; 64] }
     }
 
     /// Deletes the file `item` and returns the bytes that freed.
     pub fn delete(&self, item: Item) -> io::Result<u64> {
         let len = item.meta.len();
-        let (id, names) = item.raw.id()?;
-        // Noted before deleting: whoever sees fewer names later finds the file listed here.
-        let shared = {
-            let mut shared = self.shared.lock().unwrap();
-            if names > 1 {
-                shared.entry(id).or_insert((names, 0));
-            }
-            shared.contains_key(&id)
-        };
+        let (id, mut names) = item.raw.id()?;
+        let mut _lock = None;
+        if names > 1 {
+            _lock = Some(self.locks[id as usize % self.locks.len()].lock().unwrap());
+            // Asked again: other names may have gone meanwhile, through here or another program.
+            names = item.raw.id()?.1;
+        }
         item.delete()?;
-        if shared {
-            let mut shared = self.shared.lock().unwrap();
-            let Some((names, gone)) = shared.get_mut(&id) else { return Ok(0) };
-            *gone += 1;
-            if gone < names {
-                return Ok(0);
-            }
-            shared.remove(&id);
+        if names > 1 {
+            return Ok(0);
         }
         self.total.fetch_add(len, Ordering::Relaxed);
         Ok(len)
@@ -348,15 +340,15 @@ mod win {
             self.0.metadata()
         }
 
-        /// Which file this is, and how many names it has.
-        pub fn id(&self) -> io::Result<((u64, u64), u64)> {
+        /// The file's number on its drive, and how many names it has now.
+        pub fn id(&self) -> io::Result<(u64, u64)> {
             // SAFETY: plain data, filled by the call.
             let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
             if unsafe { GetFileInformationByHandle(self.0.as_raw_handle(), &mut info) } == 0 {
                 return Err(io::Error::last_os_error());
             }
             let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-            Ok(((u64::from(info.dwVolumeSerialNumber), index), u64::from(info.nNumberOfLinks)))
+            Ok((index, u64::from(info.nNumberOfLinks)))
         }
 
         pub fn delete(self) -> io::Result<()> {
@@ -463,8 +455,9 @@ mod portable {
             Ok(self.1.clone())
         }
 
-        pub fn id(&self) -> io::Result<((u64, u64), u64)> {
-            Ok(((self.1.dev(), self.1.ino()), self.1.nlink()))
+        pub fn id(&self) -> io::Result<(u64, u64)> {
+            let now = fs::symlink_metadata(&self.0)?;
+            Ok((now.ino(), now.nlink()))
         }
 
         pub fn delete(self) -> io::Result<()> {
@@ -611,5 +604,47 @@ mod tests {
         assert_eq!(["a", "single", "b", "c"].map(del), [0, 100, 0, 100]);
         assert_eq!(del("other name"), 0, "still there under its first name");
         assert_eq!(total.load(Ordering::Relaxed), 200);
+    }
+
+    #[test]
+    fn names_another_program_adds_or_removes_count_too() {
+        let d = tempfile::tempdir().unwrap();
+        let link = |from: &str, to: &str| fs::hard_link(d.path().join(from), d.path().join(to)).unwrap();
+        put(d.path().join("a"));
+        link("a", "b");
+        link("a", "c");
+        let dir = Dir::open(d.path()).unwrap();
+        let total = AtomicU64::new(0);
+        let freed = Freed::new(&total);
+        let del = |n: &str| freed.delete(dir.item(OsStr::new(n)).unwrap()).unwrap();
+        assert_eq!(del("a"), 0);
+        fs::remove_file(d.path().join("c")).unwrap();
+        assert_eq!(del("b"), 100, "the last name");
+        put(d.path().join("x"));
+        link("x", "y");
+        assert_eq!(del("x"), 0);
+        link("y", "z");
+        assert_eq!(del("y"), 0, "z still holds it");
+        assert_eq!(del("z"), 100);
+    }
+
+    #[test]
+    fn names_deleted_at_the_same_time_free_the_bytes_once() {
+        let d = tempfile::tempdir().unwrap();
+        let a = put(d.path().join("0"));
+        for n in 1..16 {
+            fs::hard_link(&a, d.path().join(n.to_string())).unwrap();
+        }
+        let dir = Dir::open(d.path()).unwrap();
+        let total = AtomicU64::new(0);
+        let freed = Freed::new(&total);
+        // All opened first, so that every one of them sees the other names.
+        let items: Vec<_> = (0..16).map(|n| dir.item(OsStr::new(&n.to_string())).unwrap()).collect();
+        std::thread::scope(|s| {
+            for item in items {
+                s.spawn(|| freed.delete(item).unwrap());
+            }
+        });
+        assert_eq!(total.load(Ordering::Relaxed), 100);
     }
 }

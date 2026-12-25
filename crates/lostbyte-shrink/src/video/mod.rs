@@ -225,6 +225,7 @@ impl VideoShrinker {
             } else {
                 format!("would only save about {:.0}% at this quality", (1.0 - ratio) * 100.0)
             })),
+            Ok(auto::Found::OutOfReach) => Err(Skip::NotWorthIt("cannot be made smaller at this quality".into())),
             Err(_) => Ok(PlanOptions { crf: Some(presets::start_quality(&opts, main, tuning)), ..opts }),
         }
     }
@@ -452,7 +453,7 @@ impl Shrinker for VideoShrinker {
             }
             return presets::estimate_ratio(&info, self.config.preset, self.config.expert, self.config.tuning);
         }
-        presets::fallback_ratio("", self.config.preset, self.config.expert)
+        presets::fallback_ratio("", self.config.preset, self.config.tuning.quality)
     }
 
     fn shrink(&self, input: &Path, output: &Path) -> Result<Candidate, Skip> {

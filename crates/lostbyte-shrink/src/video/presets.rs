@@ -877,7 +877,7 @@ pub fn start_quality(opts: &PlanOptions, main: &StreamInfo, tuning: Tuning) -> u
 }
 
 /// Typical bits/pixel/frame a video lands at for 1080p content.
-fn target_bpp(preset: Preset, expert: Option<ExpertVideo>, tuning: Tuning) -> f64 {
+fn target_bpp(preset: Preset, tuning: Tuning) -> f64 {
     let (crf, _, bpp) = typical(tuning.kind);
     // Against SVT-AV1 at preset 4, at the same quality.
     let codec = match preset {
@@ -888,25 +888,47 @@ fn target_bpp(preset: Preset, expert: Option<ExpertVideo>, tuning: Tuning) -> f6
         Preset::H264Slow => 2.2,
         Preset::H264Fast => 2.5,
     };
-    let steps = match (tuning.quality, expert) {
-        (Quality::Smaller, _) => -f64::from(SMALLER_STEP),
-        (Quality::Fixed(q), _) | (Quality::NearLossless, Some(ExpertVideo { crf: q, .. })) => {
-            f64::from(if preset.codec() == VideoCodec::Av1 { crf } else { preset.default_crf() }) - f64::from(q)
-        }
-        (Quality::NearLossless, None) => 0.0,
+    let steps = match tuning.quality {
+        Quality::Smaller => -f64::from(SMALLER_STEP),
+        Quality::Fixed(q) => f64::from(if preset.codec() == VideoCodec::Av1 { crf } else { preset.default_crf() }) - f64::from(q),
+        Quality::NearLossless => 0.0,
     };
     bpp * codec * 2.0_f64.powf(steps / 8.0).clamp(0.25, 6.0)
 }
 
+/// Bitrates of the sound now and after shrinking.
+fn audio_rates(info: &ProbeInfo, preset: Preset, expert: Option<ExpertVideo>) -> (f64, f64) {
+    let default_per_pair = if preset.uses_aac() { AAC_BPS_PER_PAIR } else { OPUS_BPS_PER_PAIR };
+    let per_pair = expert.map_or(default_per_pair, |ex| u64::from(ex.audio_kbps.clamp(64, 320)) * 1000);
+    info.audios().fold((0.0, 0.0), |(old, new), s| {
+        let rate = ProbeInfo::audio_bit_rate(s);
+        (old + rate as f64, new + rate.min(audio_target_bps(s, per_pair)) as f64)
+    })
+}
+
+/// Expected size of the whole output as a fraction of the input when its video, at its full
+/// frame rate, shrinks to `video` of its size.
+pub fn whole_ratio(info: &ProbeInfo, opts: &PlanOptions, video: f64) -> f64 {
+    let old_video = info.video_bit_rate() as f64 * info.main_videos().count() as f64;
+    let (old_audio, new_audio) = audio_rates(info, opts.preset, opts.expert);
+    let total = (info.total_bit_rate() as f64).max(old_video + old_audio);
+    if old_video <= 0.0 {
+        return video;
+    }
+    let fps = info.video().map_or(0.0, |v| v.fps);
+    let video = lowered_fps(fps).filter(|_| opts.lower_fps).map_or(video, |low| video * (low / fps).powf(0.7));
+    (old_video * video + new_audio + (total - old_video - old_audio)) / total
+}
+
 /// Expected output size as a fraction of the input, from the probe. Smaller frames need more
 /// bits per pixel, so the target is scaled by (1080p area / area)^0.25.
-/// `expert`: Expert Mode's CRF and audio bitrate, when on.
+/// `expert`: Expert Mode's audio bitrate, when on; its CRF comes as [`Quality::Fixed`].
 pub fn estimate_ratio(info: &ProbeInfo, preset: Preset, expert: Option<ExpertVideo>, tuning: Tuning) -> f64 {
     let Some(v) = info.video() else { return 1.0 };
     let total = info.total_bit_rate() as f64;
     let src_video = info.video_bit_rate() as f64;
     if total <= 0.0 || src_video <= 0.0 || v.fps <= 0.0 {
-        return fallback_ratio(&v.codec, preset, expert);
+        return fallback_ratio(&v.codec, preset, tuning.quality);
     }
     let area = f64::from(v.width.max(1)) * f64::from(v.height.max(1));
     let scale = (1920.0 * 1080.0 / area).powf(0.25).clamp(0.5, 3.0);
@@ -914,24 +936,14 @@ pub fn estimate_ratio(info: &ProbeInfo, preset: Preset, expert: Option<ExpertVid
     // Frames close together in time cost less each.
     let fps = lowered_fps(v.fps).filter(|_| tuning.lower_fps).unwrap_or(v.fps);
     let rate = 30.0 * (fps / 30.0).powf(0.7);
-    let new_video = (target_bpp(preset, expert, tuning) * scale * area * rate).min(src_video) * videos;
-    let default_per_pair = if preset.uses_aac() { AAC_BPS_PER_PAIR } else { OPUS_BPS_PER_PAIR };
-    let per_pair = expert
-        .map(|ex| u64::from(ex.audio_kbps.clamp(64, 320)) * 1000)
-        .unwrap_or(default_per_pair);
-    let (mut old_audio, mut new_audio) = (0.0, 0.0);
-    for s in info.audios() {
-        let old = ProbeInfo::audio_bit_rate(s) as f64;
-        old_audio += old;
-        new_audio += old.min(audio_target_bps(s, per_pair) as f64);
-    }
+    let new_video = (target_bpp(preset, tuning) * scale * area * rate).min(src_video) * videos;
+    let (old_audio, new_audio) = audio_rates(info, preset, expert);
     let other = (total - src_video * videos - old_audio).max(0.0);
     ((new_video + new_audio + other) / total).clamp(0.05, 1.0)
 }
 
 /// Ratio when nothing is known but the codec (or not even that).
-/// `expert`: Expert Mode's CRF, when on.
-pub fn fallback_ratio(codec: &str, preset: Preset, expert: Option<ExpertVideo>) -> f64 {
+pub fn fallback_ratio(codec: &str, preset: Preset, quality: Quality) -> f64 {
     let base: f64 = match codec {
         "av1" => 1.0,
         "hevc" | "vp9" => 0.75,
@@ -947,9 +959,9 @@ pub fn fallback_ratio(codec: &str, preset: Preset, expert: Option<ExpertVideo>) 
         Preset::H264Slow => (base * 1.5).min(1.0),
         Preset::H264Fast => (base * 1.75).min(1.0),
     };
-    match expert {
-        Some(ex) if preset_ratio < 1.0 => {
-            let delta = f64::from(preset.default_crf()) - f64::from(ex.crf.clamp(18, 40));
+    match quality {
+        Quality::Fixed(q) if preset_ratio < 1.0 => {
+            let delta = f64::from(preset.default_crf()) - f64::from(q);
             (preset_ratio * 2.0_f64.powf(delta / 6.0).clamp(0.45, 2.0)).clamp(0.05, 1.0)
         }
         _ => preset_ratio,
@@ -1159,7 +1171,7 @@ mod tests {
         let info = parse_probe_json(PHONE_JSON).unwrap();
         let keep = estimate_ratio(&info, Preset::KeepQuality, None, Tuning::default());
         assert!(keep > 0.05 && keep < 0.4, "{keep}");
-        assert_eq!(fallback_ratio("av1", Preset::KeepQuality, None), 1.0);
+        assert_eq!(fallback_ratio("av1", Preset::KeepQuality, Quality::NearLossless), 1.0);
     }
 
     #[test]
@@ -1224,8 +1236,25 @@ mod tests {
         assert!(s.contains("-c:1 libopus -b:1 128000"), "{s}");
 
         // Higher CRF yields smaller estimated output ratio.
-        let r_sharp = estimate_ratio(&info, Preset::KeepQuality, Some(ExpertVideo { crf: 20, speed: 4, audio_kbps: 128 }), Tuning::default());
-        let r_tiny = estimate_ratio(&info, Preset::KeepQuality, Some(ExpertVideo { crf: 36, speed: 4, audio_kbps: 128 }), Tuning::default());
+        let ratio = |crf, quality| {
+            estimate_ratio(&info, Preset::KeepQuality, Some(ExpertVideo { crf, speed: 4, audio_kbps: 128 }), Tuning { quality, ..Tuning::default() })
+        };
+        let (r_sharp, r_tiny) = (ratio(20, Quality::Fixed(20)), ratio(36, Quality::Fixed(36)));
         assert!(r_tiny < r_sharp, "{r_tiny} should be < {r_sharp}");
+        assert_eq!(ratio(20, Quality::NearLossless), ratio(36, Quality::NearLossless), "the search ignores expert mode's CRF");
+    }
+
+    #[test]
+    fn smaller_sound_counts_toward_the_whole_file() {
+        let mut info = parse_probe_json(PHONE_JSON).unwrap();
+        let sound = info.streams.iter_mut().find(|s| s.kind == StreamKind::Audio).unwrap();
+        sound.bit_rate = 0;
+        let quiet = whole_ratio(&info, &opts(Preset::KeepQuality), 0.95);
+        let video = info.video_bit_rate();
+        let sound = info.streams.iter_mut().find(|s| s.kind == StreamKind::Audio).unwrap();
+        sound.bit_rate = video;
+        info.bit_rate = 2 * video;
+        let loud = whole_ratio(&info, &opts(Preset::KeepQuality), 0.95);
+        assert!(loud < 0.6 && quiet > 0.9, "{loud} with sound as big as the picture, {quiet} without");
     }
 }
