@@ -476,35 +476,35 @@ fn start(op: Op) {
     });
 }
 
+/// Puts a question on show. One operation runs at a time, so while one does, it says that.
+fn ask(pending: Pending) {
+    if with_ctl(|c| c.busy()) {
+        crate::preview::note(BUSY);
+        return;
+    }
+    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
+    update(|c| c.pending = Some(pending));
+}
+
+pub const BUSY: &str = "Another operation is still running. Try again when it ends.";
+
 /// Asks before starting a program's own uninstaller (from the Analyze page).
 pub fn request_uninstall(name: String, command: String) {
-    update(|c| {
-        if !c.busy() {
-            c.pending = Some(Pending::Uninstall(name, command));
-        }
-    });
+    ask(Pending::Uninstall(name, command));
 }
 
 /// Asks to move one item to the bin (from the Analyze page); `warning` comes from its Deep
 /// scan label.
 pub fn request_trash(path: PathBuf, size: u64, modified: i64, is_dir: bool, warning: Option<Warning>) {
-    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
-    update(|c| {
-        if !c.busy() {
-            c.pending = Some(Pending::Trash(TrashItem { path, size, modified, is_dir }, warning));
-        }
-    });
+    ask(Pending::Trash(TrashItem { path, size, modified, is_dir }, warning));
 }
 
 /// Asks to delete items for good. The question is always shown.
 pub fn request_erase(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option<Warning>) {
     let items: Vec<TrashItem> = items.into_iter().map(|(path, size, modified, is_dir)| TrashItem { path, size, modified, is_dir }).collect();
-    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
-    update(|c| {
-        if !c.busy() && !items.is_empty() {
-            c.pending = Some(Pending::Erase(items, warning));
-        }
-    });
+    if !items.is_empty() {
+        ask(Pending::Erase(items, warning));
+    }
 }
 
 /// The next request shows its question whatever the setting says (typed commands).
@@ -528,13 +528,8 @@ pub fn request_trash_many(items: Vec<(PathBuf, u64, i64, bool)>, warning: Option
     if items.is_empty() {
         return;
     }
-    with_ui(|ui| ui.global::<TempFilesState>().set_confirm_ack(false));
     let items: Vec<TrashItem> = items.into_iter().map(|(path, size, modified, is_dir)| TrashItem { path, size, modified, is_dir }).collect();
-    update(|c| {
-        if !c.busy() {
-            c.pending = Some(Pending::TrashMany(items, warning));
-        }
-    });
+    ask(Pending::TrashMany(items, warning));
 }
 
 fn op_done(done: Done) {
@@ -565,6 +560,8 @@ fn op_done(done: Done) {
         with_ui(|ui| crate::history_view::refresh(&ui));
     }
     if paths.is_empty() {
+        // Compressing deletes nothing, but the drive has more room.
+        crate::after_delete::with(crate::show_volume);
         return;
     }
     crate::shrink_view::on_deleted(&paths, error.as_deref());
@@ -891,6 +888,28 @@ mod tests {
         };
         assert!(!run(0).lasting());
         assert!(run(700).lasting());
+    }
+
+    #[test]
+    fn a_delete_asked_for_while_something_runs_says_so() {
+        let page = crate::list_scroll_tests::Page::empty();
+        let ui = &page.ui;
+        connect(ui);
+        crate::preview::connect(ui);
+        ui.set_page(0);
+        with_ctl(|c| {
+            c.op = Some(OpRun { op: Op::Pack { items: Vec::new(), undo: false }, control: Arc::default(), started: Instant::now() });
+        });
+        let item = || (PathBuf::from("/a/b.txt"), 1, 0, false);
+        request_erase(vec![item()], None);
+        assert_eq!(ui.get_status(), BUSY);
+        ui.set_status("".into());
+        request_trash(PathBuf::from("/a/b.txt"), 1, 0, false, None);
+        assert_eq!(ui.get_status(), BUSY);
+        assert!(!ui.global::<TempFilesState>().get_confirm_open());
+        with_ctl(|c| c.op = None);
+        request_erase(vec![item()], None);
+        assert!(ui.global::<TempFilesState>().get_confirm_open());
     }
 
     #[test]

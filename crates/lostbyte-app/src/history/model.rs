@@ -80,14 +80,27 @@ pub fn rows_with_temp(entries: &[Entry], temp: &[TempLog], now: u64) -> Vec<Row>
 }
 
 pub use crate::temp_files_view::temp::LogEntry as TempLog;
+use crate::temp_files_view::temp::{BUILD, ERASED};
 
-/// A temp-file clean: deleted for good, so it cannot be undone.
+/// What was done, and what kind of files it was done to.
+fn deleted_what(t: &TempLog) -> (&'static str, &'static str) {
+    match t.place.as_str() {
+        ERASED => ("Deleted permanently", "For good"),
+        BUILD => ("Deleted a build folder", "Build folder"),
+        _ => ("Cleaned temporary files", "Temporary files"),
+    }
+}
+
+/// Something deleted for good, such as a temp-file clean, so it cannot be undone.
 pub fn temp_row(t: &TempLog, now: u64) -> Row {
+    let (action, kind) = deleted_what(t);
+    // A file or folder of the person's own goes by its name.
+    let own = (t.place == ERASED).then(|| std::path::Path::new(&t.path).file_name()).flatten();
     Row {
         id: 0,
-        name: t.place.clone(),
+        name: own.map_or_else(|| t.place.clone(), |n| n.to_string_lossy().into_owned()),
         folder: t.path.clone(),
-        action: "Cleaned temporary files".into(),
+        action: action.into(),
         sizes: format!(
             "{} {} deleted{}",
             format::count(t.deleted),
@@ -101,7 +114,7 @@ pub fn temp_row(t: &TempLog, now: u64) -> Row {
         saved: if t.freed > 0 { format!("−{}", format::bytes(t.freed)) } else { String::new() },
         date: when_text(t.time, now),
         state: "Deleted".into(),
-        state_detail: "Temporary files · cannot be undone".into(),
+        state_detail: format!("{kind} · cannot be undone"),
         tone: Tone::Ok,
         can_undo: false,
         size_after: 0,
@@ -306,7 +319,7 @@ pub fn history_csv_with_temp(entries: &[Entry], temp: &[TempLog]) -> String {
                 "0".into(),
                 t.time.to_string(),
                 t.path.clone(),
-                format!("Cleaned temporary files ({})", t.place),
+                if t.place == ERASED { ERASED.into() } else { format!("{} ({})", deleted_what(t).0, t.place) },
                 t.freed.to_string(),
                 "0".into(),
                 "false".into(),
@@ -515,5 +528,17 @@ mod tests {
         assert!(lines[2].starts_with("0,200,'=cmd,Cleaned temporary files (+temp),1234,0,false,Deleted"), "{}", lines[2]);
         assert!(lines[3].starts_with("8,300,"), "{}", lines[3]);
         assert_eq!(csv.lines().count(), 2);
+    }
+
+    #[test]
+    fn what_was_deleted_for_good_is_not_called_temporary() {
+        let log = |place: &str, path: &str| TempLog { time: 1, place: place.into(), path: path.into(), freed: 5, deleted: 1, skipped: 0 };
+        let own = temp_row(&log(ERASED, "/films/old.iso"), 2);
+        assert_eq!((own.name.as_str(), own.action.as_str()), ("old.iso", "Deleted permanently"));
+        assert_eq!(own.state_detail, "For good · cannot be undone");
+        assert_eq!(temp_row(&log(BUILD, "/app/target"), 2).action, "Deleted a build folder");
+        let temp = temp_row(&log("Windows temp", "/temp"), 2);
+        assert_eq!((temp.name.as_str(), temp.action.as_str()), ("Windows temp", "Cleaned temporary files"));
+        assert!(history_csv_with_temp(&[], &[log(ERASED, "/films/old.iso")]).contains("/films/old.iso,Deleted permanently,5,"));
     }
 }

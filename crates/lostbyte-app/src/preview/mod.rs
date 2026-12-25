@@ -266,6 +266,22 @@ fn counter(s: &State) -> String {
     if s.items.len() > 1 { format!("{} of {}", s.at + 1, s.items.len()) } else { String::new() }
 }
 
+/// Says `text` where it is seen: on the preview when it is open, on the Shrink page, else in the
+/// status line.
+pub fn note(text: &str) {
+    with_ui(|ui, p| {
+        if p.get_open() {
+            p.set_note(text.into());
+        } else if ui.get_page() == 1 {
+            // Later: the list that asks is still in use here.
+            let text = text.to_string();
+            slint::Timer::single_shot(Duration::ZERO, move || crate::shrink_view::on_deleted(&[], Some(&text)));
+        } else {
+            ui.set_status(text.into());
+        }
+    });
+}
+
 /// Something was deleted at `paths`: what is gone leaves the preview. When that is the file on
 /// show, the next one takes its place, and after the last the preview closes. `error`: why it
 /// could not be deleted.
@@ -508,7 +524,7 @@ fn load_media(serial: u64, path: &Path) {
 
 /// Size and rate of the frames a picture is shown with.
 fn frames_of(p: video::Picture) -> ((u32, u32), f64) {
-    (video::out_size(p.width, p.height, VIDEO_SIDE), p.fps.min(video::MAX_FPS))
+    (video::out_size(p.width, p.height, VIDEO_SIDE), p.fps.clamp(video::MIN_FPS, video::MAX_FPS))
 }
 
 fn set_media(p: &PreviewState, info: video::Info, pos: f64) {
@@ -792,6 +808,14 @@ mod tests {
         assert_eq!(kind_of(Path::new("setup.exe")), Kind::Other);
         assert_eq!(kind_of(Path::new("README")), Kind::Other);
         assert_eq!([Kind::Other, Kind::Picture, Kind::Pdf, Kind::Video, Kind::Audio].map(Kind::index), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_slow_slide_show_still_stops_soon() {
+        let slides = video::Picture { width: 640, height: 360, fps: 0.1 };
+        assert_eq!(frames_of(slides).1, video::MIN_FPS);
+        assert_eq!(frames_of(video::Picture { fps: 25.0, ..slides }).1, 25.0);
+        assert_eq!(frames_of(video::Picture { fps: 120.0, ..slides }).1, video::MAX_FPS);
     }
 
     #[test]

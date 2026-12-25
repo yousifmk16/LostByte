@@ -537,6 +537,10 @@ pub fn preview(id: i32) {
         [one] => l.browse(*one),
         _ => picked,
     };
+    // With a folder alone selected, the files listed next to it are not what was asked for.
+    if !l.items(&s.indices(&keys)).iter().any(|i| !i.is_dir) {
+        return;
+    }
     let items: Vec<Item> = l.items(&rows).into_iter().filter(|i| !i.is_dir).collect();
     let at_path = focus.and_then(|r| l.item(r)).map(|i| i.path);
     let at = at_path.and_then(|p| items.iter().position(|i| i.path == p)).unwrap_or(0);
@@ -805,7 +809,7 @@ fn run(id: i32, what: &str, items: &[Item]) {
         }
         "pack" | "unpack" => {
             if !crate::temp_files_view::compress_in_place(items.iter().map(|i| i.path.clone()).collect(), what == "unpack") {
-                status("Another operation is still running. Try again when it ends.".into());
+                status(crate::temp_files_view::BUSY.into());
             }
         }
         "preview" => preview(id),
@@ -814,6 +818,9 @@ fn run(id: i32, what: &str, items: &[Item]) {
                 if let Err(e) = crate::deep_scan::shell_open(&i.path.display().to_string(), "") {
                     status(e.to_string());
                 }
+            }
+            if items.len() > OPEN_AT_MOST {
+                status(format!("Opened the first {OPEN_AT_MOST} of {}.", plural(items.len(), "item", "items")));
             }
         }
         "explorer" => {

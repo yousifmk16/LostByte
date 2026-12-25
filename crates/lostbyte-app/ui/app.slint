@@ -702,7 +702,8 @@ export component AppWindow inherits Window {
     }
 
     public function open-search() {
-        if (!root.has-tree) { return; }
+        // Not over the preview or a question: a command there would act behind it.
+        if (!root.has-tree || root.covered) { return; }
         root.page = 0;
         root.search-opened();
         search-popup.show();
