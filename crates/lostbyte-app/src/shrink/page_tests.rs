@@ -247,6 +247,17 @@ fn deleting_a_file_that_is_already_gone_takes_it_off_the_list() {
 }
 
 #[test]
+fn why_nothing_was_deleted_shows_on_the_page() {
+    let s = shown();
+    crate::preview::connect(&s.page.ui);
+    s.page.ui.set_page(1);
+    crate::preview::note("Another operation is still running.");
+    s.page.wait(100);
+    assert_eq!(s.state().get_drop_note(), "Another operation is still running.");
+    assert_eq!(s.names().len(), 4, "the list stays");
+}
+
+#[test]
 fn the_page_says_why_when_the_last_file_is_gone() {
     let s = shown();
     fs::remove_dir_all(s.dir.path()).unwrap();

@@ -1,6 +1,8 @@
 //! Finding things in a scanned [`Tree`]: a general [`Query`] (size, date, extension, name)
 //! and size parsing for user input.
 
+pub mod pattern;
+
 use rayon::prelude::*;
 
 use crate::tree::{Node, NodeId, Tree, extension_of};

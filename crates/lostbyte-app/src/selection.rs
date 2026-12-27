@@ -244,6 +244,45 @@ mod tests {
         assert_eq!(picked(&s), vec![8, 9]);
     }
 
+    /// Every row of up to five clicks, Ctrl+clicks, Shift+clicks and Ctrl+Shift+clicks on four
+    /// rows selects what Explorer's rules say, as what is selected may be deleted next.
+    #[test]
+    fn every_short_row_of_clicks() {
+        let o: Vec<u32> = (10..14).collect();
+        const KINDS: usize = 4;
+        let ways = o.len() * KINDS;
+        for clicks in 1..=5u32 {
+            for code in 0..ways.pow(clicks) {
+                let mut s = Selection::default();
+                let (mut want, mut anchor) = ([false; 4], None);
+                for i in 0..clicks {
+                    let act = code / ways.pow(i) % ways;
+                    let (row, kind) = (act % o.len(), act / o.len());
+                    let from = anchor.unwrap_or(row);
+                    let between = |r: usize| (from.min(row)..=from.max(row)).contains(&r);
+                    match kind {
+                        0 => s.click(&o, row),
+                        1 => s.toggle(&o, row),
+                        2 => s.range(&o, row, false),
+                        _ => s.range(&o, row, true),
+                    }
+                    for (r, w) in want.iter_mut().enumerate() {
+                        *w = match kind {
+                            0 => r == row,
+                            1 => *w != (r == row),
+                            2 => between(r),
+                            _ => *w || between(r),
+                        };
+                    }
+                    anchor = Some(if kind < 2 { row } else { from });
+                }
+                let wanted: Vec<usize> = (0..o.len()).filter(|&r| want[r]).collect();
+                assert_eq!(s.indices(&o), wanted, "{clicks} clicks, number {code}");
+                assert_eq!(s.len(), wanted.len());
+            }
+        }
+    }
+
     #[test]
     fn survives_a_refresh_by_key() {
         let o = order();

@@ -581,7 +581,7 @@ export component AppWindow inherits Window {
         keys.focus();
     }
 
-    in property <string> app-version: "0.5.0";
+    in property <string> app-version: "0.5.1";
     in-out property <int> page: 0;
     callback page-changed(int);
     changed page => {
@@ -702,7 +702,8 @@ export component AppWindow inherits Window {
     }
 
     public function open-search() {
-        if (!root.has-tree) { return; }
+        // Not over the preview or a question: a command there would act behind it.
+        if (!root.has-tree || root.covered) { return; }
         root.page = 0;
         root.search-opened();
         search-popup.show();

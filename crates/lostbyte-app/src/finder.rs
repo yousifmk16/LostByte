@@ -171,6 +171,33 @@ mod tests {
         assert!(!contains_ci(b"mp", b"mp4"));
     }
 
+    /// The biggest files that are wanted, for every row of five sizes and every length of list,
+    /// are the ones that sorting them all gives.
+    #[test]
+    fn the_biggest_are_what_sorting_gives() {
+        for code in 0..4u32.pow(5) {
+            let sizes: Vec<u64> = (0..5).map(|i| u64::from(code / 4u32.pow(i) % 4)).collect();
+            let mut all = vec![entry("root", NO_PARENT, 0, true, false)];
+            all.extend(sizes.iter().enumerate().map(|(i, &s)| entry(&format!("{i}"), 0, s, false, i == 4)));
+            let t = Tree::build(all, 0);
+            for n in 0..=6 {
+                for hidden in [false, true] {
+                    let wanted = |id: NodeId, node: &Node| !node.is_dir && id != 2;
+                    let mut sorted: Vec<(u64, NodeId)> = (0..t.len() as NodeId)
+                        .filter(|&id| wanted(id, &t.node(id)) && (hidden || !t.node(id).hidden))
+                        .map(|id| (t.node(id).size, id))
+                        .collect();
+                    sorted.sort_unstable_by(|a, b| b.cmp(a));
+                    sorted.truncate(n);
+                    let found = biggest_where(&t, n, hidden, wanted);
+                    let found_sizes: Vec<u64> = found.iter().map(|&id| t.node(id).size).collect();
+                    assert_eq!(found_sizes, sorted.iter().map(|s| s.0).collect::<Vec<_>>(), "{sizes:?} {n}");
+                    assert!(found.iter().all(|&id| wanted(id, &t.node(id)) && (hidden || !t.node(id).hidden)));
+                }
+            }
+        }
+    }
+
     #[test]
     fn item_names_the_folder() {
         let t = sample();

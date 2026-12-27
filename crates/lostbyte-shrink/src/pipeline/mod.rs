@@ -18,6 +18,8 @@
 pub(crate) mod meta;
 mod recycler;
 #[cfg(test)]
+mod states;
+#[cfg(test)]
 mod tests;
 
 use std::fs;
@@ -474,9 +476,17 @@ fn err(kind: io::ErrorKind, msg: impl Into<String>) -> io::Error {
     io::Error::new(kind, msg.into())
 }
 
-/// The file at the destination path is still the one the swap put there.
+/// The file at the destination path is still the one the swap put there, and the original's
+/// name is free when the swap left it so (it changed the extension): something there now is a
+/// newer file, which putting the original back would overwrite.
 fn current_is_ours(entry: &Entry) -> io::Result<()> {
     let dest = entry.dest();
+    if dest != entry.original && fs::symlink_metadata(&entry.original).is_ok() {
+        return Err(err(
+            io::ErrorKind::AlreadyExists,
+            format!("another file is at {} now; not overwriting it", entry.original.display()),
+        ));
+    }
     let m = fs::symlink_metadata(dest)?;
     if !m.is_file() || m.len() != entry.size_after {
         return Err(err(

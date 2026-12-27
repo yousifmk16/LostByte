@@ -537,6 +537,10 @@ pub fn preview(id: i32) {
         [one] => l.browse(*one),
         _ => picked,
     };
+    // With a folder alone selected, the files listed next to it are not what was asked for.
+    if !l.items(&s.indices(&keys)).iter().any(|i| !i.is_dir) {
+        return;
+    }
     let items: Vec<Item> = l.items(&rows).into_iter().filter(|i| !i.is_dir).collect();
     let at_path = focus.and_then(|r| l.item(r)).map(|i| i.path);
     let at = at_path.and_then(|p| items.iter().position(|i| i.path == p)).unwrap_or(0);
@@ -557,6 +561,19 @@ fn entry(id: &str, label: &str, detail: String, keys: &str, enabled: bool, gap: 
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", format::count(n as u64), if n == 1 { one } else { many })
+}
+
+/// What to say after opening `total` items, of which the `failed` ones could not be: nothing when
+/// all of them opened.
+fn opened_note(total: usize, failed: &[String]) -> Option<String> {
+    let opened = total.min(OPEN_AT_MOST) - failed.len();
+    let of = plural(total, "item", "items");
+    match failed {
+        [] if total > OPEN_AT_MOST => Some(format!("Opened the first {OPEN_AT_MOST} of {of}.")),
+        [] => None,
+        [one] if total == 1 => Some(one.clone()),
+        [first, ..] => Some(format!("Opened {opened} of {of}. {first}")),
+    }
 }
 
 /// Text for a mode's line: how many files it takes and, once known, the saving.
@@ -805,15 +822,16 @@ fn run(id: i32, what: &str, items: &[Item]) {
         }
         "pack" | "unpack" => {
             if !crate::temp_files_view::compress_in_place(items.iter().map(|i| i.path.clone()).collect(), what == "unpack") {
-                status("Another operation is still running. Try again when it ends.".into());
+                status(crate::temp_files_view::BUSY.into());
             }
         }
         "preview" => preview(id),
         "open" => {
-            for i in items.iter().take(OPEN_AT_MOST) {
-                if let Err(e) = crate::deep_scan::shell_open(&i.path.display().to_string(), "") {
-                    status(e.to_string());
-                }
+            let failed = items.iter().take(OPEN_AT_MOST).filter_map(|i| {
+                crate::deep_scan::shell_open(&i.path.display().to_string(), "").err().map(|e| e.to_string())
+            });
+            if let Some(note) = opened_note(items.len(), &failed.collect::<Vec<_>>()) {
+                status(note);
             }
         }
         "explorer" => {
@@ -867,6 +885,19 @@ mod tests {
     fn path_keys_are_stable() {
         assert_eq!(path_key(Path::new(r"C:\a\b.jpg")), path_key(&PathBuf::from(r"C:\a\b.jpg")));
         assert_ne!(path_key(Path::new("a")), path_key(Path::new("b")));
+    }
+
+    #[test]
+    fn opening_says_what_did_not_open() {
+        let bad = |n: usize| (0..n).map(|i| format!("error {i}")).collect::<Vec<_>>();
+        assert_eq!(opened_note(1, &[]), None);
+        assert_eq!(opened_note(8, &[]), None);
+        assert_eq!(opened_note(9, &[]).unwrap(), "Opened the first 8 of 9 items.");
+        assert_eq!(opened_note(1, &bad(1)).unwrap(), "error 0");
+        assert_eq!(opened_note(3, &bad(1)).unwrap(), "Opened 2 of 3 items. error 0");
+        // The limit does not hide the error.
+        assert_eq!(opened_note(9, &bad(2)).unwrap(), "Opened 6 of 9 items. error 0");
+        assert_eq!(opened_note(20, &bad(8)).unwrap(), "Opened 0 of 20 items. error 0");
     }
 
     #[test]

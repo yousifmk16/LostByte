@@ -18,6 +18,10 @@ use super::audio::Gate;
 /// Highest frame rate the preview plays at.
 pub const MAX_FPS: f64 = 30.0;
 
+/// Lowest one: a slide show with a picture every ten seconds must still stop when asked, as a
+/// file that is being played cannot be deleted.
+pub const MIN_FPS: f64 = 2.0;
+
 /// What a media file holds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Info {
@@ -109,7 +113,8 @@ pub fn out_size(w: u32, h: u32, max: u32) -> (u32, u32) {
 /// `fps`, only `frames` of them when given. Sound, subtitles and data are left out.
 pub fn args(path: &Path, start: f64, size: (u32, u32), fps: f64, frames: Option<u32>) -> Vec<OsString> {
     let mut a = input_args(path, start);
-    for s in ["-map", "0:v:0", "-an", "-sn", "-dn"] {
+    // The capital V leaves out cover art, which can come before the video.
+    for s in ["-map", "0:V:0", "-an", "-sn", "-dn"] {
         a.push(s.into());
     }
     a.push("-vf".into());
@@ -214,6 +219,7 @@ mod tests {
         assert!(Path::new(&a[at("-i") + 1]).is_absolute(), "an absolute path cannot look like an option");
         assert_eq!(a[at("-vf") + 1], "fps=30.000,scale=640:360:flags=bilinear");
         assert_eq!(a[at("-frames:v") + 1], "1");
+        assert_eq!(a[at("-map") + 1], "0:V:0", "the video, not a cover before it");
         assert!(a.contains(&"-an".to_string()) && a.ends_with(&["pipe:1".to_string()]));
         let b = args(Path::new("clip.mp4"), 0.0, (2, 2), 25.0, None);
         assert!(!b.iter().any(|x| x == "-ss" || x == "-frames:v"));

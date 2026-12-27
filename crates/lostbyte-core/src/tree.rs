@@ -24,7 +24,9 @@ pub const NO_PARENT: NodeId = NodeId::MAX;
 
 /// Sizes `< BIG_SIZE_SENTINEL` fit directly inside `CompactNode::size_or_idx`.
 /// Larger sizes store `BIG_SIZE_SENTINEL + idx` pointing into `Tree::big_sizes`.
-const BIG_SIZE_SENTINEL: u32 = 0xFFFF_0000;
+/// Half of the numbers are places, so there are always enough: 65,536 of them were not, on a
+/// drive with more files and folders over 4 GB than that.
+const BIG_SIZE_SENTINEL: u32 = 0x8000_0000;
 
 /// Sentinel stored in `dir_and_flags & DIR_MASK` for files.
 const NO_DIR: u32 = 0x7FFF_FFFF;
@@ -401,6 +403,15 @@ fn encode_size(size: u64, big_sizes: &mut Vec<u64>) -> u32 {
         let idx = big_sizes.len() as u32;
         big_sizes.push(size);
         BIG_SIZE_SENTINEL + idx
+    }
+}
+
+#[inline]
+fn decode_size(size_or_idx: u32, big_sizes: &[u64]) -> u64 {
+    if size_or_idx < BIG_SIZE_SENTINEL {
+        u64::from(size_or_idx)
+    } else {
+        big_sizes[(size_or_idx - BIG_SIZE_SENTINEL) as usize]
     }
 }
 
@@ -833,11 +844,7 @@ impl Tree {
 
     #[inline]
     fn decode_size(&self, size_or_idx: u32) -> u64 {
-        if size_or_idx < BIG_SIZE_SENTINEL {
-            u64::from(size_or_idx)
-        } else {
-            self.big_sizes[(size_or_idx - BIG_SIZE_SENTINEL) as usize]
-        }
+        decode_size(size_or_idx, &self.big_sizes)
     }
 
     #[inline]
@@ -1223,6 +1230,18 @@ mod tests {
     }
 
     #[test]
+    fn more_big_sizes_than_sixteen_bits_count() {
+        const FILES: u32 = 70_000;
+        let big = 5u64 << 30;
+        let mut entries = vec![e("R", NO_PARENT, 0, true)];
+        entries.extend((0..FILES).map(|i| e("f", 0, big + u64::from(i), false)));
+        let t = Tree::build(entries, 0);
+        let sizes: Vec<u64> = t.children(0).map(|c| t.node(c).size).collect();
+        assert!(sizes.iter().copied().eq((0..FILES).rev().map(|i| big + u64::from(i))));
+        assert_eq!(t.node(0).size, sizes.iter().sum::<u64>());
+    }
+
+    #[test]
     fn name_arena_multi_block_roundtrip() {
         let mut entries = vec![e("R", NO_PARENT, 0, true)];
         let long = "a".repeat(80);
@@ -1234,6 +1253,40 @@ mod tests {
         for c in t.children(0) {
             let n = t.name(c);
             assert!(n.starts_with("file_") && n.ends_with(".txt"));
+        }
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Every size comes back as it was, however many big ones were stored before it.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn sizes_come_back() {
+        let mut big: Vec<u64> = vec![kani::any(), kani::any()];
+        let (a, b): (u64, u64) = (kani::any(), kani::any());
+        let (x, y) = (encode_size(a, &mut big), encode_size(b, &mut big));
+        assert!(decode_size(x, &big) == a && decode_size(y, &big) == b);
+    }
+
+    /// The place of a big size never runs past the number that holds it, for as many big
+    /// sizes as a tree can have folders.
+    #[kani::proof]
+    fn big_size_places_fit() {
+        let place: u32 = kani::any();
+        kani::assume(place < NO_DIR);
+        assert!(BIG_SIZE_SENTINEL.checked_add(place).is_some());
+    }
+
+    #[kani::proof]
+    fn times_stay_in_order() {
+        let (a, b): (i64, i64) = (kani::any(), kani::any());
+        kani::assume(a <= b);
+        assert!(encode_modified(a) <= encode_modified(b));
+        if (0..=i64::from(u32::MAX)).contains(&a) {
+            assert!(i64::from(encode_modified(a)) == a);
         }
     }
 }
