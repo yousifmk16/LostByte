@@ -563,6 +563,19 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", format::count(n as u64), if n == 1 { one } else { many })
 }
 
+/// What to say after opening `total` items, of which the `failed` ones could not be: nothing when
+/// all of them opened.
+fn opened_note(total: usize, failed: &[String]) -> Option<String> {
+    let opened = total.min(OPEN_AT_MOST) - failed.len();
+    let of = plural(total, "item", "items");
+    match failed {
+        [] if total > OPEN_AT_MOST => Some(format!("Opened the first {OPEN_AT_MOST} of {of}.")),
+        [] => None,
+        [one] if total == 1 => Some(one.clone()),
+        [first, ..] => Some(format!("Opened {opened} of {of}. {first}")),
+    }
+}
+
 /// Text for a mode's line: how many files it takes and, once known, the saving.
 fn mode_detail(mode: Mode, files: usize, saving: Option<u64>) -> String {
     let what = match mode {
@@ -814,13 +827,11 @@ fn run(id: i32, what: &str, items: &[Item]) {
         }
         "preview" => preview(id),
         "open" => {
-            for i in items.iter().take(OPEN_AT_MOST) {
-                if let Err(e) = crate::deep_scan::shell_open(&i.path.display().to_string(), "") {
-                    status(e.to_string());
-                }
-            }
-            if items.len() > OPEN_AT_MOST {
-                status(format!("Opened the first {OPEN_AT_MOST} of {}.", plural(items.len(), "item", "items")));
+            let failed = items.iter().take(OPEN_AT_MOST).filter_map(|i| {
+                crate::deep_scan::shell_open(&i.path.display().to_string(), "").err().map(|e| e.to_string())
+            });
+            if let Some(note) = opened_note(items.len(), &failed.collect::<Vec<_>>()) {
+                status(note);
             }
         }
         "explorer" => {
@@ -874,6 +885,19 @@ mod tests {
     fn path_keys_are_stable() {
         assert_eq!(path_key(Path::new(r"C:\a\b.jpg")), path_key(&PathBuf::from(r"C:\a\b.jpg")));
         assert_ne!(path_key(Path::new("a")), path_key(Path::new("b")));
+    }
+
+    #[test]
+    fn opening_says_what_did_not_open() {
+        let bad = |n: usize| (0..n).map(|i| format!("error {i}")).collect::<Vec<_>>();
+        assert_eq!(opened_note(1, &[]), None);
+        assert_eq!(opened_note(8, &[]), None);
+        assert_eq!(opened_note(9, &[]).unwrap(), "Opened the first 8 of 9 items.");
+        assert_eq!(opened_note(1, &bad(1)).unwrap(), "error 0");
+        assert_eq!(opened_note(3, &bad(1)).unwrap(), "Opened 2 of 3 items. error 0");
+        // The limit does not hide the error.
+        assert_eq!(opened_note(9, &bad(2)).unwrap(), "Opened 6 of 9 items. error 0");
+        assert_eq!(opened_note(20, &bad(8)).unwrap(), "Opened 0 of 20 items. error 0");
     }
 
     #[test]
