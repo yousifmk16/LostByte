@@ -227,7 +227,7 @@ static CACHE_SAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
 
 /// Runs a cache save off the scan critical path. Call [`flush_cache_saves`] before reading back
 /// a cache written moments ago or when exiting the app.
-fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
+pub(crate) fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
     *CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     let res = std::thread::Builder::new().name("lostbyte-cache-save".into()).spawn(move || {
         // Also when the save panics: the app waits for it when it closes.
