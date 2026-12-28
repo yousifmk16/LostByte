@@ -45,10 +45,16 @@ pub struct Walked {
 
 /// [`scan`], with the entries the tree was built from.
 pub fn scan_records(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), ScanError> {
-    match walk_pool() {
+    let walked = match walk_pool() {
         Some(pool) => pool.install(|| scan_here(root, progress)),
         None => scan_here(root, progress),
-    }
+    }?;
+    // Listing is done: from here on more threads do help.
+    let build = || finish(if sys::ids_are_unique(root) { merge_hard_links(walked) } else { walked });
+    Ok(match scan_pool() {
+        Some(pool) => pool.install(build),
+        None => build(),
+    })
 }
 
 type Pool = std::sync::OnceLock<Option<rayon::ThreadPool>>;
@@ -75,7 +81,7 @@ fn pool(at: &'static Pool, most: usize, name: &'static str) -> Option<&'static r
     .as_ref()
 }
 
-fn scan_here(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), ScanError> {
+fn scan_here(root: &Path, progress: &Progress) -> Result<Walked, ScanError> {
     let meta = fs::symlink_metadata(root).map_err(|e| ScanError::Io(root.display().to_string(), e))?;
     if meta.is_file()
         && let (Some(parent), Some(name)) = (root.parent().filter(|p| !p.as_os_str().is_empty()), root.file_name())
@@ -86,7 +92,7 @@ fn scan_here(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), S
             RawEntry { name: name.to_string_lossy().into(), parent: 0, size: meta.len(), is_dir: false, hidden: false, modified: mtime(&meta) },
         ];
         progress.found.store(2, Ordering::Relaxed);
-        return Ok(finish(Walked { ids: vec![0; entries.len()], entries, links: Vec::new(), skipped: 0 }));
+        return Ok(Walked { ids: vec![0; entries.len()], entries, links: Vec::new(), skipped: 0 });
     }
     if !meta.is_dir() {
         return Err(ScanError::NotADirectory(root.display().to_string()));
@@ -97,10 +103,10 @@ fn scan_here(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), S
         return Err(ScanError::Cancelled);
     }
     let top = RawEntry { name: root.display().to_string().into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: mtime(&meta) };
-    let (entries, ids) = flatten(top, listing);
+    let (entries, ids) = flatten(top, listing, progress.found.load(Ordering::Relaxed) as usize);
     let skipped = ctx.errors.into_inner();
     let walked = Walked { entries, ids, links: Vec::new(), skipped };
-    Ok(finish(if sys::ids_are_unique(root) { merge_hard_links(walked) } else { walked }))
+    Ok(walked)
 }
 
 fn finish(walked: Walked) -> (ScanResult, Walked) {
@@ -214,10 +220,13 @@ fn walk_dir(path: sys::DirPath, spot: Option<&Arc<Spot>>, ctx: &Ctx) -> Listing 
     listing
 }
 
-/// Lays the listings out as one entry list (parents by index), the root first.
-fn flatten(top: RawEntry, listing: Listing) -> (Vec<RawEntry>, Vec<u128>) {
-    let mut entries = vec![top];
-    let mut ids = vec![0u128];
+/// Lays the listings out as one entry list (parents by index), the root first. `about` is how many
+/// entries to make room for.
+fn flatten(top: RawEntry, listing: Listing, about: usize) -> (Vec<RawEntry>, Vec<u128>) {
+    let mut entries = Vec::with_capacity(about + 1);
+    entries.push(top);
+    let mut ids = Vec::with_capacity(about + 1);
+    ids.push(0u128);
     let mut stack = vec![(listing, 0 as NodeId)];
     while let Some((l, parent)) = stack.pop() {
         let base = entries.len() as NodeId;
@@ -238,7 +247,7 @@ fn flatten(top: RawEntry, listing: Listing) -> (Vec<RawEntry>, Vec<u128>) {
 /// keeping the largest size seen: NTFS only updates the size in the folder entry of the
 /// link that was last written through. The dropped names go to `links`.
 fn merge_hard_links(walked: Walked) -> Walked {
-    let Walked { mut entries, ids, mut links, skipped } = walked;
+    let Walked { mut entries, mut ids, mut links, skipped } = walked;
     let mut keyed: Vec<(u128, NodeId)> =
         ids.iter().enumerate().filter(|&(i, &id)| id != 0 && !entries[i].is_dir).map(|(i, &id)| (id, i as NodeId)).collect();
     keyed.par_sort_unstable();
@@ -268,16 +277,14 @@ fn merge_hard_links(walked: Walked) -> Walked {
     for (file, parent, _) in &mut links {
         (*file, *parent) = (place(*file), place(*parent));
     }
-    let (entries, ids) = entries
-        .into_iter()
-        .zip(ids)
-        .zip(gone)
-        .filter(|&(_, g)| !g)
-        .map(|((mut e, id), _)| {
-            e.parent = place(e.parent);
-            (e, id)
-        })
-        .unzip();
+    // In place: copying more than a million entries takes longer than looking at them.
+    for e in &mut entries {
+        e.parent = place(e.parent);
+    }
+    let mut left = gone.iter();
+    entries.retain(|_| left.next() != Some(&true));
+    let mut left = gone.iter();
+    ids.retain(|_| left.next() != Some(&true));
     Walked { entries, ids, links, skipped }
 }
 
@@ -838,7 +845,7 @@ mod tests {
         let e = |name: &str, is_dir: bool| RawEntry { name: name.into(), parent: 99, size: u64::from(!is_dir), is_dir, hidden: false, modified: 0 };
         let inner = Listing { entries: vec![e("f2", false)], ids: vec![0], subdirs: vec![] };
         let listing = Listing { entries: vec![e("d", true), e("f1", false)], ids: vec![0, 5], subdirs: vec![inner] };
-        let (entries, ids) = flatten(e("root", true), listing);
+        let (entries, ids) = flatten(e("root", true), listing, 0);
         let got: Vec<_> = entries.iter().map(|e| (&*e.name, e.parent)).collect();
         assert_eq!(got, [("root", 99), ("d", 0), ("f1", 0), ("f2", 1)]);
         assert_eq!(ids, [0, 0, 5, 0]);

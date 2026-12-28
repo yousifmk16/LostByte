@@ -223,6 +223,10 @@ pub fn path_in(dir: &Path, scanned: &Path) -> PathBuf {
 }
 
 pub fn save(dir: &Path, scanned: &Path, labels: &Labels, tree: &Tree, stamp: u64) -> io::Result<()> {
+    write(dir, scanned, &encode(labels, fingerprint(tree), stamp ^ rules_hash()))
+}
+
+fn write(dir: &Path, scanned: &Path, bytes: &[u8]) -> io::Result<()> {
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     fs::create_dir_all(dir)?;
@@ -230,7 +234,7 @@ pub fn save(dir: &Path, scanned: &Path, labels: &Labels, tree: &Tree, stamp: u64
     let mut tmp = target.clone().into_os_string();
     tmp.push(format!(".tmp{}-{seq}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, encode(labels, fingerprint(tree), stamp ^ rules_hash()))?;
+    fs::write(&tmp, bytes)?;
     fs::rename(&tmp, &target).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })
@@ -252,15 +256,19 @@ pub struct LabelTiming {
 }
 
 /// Labels `tree` (the scan of `scanned`): the saved set when it still fits, else a fresh pass
-/// over this PC's rules and installed programs, which is then saved. Saving errors are ignored
-/// (the next run simply labels again).
+/// over this PC's rules and installed programs, which is then saved in the background (see
+/// [`crate::scan::flush_cache_saves`]). Saving errors are ignored (the next run simply labels again).
 pub fn label_with_cache(tree: &Tree, scanned: &Path, dir: &Path) -> (Labels, LabelTiming) {
     let t = Instant::now();
     let stamp = super::installed::installed_stamp();
     if let Some(l) = load(dir, scanned, tree, stamp) {
         return (l, LabelTiming { from_cache: true, ms: t.elapsed().as_secs_f64() * 1000.0 });
     }
-    let labels = label_tree(tree, &Context::this_pc());
-    let _ = save(dir, scanned, &labels, tree, stamp);
+    let (labels, print) = rayon::join(|| label_tree(tree, &Context::this_pc()), || fingerprint(tree));
+    let bytes = encode(&labels, print, stamp ^ rules_hash());
+    let (dir, scanned) = (dir.to_path_buf(), scanned.to_path_buf());
+    crate::scan::spawn_cache_save(move || {
+        let _ = write(&dir, &scanned, &bytes);
+    });
     (labels, LabelTiming { from_cache: false, ms: t.elapsed().as_secs_f64() * 1000.0 })
 }

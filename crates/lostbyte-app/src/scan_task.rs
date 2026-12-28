@@ -74,7 +74,7 @@ pub fn derive(tree: &Tree, path: &std::path::Path, cache_dir: &std::path::Path) 
                 )
             },
         );
-    let items = |ids: &[NodeId]| ids.iter().map(|&id| crate::finder::item(tree, &kinds, id)).collect();
+    let items = |ids: &[NodeId]| ids.par_iter().map(|&id| crate::finder::item(tree, &kinds, id)).collect();
     let biggest_items = [items(&biggest_visible), items(&biggest_all)];
     Derived {
         breakdown,
@@ -194,6 +194,7 @@ pub fn spawn(
     std::thread::Builder::new()
         .name("lostbyte-scan".into())
         .spawn(move || {
+            let began = Instant::now();
             let path = expand(&path);
             let places = scan::split_places(&path.to_string_lossy());
             p.live.expected.store(used(&places), Ordering::Relaxed);
@@ -208,7 +209,7 @@ pub fn spawn(
                 scan::scan_with_cache(&path, &p)
             };
             done.store(true, Ordering::Relaxed);
-            let (result, note) = match scanned {
+            let (mut result, note) = match scanned {
                 Ok(c) => {
                     let note = match (&c.source, c.cache_note) {
                         (Source::Journal(st), _) => Some(format!(
@@ -221,8 +222,13 @@ pub fn spawn(
                 }
                 Err(e) => (Err(e), None),
             };
-            let derived = match &result {
-                Ok(timed) => derive(&timed.result.tree, &path, &cache::default_dir()),
+            let derived = match &mut result {
+                Ok(timed) => {
+                    let derived = derive(&timed.result.tree, &path, &cache::default_dir());
+                    // The time shown is what a person waited for.
+                    timed.elapsed = began.elapsed();
+                    derived
+                }
                 Err(_) => Derived::default(),
             };
             deliver(Outcome {
