@@ -10,6 +10,7 @@ pub mod view;
 use std::collections::HashSet;
 
 use lostbyte_core::format;
+use lostbyte_core::scan::live::REST;
 use lostbyte_core::tree::{NodeId, Tree};
 use lostbyte_core::treemap::{Nest, Nested, Rect, layout_nested};
 use rayon::prelude::*;
@@ -151,6 +152,8 @@ pub struct Drawn {
     /// See [`motion::Shown::key`].
     pub keys: Vec<u64>,
     pub lines: Vec<Line>,
+    /// The block that each line is on.
+    pub line_on: Vec<usize>,
 }
 
 fn nest(scale: f32) -> Nest {
@@ -174,8 +177,10 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
     let blocks = layout_nested(tree, focus, area, &nest(scale), vis);
     let shown: HashSet<NodeId> = blocks.iter().filter(|b| b.rest == 0).map(|b| b.node).collect();
     let mut lines = Vec::new();
+    let mut line_on = Vec::new();
     let mut coats = Vec::with_capacity(blocks.len());
-    for b in &blocks {
+    for (i, b) in blocks.iter().enumerate() {
+        line_on.resize(lines.len(), i.saturating_sub(1));
         if b.head.is_some() {
             coats.push(Coat { color: look.shells[usize::from(b.depth).min(look.shells.len() - 1)], lit: 0.0, corner: 0.0 });
             write_name(tree, b, scale, On::Shell, None, &mut lines);
@@ -214,8 +219,11 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
         let of = part.filter(|&f| f > 0 && coat.lit < 0.98);
         write_name(tree, b, scale, on, of, &mut lines);
     }
-    let keys = motion::keys(&blocks, &tree.path(focus), |b| tree.with_name(b.node, |n| motion::hash(0, n.as_bytes())));
-    Drawn { coats, blocks, keys, lines }
+    line_on.resize(lines.len(), blocks.len().saturating_sub(1));
+    // What stands for small files has the most common ending in its name, which can change.
+    let name = |n: &str| motion::hash(0, if n.starts_with(REST) { b"" } else { n.as_bytes() });
+    let keys = motion::keys(&blocks, &tree.path(focus), |b| tree.with_name(b.node, name));
+    Drawn { coats, blocks, keys, lines, line_on }
 }
 
 /// Rows of the picture that one processor core paints.
@@ -239,9 +247,10 @@ pub fn paint(blocks: &[Shown], w: u32, h: u32, scale: f32, look: &Look, moving: 
 /// they are `moving` the edges are blended, so that slow blocks do not jump from pixel to pixel.
 pub fn paint_into(image: &mut SharedPixelBuffer<Rgb8Pixel>, blocks: &[Shown], scale: f32, look: &Look, moving: bool) {
     let (w, h) = (image.width() as usize, image.height() as usize);
-    let rows = h.div_ceil(rayon::current_num_threads().clamp(1, 6)).max(64);
+    let pool = PAINTERS.as_ref();
+    let rows = h.div_ceil(pool.map_or(1, rayon::ThreadPool::current_num_threads)).max(64);
     let (ground, radius) = (pixel(look.ground), 3.0 * scale);
-    image.make_mut_slice().par_chunks_mut(rows * w).enumerate().for_each(|(i, px)| {
+    let paint = |(i, px): (usize, &mut [Rgb8Pixel])| {
         let top = i * rows;
         let end = top + px.len() / w;
         let mut band = Band { px, w, top, end };
@@ -264,8 +273,20 @@ pub fn paint_into(image: &mut SharedPixelBuffer<Rgb8Pixel>, blocks: &[Shown], sc
                 band.corner(&r, radius, 14.0 * scale * c.corner, look.free);
             }
         }
-    });
+    };
+    let bands = image.make_mut_slice();
+    match pool {
+        Some(p) => p.install(|| bands.par_chunks_mut(rows * w).enumerate().for_each(paint)),
+        None => bands.chunks_mut(rows * w).enumerate().for_each(paint),
+    }
 }
+
+/// The threads that paint. In rayon's own the window would wait for what a scan does there.
+static PAINTERS: std::sync::LazyLock<Option<rayon::ThreadPool>> = std::sync::LazyLock::new(|| {
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 6);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|i| format!("lostbyte-paint-{i}"));
+    pool.start_handler(|_| crate::draw_first()).build().ok()
+});
 
 fn pixel(c: [u8; 3]) -> Rgb8Pixel {
     Rgb8Pixel { r: c[0], g: c[1], b: c[2] }
@@ -288,6 +309,9 @@ pub fn kind_of(tree: &Tree, kinds: &[u8], id: NodeId) -> Bucket {
 pub fn block_name(tree: &Tree, b: &Nested) -> String {
     if b.rest > 0 {
         return format!("{} smaller items", format::count(u64::from(b.rest)));
+    }
+    if tree.with_name(b.node, |n| n.starts_with(REST)) {
+        return "Smaller files".into();
     }
     let mut run: Vec<NodeId> = vec![b.end];
     if b.end != b.node {

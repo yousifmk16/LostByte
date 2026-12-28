@@ -531,6 +531,11 @@ export component AppWindow inherits Window {
     in property <image> treemap-image;
     // The blocks are in their places; while they move there are no names or outlines.
     in property <bool> map-still: true;
+    // The names go along with the blocks.
+    in property <bool> map-riding;
+    // How much of everything a running scan has read, from 0 to 1; -1 when nobody knows.
+    in property <float> scan-share: -1;
+    in property <string> scan-text;
     in property <Frac> hover-block;
     in property <bool> has-hover-block;
     // Size of what Windows marks hidden in this scan, for the Show hidden files switch.
@@ -1209,7 +1214,7 @@ export component AppWindow inherits Window {
                 visible: root.page == 0 && !root.on-list;
                 background: Theme.canvas;
                 map := MapView {
-                    property <length> list-w: root.list-open && root.has-tree ? clamp(parent.width * Prefs.split-list, 300px, max(300px, parent.width - 420px)) : 0px;
+                    property <length> list-w: root.list-open && (root.has-tree || root.scanning) ? clamp(parent.width * Prefs.split-list, 300px, max(300px, parent.width - 420px)) : 0px;
                     x: 8px + (self.list-w > 0px ? self.list-w + 6px : 0px);
                     y: 0px;
                     width: parent.width - 8px - self.x;
@@ -1217,6 +1222,7 @@ export component AppWindow inherits Window {
                     picture: root.treemap-image;
                     lines: root.map-lines;
                     still: root.map-still;
+                    riding: root.map-riding;
                     hover: root.hover-block;
                     has-hover: root.has-hover-block;
                     changed width => { root.treemap-resized(); }
@@ -1237,7 +1243,7 @@ export component AppWindow inherits Window {
                     wheel(x, y, by) => { root.map-wheel(x, y, by); }
                     key(name, ctrl, shift) => { return root.map-key(name, ctrl, shift); }
                 }
-                if root.list-open && root.has-tree: ListPanel {
+                if root.list-open && (root.has-tree || root.scanning): ListPanel {
                     x: 8px;
                     y: 0px;
                     width: map.list-w;
@@ -1306,6 +1312,8 @@ export component AppWindow inherits Window {
                     has-tree: root.has-tree;
                     tight: root.tight;
                     status: root.status;
+                    scan-share: root.scan-share;
+                    scan-text: root.scan-text;
                     lens: root.lens;
                     lens-kind: root.lens-kind;
                     kinds: root.kinds;

@@ -130,6 +130,9 @@ export component Dock inherits Rectangle {
     in property <bool> has-tree;
     in property <bool> tight;
     in property <string> status;
+    // How much a running scan has read, from 0 to 1; -1 when nobody knows.
+    in property <float> scan-share: -1;
+    in property <string> scan-text;
     in property <int> lens;
     in property <string> lens-kind;
     in property <[TypeRow]> kinds;
@@ -175,13 +178,26 @@ export component Dock inherits Rectangle {
             horizontal-stretch: 1;
             alignment: center;
             spacing: 10px;
-            Text { text: "Scanning"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+            HorizontalLayout {
+                spacing: 10px;
+                alignment: start;
+                Text { text: "Scanning"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text { text: root.scan-text; color: Theme.text-soft; vertical-alignment: center; }
+            }
             Rectangle {
                 height: 6px;
                 border-radius: 3px;
                 background: Theme.track;
                 clip: true;
-                Rectangle {
+                if root.scan-share >= 0: Rectangle {
+                    x: 0px;
+                    width: parent.width * root.scan-share;
+                    border-radius: 3px;
+                    background: Theme.text;
+                    opacity: 0.7;
+                    animate width { duration: Theme.animate ? 140ms : 0ms; }
+                }
+                if root.scan-share < 0: Rectangle {
                     x: Theme.animate ? (parent.width + self.width) * mod(animation-tick() / 1600ms, 1) - self.width : 0px;
                     width: Theme.animate ? parent.width * 0.3 : parent.width;
                     border-radius: 3px;

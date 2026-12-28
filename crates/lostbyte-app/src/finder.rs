@@ -146,6 +146,13 @@ pub fn item(tree: &Tree, kinds: &[u8], id: NodeId) -> FileItem {
     }
 }
 
+/// The row of a file made on another thread, which does not know whether the window is dark.
+pub fn colored(mut item: FileItem) -> FileItem {
+    let [r, g, b] = crate::filetype::file_rgb(&item.name);
+    item.swatch = slint::Color::from_rgb_u8(r, g, b);
+    item
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

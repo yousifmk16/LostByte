@@ -12,10 +12,12 @@
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
 
+use super::live::Spot;
 use super::{Progress, ScanError, ScanResult};
 use crate::tree::{FlatEntries, NO_PARENT, NodeId, RawEntry, Tree};
 
@@ -90,7 +92,7 @@ fn scan_here(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), S
         return Err(ScanError::NotADirectory(root.display().to_string()));
     }
     let ctx = Ctx { progress, errors: AtomicU64::new(0), pace: Pace::new() };
-    let listing = walk_dir(sys::root_path(root), &ctx);
+    let listing = walk_dir(sys::root_path(root), progress.live.begin(root).as_ref(), &ctx);
     if progress.cancel.load(Ordering::Relaxed) {
         return Err(ScanError::Cancelled);
     }
@@ -182,7 +184,8 @@ struct Found<'a> {
     id: u128,
 }
 
-fn walk_dir(path: sys::DirPath, ctx: &Ctx) -> Listing {
+/// `spot`: where this folder counts in [`super::live`], when somebody looks.
+fn walk_dir(path: sys::DirPath, spot: Option<&Arc<Spot>>, ctx: &Ctx) -> Listing {
     let mut listing = Listing::default();
     if ctx.progress.cancel.load(Ordering::Relaxed) {
         return listing;
@@ -202,10 +205,11 @@ fn walk_dir(path: sys::DirPath, ctx: &Ctx) -> Listing {
         ctx.errors.fetch_add(errors, Ordering::Relaxed);
     }
     ctx.progress.found.fetch_add(listing.entries.len() as u64, Ordering::Relaxed);
+    let spots = spot.map(|s| ctx.progress.live.folder(s, &listing.entries)).unwrap_or_default();
     listing.subdirs = match sub_paths.len() {
         0 => Vec::new(),
-        1 => vec![walk_dir(sub_paths.pop().unwrap(), ctx)],
-        _ => ctx.pace.run(|| sub_paths.into_par_iter().map(|p| walk_dir(p, ctx)).collect()),
+        1 => vec![walk_dir(sub_paths.pop().unwrap(), spots.first(), ctx)],
+        _ => ctx.pace.run(|| sub_paths.into_par_iter().enumerate().map(|(i, p)| walk_dir(p, spots.get(i), ctx)).collect()),
     };
     listing
 }
