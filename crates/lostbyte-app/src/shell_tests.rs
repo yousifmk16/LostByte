@@ -30,9 +30,9 @@ fn key(page: &Page, key: Key) {
     page.let_go(key);
 }
 
-/// Opens the menu (left of the window's own buttons, 1200 wide) and goes down `n` lines.
+/// Opens the menu (the app icon at the top left) and goes down `n` lines.
 fn menu(page: &Page, n: usize) -> &AppWindow {
-    click(page, 1200.0 - 144.0 - 8.0 - 18.0, 30.0);
+    click(page, 30.0, 30.0);
     for _ in 0..n {
         key(page, Key::DownArrow);
     }
@@ -47,7 +47,7 @@ fn the_menu_opens_every_page_from_the_keyboard() {
         key(&page, Key::Return);
         assert_eq!(ui.get_page(), n as i32);
         // The way back is next to the name.
-        click(&page, 190.0, 30.0);
+        click(&page, 120.0, 30.0);
         assert_eq!(ui.get_page(), 0, "back from {n}");
     }
 }
@@ -62,11 +62,11 @@ fn escape_closes_the_menu_and_export_waits_for_a_scan() {
     key(&page, Key::Escape);
     key(&page, Key::Return);
     assert_eq!(page.ui.get_page(), 0);
-    // Without a scan the export line is passed over: six down is About.
+    // Without a scan the export line is passed over: six down is the first line again.
     menu(&page, 6);
     key(&page, Key::Return);
-    assert_eq!(exported.get(), 0);
-    key(&page, Key::Escape);
+    assert_eq!((exported.get(), page.ui.get_page()), (0, 1));
+    page.ui.set_page(0);
     page.ui.set_has_tree(true);
     menu(&page, 6);
     key(&page, Key::Return);

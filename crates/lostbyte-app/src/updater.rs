@@ -607,7 +607,7 @@ fn render(ui: &AppWindow) {
                 u.set_busy(false);
                 u.set_staged(false);
                 u.set_can_stop_resume(false);
-                u.set_status_text(format!("LostByte v{} · checks GitHub Releases safely.", current_version()).into());
+                u.set_status_text("Looks for new versions on GitHub.".into());
                 u.set_action_label("Check for updates".into());
             }
             Phase::Checking => {
