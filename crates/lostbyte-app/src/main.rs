@@ -389,7 +389,7 @@ fn main() -> Result<(), slint::PlatformError> {
     map::view::connect(&ui, &app);
     gain::connect(&ui);
     cleanup::connect(&ui);
-    open_mode(&ui, &view);
+    open_main_page(&ui, &view);
     analyze_actions::connect(&ui, &app, &view);
     shell_menu::connect(&ui);
     history_view::connect(&ui);
@@ -496,7 +496,6 @@ fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
 /// Shows `id` from Biggest files or the search: selects it in the tree (opening its folders),
 /// and zooms the treemap to its folder.
 fn find(ui: &AppWindow, app: &Shared, id: NodeId) {
-    // In Clean up the map is behind "Explore all folders".
     ui.set_explore(true);
     map::view::reveal(ui, app, id);
 }
@@ -508,16 +507,18 @@ fn settle_rows(app: &Shared) {
     a.fresh_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || m.settle());
 }
 
-/// Opens the chosen mode, or asks for it the first time. The question counts as asked once it
-/// shows: closing the window without an answer keeps the Map.
-fn open_mode(ui: &AppWindow, view: &View) {
-    let s = settings::current();
-    ui.set_choosing(s.mode == Mode::Unset);
-    let mode = if s.mode == Mode::Unset { Mode::Map } else { s.mode };
-    ui.set_clean(mode == Mode::CleanUp);
-    let s = Settings { mode, ..s };
-    settings::view::write_prefs(ui, &s);
-    view.apply(ui, s);
+/// Opens the main page that was used last, and remembers it when it changes.
+fn open_main_page(ui: &AppWindow, view: &Rc<View>) {
+    ui.set_explore(settings::current().mode == Mode::Explore);
+    let (w, v) = (ui.as_weak(), view.clone());
+    ui.on_explore_changed(move |explore| {
+        let Some(ui) = w.upgrade() else { return };
+        let mode = if explore { Mode::Explore } else { Mode::FreeUp };
+        let s = settings::current();
+        if s.mode != mode {
+            v.apply(&ui, Settings { mode, ..s });
+        }
+    });
 }
 
 fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
@@ -535,12 +536,6 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         }
         if recolor {
             show_kind_colors(ui, &a);
-        }
-        let clean = s.mode == Mode::CleanUp;
-        if ui.get_clean() != clean {
-            ui.set_clean(clean);
-            ui.set_explore(false);
-            cleanup::refresh(ui);
         }
         // The map also shows the palette.
         render_treemap(ui, &a, Zoom::None);

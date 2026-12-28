@@ -50,7 +50,7 @@ impl TrashItem {
     }
 }
 
-/// What a clean-up covers. The Clean up mode does one part at a time.
+/// What a clean-up covers. The Free up page does one part at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
     All,
@@ -401,7 +401,7 @@ pub fn request_clean(scope: Scope) {
     }
 }
 
-/// The build folders for the Clean up mode, largest first.
+/// The build folders for the Free up page, largest first.
 pub fn builds_sheet() -> Sheet {
     with_ctl(|c| {
         let mut rows: Vec<Row> = c
@@ -423,7 +423,7 @@ pub fn builds_sheet() -> Sheet {
     })
 }
 
-/// The locations with temporary files for the Clean up mode, in the page's order.
+/// The locations with temporary files for the Free up page, in the page's order.
 pub fn temp_sheet() -> Sheet {
     with_ctl(|c| {
         let rows: Vec<Row> = c

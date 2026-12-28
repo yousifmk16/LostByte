@@ -12,6 +12,7 @@ use crate::{ListSel, TempFilesState, Zoom};
 fn open() -> Scanned {
     let s = Scanned::open();
     let ui = &s.page.ui;
+    ui.set_explore(true);
     view::connect(ui, &s.app);
     crate::temp_files_view::connect(ui);
     crate::preview::connect(ui);
@@ -377,7 +378,7 @@ fn the_biggest_files_and_the_map_share_one_selection() {
 fn the_clean_up_list_works_with_mouse_and_keyboard() {
     let s = open();
     let ui = &s.page.ui;
-    ui.set_clean(true);
+    ui.set_explore(false);
     crate::cleanup::connect(ui);
     crate::temp_files_view::set_builds(&[(s.dir().join("one"), 3000), (s.dir().join("two"), 5000)]);
     let c = ui.global::<crate::CleanState>();
@@ -414,7 +415,7 @@ fn only_you_can_decide_ticks_nothing_and_asks() {
     use crate::choices::tests::{NOW, game, labels, tree_of};
     let s = open();
     let ui = &s.page.ui;
-    ui.set_clean(true);
+    ui.set_explore(false);
     crate::cleanup::connect(ui);
     crate::cleanup::set_now(NOW);
     let gb = 1u64 << 30;
@@ -457,7 +458,7 @@ fn only_you_can_decide_ticks_nothing_and_asks() {
     c.invoke_all_toggled();
     assert_eq!(ticks(), [false, false]);
 
-    // A tile opens the map there, and the way back is one step.
+    // A tile opens the map there.
     assert!(!ui.get_explore());
     c.invoke_explored(0);
     assert!(ui.get_explore());
@@ -468,7 +469,7 @@ fn only_you_can_decide_ticks_nothing_and_asks() {
 }
 
 #[test]
-fn the_first_open_asks_once_and_settings_switch_the_mode() {
+fn the_page_used_last_opens_next_time() {
     use crate::settings::{self, Mode, Settings, view};
     let s = open();
     let ui = &s.page.ui;
@@ -477,28 +478,43 @@ fn the_first_open_asks_once_and_settings_switch_the_mode() {
     crate::connect_settings(ui, &s.app, &v);
     crate::cleanup::connect(ui);
 
-    crate::open_mode(ui, &v);
-    assert!(ui.get_choosing() && !ui.get_clean());
-    assert_eq!(settings::current().mode, Mode::Map, "closing now counts as asked");
+    crate::open_main_page(ui, &v);
     s.page.wait(100);
-    s.page.hold(slint::platform::Key::Return);
-    s.page.let_go(slint::platform::Key::Return);
-    assert!(ui.get_choosing(), "nothing is chosen in advance");
-
-    let prefs = ui.global::<crate::Prefs>();
-    prefs.set_mode(2);
-    prefs.invoke_changed();
-    assert!(ui.get_clean());
+    assert!(!ui.get_explore(), "Free up is first");
     ui.set_explore(true);
-    crate::open_mode(ui, &v);
-    assert!(!ui.get_choosing(), "asked once");
-    assert!(ui.get_clean());
+    s.page.wait(100);
+    assert_eq!(settings::current().mode, Mode::Explore);
+    ui.global::<crate::Prefs>().invoke_changed();
+    ui.global::<crate::Prefs>().invoke_reset();
+    s.page.wait(100);
+    assert_eq!((settings::current().mode, ui.get_explore()), (Mode::Explore, true), "a reset keeps the page");
+    ui.set_explore(false);
+    s.page.wait(100);
+    assert_eq!(settings::current().mode, Mode::FreeUp);
+}
 
-    prefs.invoke_reset();
-    assert_eq!((settings::current().mode, ui.get_clean()), (Mode::CleanUp, true), "a reset keeps the mode");
-    prefs.set_mode(1);
-    prefs.invoke_changed();
-    assert!(!ui.get_clean() && !ui.get_explore());
+#[test]
+fn the_switch_in_the_top_bar_changes_the_page_with_mouse_and_keyboard() {
+    let s = open();
+    let ui = &s.page.ui;
+    ui.show().unwrap();
+    crate::cleanup::connect(ui);
+    let middle = ui.window().size().to_logical(ui.window().scale_factor()).width / 2.0;
+    press(&s, LogicalPosition::new(middle - 50.0, 30.0), PointerEventButton::Left);
+    s.page.wait(200);
+    assert!(!ui.get_explore());
+    // The map stays where it was.
+    let focus = s.app.borrow().focus;
+    press(&s, LogicalPosition::new(middle + 50.0, 30.0), PointerEventButton::Left);
+    s.page.wait(200);
+    assert!(ui.get_explore());
+    assert_eq!(s.app.borrow().focus, focus);
+    // From another page it goes straight to the one pressed.
+    ui.set_page(4);
+    s.page.wait(200);
+    press(&s, LogicalPosition::new(middle - 50.0, 30.0), PointerEventButton::Left);
+    s.page.wait(200);
+    assert_eq!((ui.get_page(), ui.get_explore()), (0, false));
 }
 
 #[test]

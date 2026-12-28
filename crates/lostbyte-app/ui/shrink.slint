@@ -267,7 +267,7 @@ export global ShrinkState {
     callback expand-toggled(int);
     callback file-toggled(int);
     callback more-files-clicked();
-    // Clean up asks how to shrink before it starts.
+    // Free up asks how to shrink before it starts.
     in-out property <bool> ask;
     callback start();
     callback pause();
@@ -1246,7 +1246,7 @@ component RightOptionsCard inherits Card {
     }
 }
 
-// Asked before a run is started from Clean up: how to shrink, already filled in.
+// Asked before a run is started from Free up: how to shrink, already filled in.
 export component ShrinkAsk inherits Rectangle {
     // Open "All options", the Shrink page.
     callback more();

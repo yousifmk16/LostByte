@@ -1,4 +1,4 @@
-// The Clean up mode: how much can come back, as a stack of four parts sized by amount, and the
+// The Free up page: how much can come back, as a stack of four parts sized by amount, and the
 // things in the chosen part beside it, with ticks and one button.
 // Rust side: src/cleanup.rs. Yellow means space you can get back, and nothing else.
 
@@ -73,7 +73,7 @@ export global CleanState {
     callback explored(int);
 }
 
-// The number the mode's own list has among the lists that can hold the keyboard.
+// The number the page's own list has among the lists that can hold the keyboard.
 global CleanKeys {
     out property <int> list: 10;
 }
@@ -717,22 +717,25 @@ component Tile inherits Rectangle {
     in property <CleanTile> tile;
     callback clicked();
     border-radius: 6px;
-    background: ta.has-hover ? Theme.hover : root.tile.rest ? transparent : Theme.card;
+    background: ta.has-hover && !root.tile.rest ? Theme.hover : root.tile.rest ? transparent : Theme.card;
     border-width: root.tile.rest ? 1px : 0px;
     border-color: Theme.line-strong;
     clip: true;
+    // "Other" is only a number.
     accessible-role: button;
+    accessible-enabled: !root.tile.rest;
     accessible-label: root.tile.name + ", " + root.tile.size;
     accessible-description: root.tile.path;
-    accessible-action-default => { root.clicked(); }
+    accessible-action-default => { if (!root.tile.rest) { root.clicked(); } }
     forward-focus: fs;
     fs := FocusScope {
+        enabled: !root.tile.rest;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
             reject
         }
     }
-    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    ta := TouchArea { enabled: !root.tile.rest; mouse-cursor: self.enabled ? pointer : default; clicked => { root.clicked(); } }
     Text { x: 10px; y: 5px; width: parent.width - 16px; text: root.tile.name; font-weight: 600; color: Theme.text; overflow: elide; }
     Text { x: 10px; y: 24px; width: parent.width - 16px; text: root.tile.size; font-size: Theme.font-small; color: Theme.text-soft; overflow: elide; }
     if root.tile.freed > 0: Rectangle {
@@ -746,19 +749,9 @@ component Tile inherits Rectangle {
 }
 
 component Largest inherits Rectangle {
-    callback explore();
     property <float> gaps: max(0, CleanState.largest.length - 1) * 4;
     Text { x: 0px; y: 0px; height: 24px; text: "Largest things"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
     Text { x: 124px; y: 0px; height: 24px; text: "Yellow is the part counted above"; font-size: Theme.font-small; color: Theme.text-soft; vertical-alignment: center; }
-    link := BarButton {
-        x: parent.width - self.width;
-        y: -4px;
-        width: link-text.preferred-width + 16px;
-        height: 28px;
-        label: "Explore all folders";
-        clicked => { root.explore(); }
-        link-text := Text { text: "Explore all folders"; color: Theme.link; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
-    }
     HorizontalLayout {
         x: 0px;
         y: 28px;
@@ -769,7 +762,7 @@ component Largest inherits Rectangle {
             horizontal-stretch: 0;
             width: max(8px, (parent.width - root.gaps * 1px) * t.share);
             tile: t;
-            clicked => { if (t.rest) { root.explore(); } else { CleanState.explored(i); } }
+            clicked => { CleanState.explored(i); }
         }
     }
 }
@@ -856,7 +849,6 @@ export component CleanUp inherits Rectangle {
         y: parent.height - 82px;
         width: parent.width - 24px;
         height: 80px;
-        explore => { CleanState.explored(-1); }
     }
     Sheet {
         x: root.left;

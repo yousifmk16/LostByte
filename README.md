@@ -4,7 +4,7 @@ Fast Windows disk analyzer, media shrinker, and cleanup utility built with Rust 
 
 ## Features
 
-- **Two ways to work:** **Map** shows your drive as named blocks you can walk through. **Clean up** lists what you can get back, with ticks and one button. LostByte asks which one you want the first time it opens, and Settings changes it.
+- **Two pages:** **Free up** lists what you can get back, with ticks and one button. **Explore** shows your drive as named blocks you can walk through. A switch at the top changes between them, and LostByte opens on the one you used last.
 - **Fast Disk Analyzer (NTFS MFT + Treemap):** Reads the NTFS Master File Table directly when run as administrator (with automatic folder-walk fallback for standard users), combines multiple drives in one view, and renders an interactive treemap with a compact 20-byte-per-node memory footprint and block-compressed names (~7–10 MB working set).
 - **Shrink (Media & PDF Compression):** Compress videos (AV1, H.265, H.264 — Fast & Slow modes, optional Expert Mode with CRF, speed preset, and audio bitrate controls), JPEG/PNG images, and PDFs in place while keeping original names, dates, and metadata. LostByte detects what kind of video each file is (phone, screen, game, film, animation, HDR) and tests short samples to find the smallest version that still looks the same; each video can also have its own settings. Game/app videos start unchecked, and files and nested folders can be dragged in.
 - **Live CPU Control:** Auto-detects your PC's logical processor count and lets you cap encoding CPU usage live (1%–100%) using Windows Job Objects.

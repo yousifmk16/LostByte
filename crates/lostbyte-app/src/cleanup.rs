@@ -1,4 +1,4 @@
-//! The Clean up mode: what can be freed as a stack of four parts, and beside it the things in
+//! The Free up page: what can be freed as a stack of four parts, and beside it the things in
 //! the chosen part, with ticks and one button. The numbers come from [`crate::gain`]; the
 //! ticks, the questions and the work belong to the Shrink and Temporary files pages.
 
@@ -196,7 +196,7 @@ pub fn connect(ui: &AppWindow) {
     refresh(ui);
 }
 
-/// Opens "Explore all folders", at `id` or at the whole scan.
+/// Opens Explore, at `id` or at the whole scan.
 fn explore(ui: &AppWindow, id: Option<NodeId>) {
     let (Some(app), Some((tree, _))) = (crate::map::view::app(), crate::map::view::scan()) else { return };
     ui.set_explore(true);
@@ -386,9 +386,6 @@ fn button(slab: i32, n: usize, gives: u64, run: bool) -> String {
 
 /// Shows the stack and the chosen part anew. Cheap enough to call after every tick.
 pub fn refresh(ui: &AppWindow) {
-    if !ui.get_clean() {
-        return;
-    }
     look_at_scan();
     show_around(ui);
     let s = ui.global::<CleanState>();

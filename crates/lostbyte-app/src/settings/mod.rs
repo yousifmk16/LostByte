@@ -78,13 +78,15 @@ pub enum TreemapColor {
     Age,
 }
 
-/// Which of the two main screens opens. `Unset` until the window has asked, which it does once.
+/// The main page that was used last, and opens next time: Free up (`clean-up` in the file, from
+/// when the two were modes) or Explore (`map`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
-    Unset,
-    Map,
-    CleanUp,
+    #[serde(rename = "map")]
+    Explore,
+    #[serde(rename = "clean-up")]
+    FreeUp,
 }
 
 /// Light or dark, whatever the palette. `System` follows the app mode chosen in Windows.
@@ -144,7 +146,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             version: VERSION,
-            mode: Mode::Unset,
+            mode: Mode::FreeUp,
             palette: palette::DEFAULT_PALETTE.into(),
             appearance: Appearance::System,
             accent: palette::PALETTE_ACCENT.into(),
@@ -327,12 +329,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_mode_is_unset_until_chosen_and_survives_a_bad_value() {
+    fn the_page_of_an_older_mode_opens_and_a_bad_value_is_free_up() {
         let mode = |v| Settings::from_value(v).mode;
-        assert_eq!(mode(json!({"version": 3, "palette": "nord"})), Mode::Unset, "an update asks once");
-        assert_eq!(mode(json!({"version": 3, "mode": "clean-up"})), Mode::CleanUp);
-        assert_eq!(mode(json!({"version": 3, "mode": "map"})), Mode::Map);
-        assert_eq!(mode(json!({"version": 3, "mode": "other"})), Mode::Unset);
+        assert_eq!(mode(json!({"version": 3, "palette": "nord"})), Mode::FreeUp);
+        assert_eq!(mode(json!({"version": 3, "mode": "clean-up"})), Mode::FreeUp);
+        assert_eq!(mode(json!({"version": 3, "mode": "map"})), Mode::Explore);
+        assert_eq!(mode(json!({"version": 3, "mode": "other"})), Mode::FreeUp);
     }
 
     #[test]
