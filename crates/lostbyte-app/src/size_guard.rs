@@ -15,6 +15,8 @@ pub enum DropEvent {
     Cancel,
     Drop(PathBuf),
     Maximized(bool),
+    /// Windows switched between light and dark.
+    ThemeChanged,
 }
 
 pub fn sane(w: u32, h: u32) -> bool {
@@ -41,6 +43,10 @@ pub fn install(window: &slint::Window, mut on_drop: impl FnMut(DropEvent) + 'sta
                 w.with_winit_window(|ww| ww.request_inner_size(back));
             }
             EventResult::PreventDefault
+        }
+        WindowEvent::ThemeChanged(_) => {
+            on_drop(DropEvent::ThemeChanged);
+            EventResult::Propagate
         }
         WindowEvent::HoveredFile(_) => {
             on_drop(DropEvent::Hover);

@@ -65,21 +65,49 @@ impl Bucket {
         }
     }
 
-    /// Base color as RGB.
+    /// Its color in the window as it is now, light or dark; see [`set_dark`].
     pub fn rgb(self) -> [u8; 3] {
-        match self {
-            Bucket::Video => [235, 87, 87],        // coral red
-            Bucket::Image => [46, 189, 133],       // emerald
-            Bucket::Audio => [176, 96, 232],       // violet
-            Bucket::Archive => [242, 169, 59],     // amber
-            Bucket::Document => [77, 144, 254],    // blue
-            Bucket::Code => [38, 198, 218],        // cyan
-            Bucket::Executable => [255, 120, 72],  // orange
-            Bucket::Data => [236, 99, 168],        // pink
-            Bucket::System => [156, 204, 101],     // lime
-            Bucket::Other => [120, 132, 158],      // slate (no-extension files)
-        }
+        self.rgb_in(DARK.get())
     }
+
+    /// Its color in dark or in light, the same in every palette. None of them is near the
+    /// yellow of space that can be freed.
+    pub fn rgb_in(self, dark: bool) -> [u8; 3] {
+        let [_, r, g, b] = (match (self, dark) {
+            (Bucket::Video, true) => 0xf79179u32,
+            (Bucket::Video, false) => 0x72c4b6,
+            (Bucket::Image, true) => 0x93d6a3,
+            (Bucket::Image, false) => 0xefa0aa,
+            (Bucket::Audio, true) => 0xf3acd2,
+            (Bucket::Audio, false) => 0x9fcd8a,
+            (Bucket::Archive, true) => 0xdfb48c,
+            (Bucket::Archive, false) => 0xc9a6d8,
+            (Bucket::Document, true) => 0xe6e4dc,
+            (Bucket::Document, false) => 0xdbb18d,
+            (Bucket::Code, true) => 0xbaaaf4,
+            (Bucket::Code, false) => 0xa3a8ea,
+            (Bucket::Executable, true) => 0x5fcac5,
+            (Bucket::Executable, false) => 0x82c6ea,
+            (Bucket::Data, true) => 0x8ec6ef,
+            (Bucket::Data, false) => 0x93b4dc,
+            (Bucket::System, true) => 0xa3b4bf,
+            (Bucket::System, false) => 0xabb5be,
+            (Bucket::Other, true) => 0x8fa9a5,
+            (Bucket::Other, false) => 0xcdd5db,
+        })
+        .to_be_bytes();
+        [r, g, b]
+    }
+}
+
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The window turned dark or light: [`Bucket::rgb`] follows. For the window's thread, which
+/// draws everything. Tells whether it was different before.
+pub fn set_dark(dark: bool) -> bool {
+    DARK.replace(dark) != dark
 }
 
 /// Color of a folder whose contents could not be classified (empty or unreadable).

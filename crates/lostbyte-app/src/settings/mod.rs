@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -76,6 +76,15 @@ pub enum TreemapColor {
     Age,
 }
 
+/// Light or dark, whatever the palette. `System` follows the app mode chosen in Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
 /// Older files may still hold `backdrop`, `effect-strength` and `renderer` (the removed glass
 /// backdrop, see `docs/glass-backdrop-removed.md`); `from_value` skips them and the next save
 /// drops them.
@@ -84,6 +93,7 @@ pub enum TreemapColor {
 pub struct Settings {
     pub version: u32,
     pub palette: String,
+    pub appearance: Appearance,
     pub accent: String,
     pub motion: Motion,
     pub animation_speed: f32,
@@ -129,6 +139,7 @@ impl Default for Settings {
         Settings {
             version: VERSION,
             palette: palette::DEFAULT_PALETTE.into(),
+            appearance: Appearance::System,
             accent: palette::PALETTE_ACCENT.into(),
             motion: Motion::Full,
             animation_speed: 1.0,
@@ -194,6 +205,7 @@ impl Settings {
             }
         }
         take(map, "palette", &mut s.palette);
+        take(map, "appearance", &mut s.appearance);
         take(map, "accent", &mut s.accent);
         take(map, "motion", &mut s.motion);
         take(map, "animation-speed", &mut s.animation_speed);
@@ -216,6 +228,20 @@ impl Settings {
         take(map, "split-tree", &mut s.split_tree);
         take(map, "split-side", &mut s.split_side);
         s.sanitized()
+    }
+
+    /// Whether the window is dark now.
+    pub fn dark(&self) -> bool {
+        match self.appearance {
+            Appearance::System => window::system_dark(),
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
+    }
+
+    /// The colors in use now.
+    pub fn tokens(&self) -> palette::Tokens {
+        palette::tokens(&self.palette, &self.accent, self.dark())
     }
 
     pub fn motion_factor(&self) -> f32 {
@@ -263,6 +289,16 @@ pub fn migrate(value: Value) -> Value {
                 .or_insert(Value::String("reduced".into()));
         }
     }
+    if version < 3 {
+        // Light or dark came with the palette: Daylight was the light one. Without a palette
+        // the file meant Graphite, the default then.
+        let was = map.get("palette").and_then(Value::as_str).unwrap_or("graphite").to_string();
+        let light = was == "daylight";
+        if light || !map.contains_key("palette") {
+            map.insert("palette".into(), Value::from("graphite"));
+        }
+        map.entry("appearance").or_insert_with(|| Value::from(if light { "light" } else { "dark" }));
+    }
     map.insert("version".into(), Value::from(VERSION));
     Value::Object(map)
 }
@@ -288,7 +324,8 @@ mod tests {
     fn defaults_round_trip() {
         let s = Settings::default();
         let v = serde_json::to_value(&s).unwrap();
-        assert_eq!(v["palette"], "graphite");
+        assert_eq!(v["palette"], "tide");
+        assert_eq!(v["appearance"], "system");
         assert!(v.get("backdrop").is_none());
         assert_eq!(v["treemap-style"], "cushion");
         assert_eq!(Settings::from_value(v), s);
@@ -298,6 +335,7 @@ mod tests {
     fn every_field_round_trips() {
         let s = Settings {
             palette: "nord".into(),
+            appearance: Appearance::Light,
             accent: "teal".into(),
             motion: Motion::Reduced,
             animation_speed: 1.5,
@@ -328,7 +366,8 @@ mod tests {
     #[test]
     fn bad_values_fall_back_per_field() {
         let s = Settings::from_value(json!({
-            "version": 2,
+            "version": 3,
+            "appearance": "dusk",
             "palette": "nope",
             "accent": 7,
             "animation-speed": -1,
@@ -341,6 +380,7 @@ mod tests {
         }));
         let d = Settings::default();
         assert_eq!(s.palette, d.palette);
+        assert_eq!(s.appearance, d.appearance);
         assert_eq!(s.accent, d.accent);
         assert_eq!(s.animation_speed, 0.25);
         assert_eq!(s.ui_scale, 0.75);
@@ -413,6 +453,7 @@ mod tests {
             s,
             Settings {
                 palette: "nord".into(),
+                appearance: Appearance::Dark,
                 ..Settings::default()
             }
         );
@@ -437,6 +478,29 @@ mod tests {
         assert_eq!(s.motion, Motion::Reduced);
         assert!(!s.confirm_before_delete);
         assert_eq!(s.version, VERSION);
+    }
+
+    #[test]
+    fn light_or_dark_moves_out_of_the_palette() {
+        let from = |v: Value| {
+            let s = Settings::from_value(v);
+            (s.palette.clone(), s.appearance)
+        };
+        assert_eq!(from(json!({"version": 2, "palette": "daylight"})), ("graphite".into(), Appearance::Light));
+        assert_eq!(from(json!({"version": 2, "palette": "nord"})), ("nord".into(), Appearance::Dark));
+        assert_eq!(from(json!({"version": 2})), ("graphite".into(), Appearance::Dark), "the old default stays");
+        assert_eq!(from(json!({"theme": "daylight"})), ("graphite".into(), Appearance::Light), "version 1");
+        assert_eq!(from(json!({"version": 3, "palette": "nord", "appearance": "light"})), ("nord".into(), Appearance::Light));
+    }
+
+    #[test]
+    fn every_palette_opens_light_and_dark() {
+        for p in &palette::PALETTES {
+            for (appearance, dark) in [(Appearance::Light, false), (Appearance::Dark, true)] {
+                let s = Settings { palette: p.id.into(), appearance, ..Settings::default() };
+                assert_eq!((s.dark(), s.tokens().dark), (dark, dark), "{}", p.id);
+            }
+        }
     }
 
     #[test]

@@ -295,6 +295,13 @@ impl TreeModel {
 
     /// Shows or leaves out what Windows marks hidden. The rows start over from the root, with
     /// the selection opened again if it is still shown.
+    /// The colors of the kinds changed.
+    pub fn recolor(&self) {
+        for i in 0..self.row_count() {
+            self.notify.row_changed(i);
+        }
+    }
+
     pub fn set_show_hidden(&self, show: bool) {
         if self.show_hidden.replace(show) == show {
             return;

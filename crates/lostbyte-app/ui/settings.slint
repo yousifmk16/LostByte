@@ -4,7 +4,6 @@ import { FocusRing, Theme, ThemedButton, Card, Enter } from "theme.slint";
 export struct PaletteInfo {
     id: string,
     name: string,
-    dark: bool,
     canvas: color,
     surface: color,
     panel: color,
@@ -23,7 +22,9 @@ export struct AccentInfo {
 export global Prefs {
     in property <[PaletteInfo]> palettes;
     in property <[AccentInfo]> accents;
-    in-out property <string> palette: "graphite";
+    in-out property <string> palette: "tide";
+    // 0 follow Windows, 1 light, 2 dark; every palette has both.
+    in-out property <int> appearance: 0;
     in-out property <string> accent: "palette";
     in-out property <int> motion: 0;
     in-out property <float> animation-speed: 1;
@@ -483,7 +484,22 @@ export component SettingsPage inherits Rectangle {
                         VerticalLayout {
                             padding: 20px;
                             spacing: 12px;
-                            SectionTitle { title: "Color palette"; }
+                            SectionTitle { title: "Colors"; }
+                            Row {
+                                title: "Light or dark";
+                                hint: "Every color theme below has both.";
+                                Segmented {
+                                    width: 360px;
+                                    options: ["Like Windows", "Light", "Dark"];
+                                    accessible-name: "Light or dark";
+                                    index: Prefs.appearance;
+                                    picked(i) => {
+                                        Prefs.appearance = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
                             palette-wrap := Rectangle {
                                 property <int> per-row: max(1, floor(self.width / 152px));
                                 height: ceil(Prefs.palettes.length / self.per-row) * 116px;
