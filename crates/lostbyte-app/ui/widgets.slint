@@ -328,9 +328,9 @@ export component InfoLine inherits HorizontalLayout {
 }
 
 export component ColumnHeader inherits Text {
-    font-size: Theme.modern ? Theme.font-small : Theme.font-small - 1px;
+    font-size: Theme.font-small;
     font-weight: 600;
-    letter-spacing: Theme.modern ? 0px : 0.9px;
+    letter-spacing: 0px;
     color: Theme.text-muted;
     vertical-alignment: center;
 }
@@ -354,14 +354,6 @@ export component PageHeader inherits HorizontalLayout {
         horizontal-stretch: 1;
         alignment: center;
         spacing: 3px;
-        // The top bar names the page in the new look.
-        if !Theme.modern: Text {
-            text: root.title;
-            font-size: Theme.font-large;
-            font-weight: 700;
-            color: Theme.text;
-            overflow: elide;
-        }
         if root.subtitle != "": Text {
             text: root.subtitle;
             color: Theme.text-muted;
@@ -377,7 +369,7 @@ export component CardTitle inherits HorizontalLayout {
     in property <string> title;
     in property <string> note;
     spacing: 10px;
-    Text { text: Theme.modern ? root.title : root.title.to-uppercase(); font-size: Theme.modern ? Theme.font-title : Theme.font-small; font-weight: 700; letter-spacing: Theme.modern ? 0px : 0.9px; color: Theme.modern ? Theme.text : Theme.text-muted; vertical-alignment: center; }
+    Text { text: root.title; font-size: Theme.font-title; font-weight: 700; letter-spacing: 0px; color: Theme.text; vertical-alignment: center; }
     Text {
         horizontal-stretch: 1;
         text: root.note;

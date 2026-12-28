@@ -48,9 +48,9 @@ export global ListSel {
     in-out property <length> wheel-by;
     // The keyboard moved to this row; its list scrolls until the row shows. `reveal-count`
     // goes up each time, so the same row can be asked for again.
-    in property <int> reveal-list: -1;
-    in property <int> reveal-row;
-    in property <int> reveal-count;
+    in-out property <int> reveal-list: -1;
+    in-out property <int> reveal-row;
+    in-out property <int> reveal-count;
     // Double-click: preview.
     callback activated(int, int);
     // list, row, where in the window

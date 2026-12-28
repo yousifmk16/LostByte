@@ -49,10 +49,6 @@ export global Prefs {
     out property <int> cpu-threads: max(1, round(cpu-cores * cpu-percent / 100));
     // Shows manual CRF quality, encoding speed preset, and audio bitrate controls on Shrink.
     in-out property <bool> shrink-expert: false;
-    // Analyze splits (shares; see Settings::split_top in Rust). Saved through changed().
-    in-out property <float> split-top: 0.8;
-    in-out property <float> split-tree: 0.66;
-    in-out property <float> split-side: 0.5;
     in-out property <float> split-list: 0.36;
     in property <string> settings-path;
     in property <string> save-note;
@@ -272,11 +268,11 @@ export component Segmented inherits Rectangle {
 
 component SectionTitle inherits Text {
     in property <string> title;
-    text: Theme.modern ? root.title : root.title.to-uppercase();
-    font-size: Theme.modern ? Theme.font-title : Theme.font-small;
+    text: root.title;
+    font-size: Theme.font-title;
     font-weight: 700;
-    letter-spacing: Theme.modern ? 0px : 0.8px;
-    color: Theme.modern ? Theme.text : Theme.text-muted;
+    letter-spacing: 0px;
+    color: Theme.text;
 }
 
 component Row inherits Rectangle {
@@ -452,13 +448,6 @@ export component SettingsPage inherits Rectangle {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 4px;
-                        // The top bar names the page in the new look.
-                        if !Theme.modern: Text {
-                            text: "Settings";
-                            font-size: Theme.font-heading + 6px;
-                            font-weight: 700;
-                            color: Theme.text;
-                        }
                         Text {
                             vertical-stretch: 1;
                             vertical-alignment: center;
@@ -490,8 +479,8 @@ export component SettingsPage inherits Rectangle {
                         VerticalLayout {
                             padding: 20px;
                             spacing: 12px;
-                            if Theme.modern: SectionTitle { title: "Main screen"; }
-                            if Theme.modern: Row {
+                            SectionTitle { title: "Main screen"; }
+                            Row {
                                 title: "What LostByte opens with";
                                 hint: Prefs.mode == 2 ? "The space you can get back, with ticks and one button." : "Everything on your drive as blocks.";
                                 Segmented {
@@ -505,7 +494,7 @@ export component SettingsPage inherits Rectangle {
                                     }
                                 }
                             }
-                            if Theme.modern: Divider { }
+                            Divider { }
                             SectionTitle { title: "Colors"; }
                             Row {
                                 title: "Light or dark";

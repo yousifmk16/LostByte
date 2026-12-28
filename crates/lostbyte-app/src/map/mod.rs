@@ -520,4 +520,42 @@ mod tests {
             assert_eq!(c.color != look().unlit, has, "{}", block_name(&tree, b));
         }
     }
+
+    #[test]
+    fn a_second_drive_opens_without_its_hidden_items() {
+        // The larger drive pushes the first folder of C: past the number of folders: this once crashed.
+        let mut d = vec![entry("D:\\", NO_PARENT, 0, true)];
+        d.extend((0..25).map(|i| entry(&format!("d_{i}.bin"), 0, 1000, false)));
+        let c = Tree::build(
+            vec![
+                entry("C:\\", NO_PARENT, 0, true),
+                entry("Alpha", 0, 0, true),
+                entry("Beta", 0, 0, true),
+                entry_hidden("HiddenRoot", 0, 0, true, true),
+                entry_hidden("pagefile.sys", 0, 5000, false, true),
+                entry("a.txt", 1, 200, false),
+                entry("b.txt", 2, 200, false),
+                entry("NestedVis", 3, 0, true),
+                entry("nested.dat", 7, 300, false),
+                entry("DeepVis", 1, 0, true),
+                entry("deep.bin", 9, 200, false),
+            ],
+            0,
+        );
+        let tree = Tree::combine("C:\\; D:\\", vec![c, Tree::build(d, 0)]);
+        let find = |name: &str| (0..tree.len() as NodeId).find(|&i| tree.name(i) == name).unwrap();
+        let c_root = tree.children(tree.root()).find(|&c| tree.name(c) == "C:\\").unwrap();
+        assert!(tree.children(c_root).start as usize >= tree.dir_count());
+        let vis = lostbyte_core::treemap::visible_sizes(&tree, tree.root());
+        let kinds = folder_kinds(&tree);
+        let show = |focus| draw(&tree, &kinds, focus, 600, 300, 1.0, &look(), Some(&vis), dark()).blocks;
+        assert!(!show(tree.root()).is_empty());
+        let blocks = show(c_root);
+        assert!(!blocks.iter().any(|b| ["HiddenRoot", "pagefile.sys"].contains(&tree.name(b.node).as_ref())));
+        let area = |name: &str| blocks.iter().find(|b| b.node == find(name)).map(|b| b.rect.w * b.rect.h).unwrap();
+        let ratio = area("Alpha") / area("Beta");
+        assert!((ratio - 2.0).abs() < 0.2, "Alpha shows twice as much as Beta: {ratio}");
+        assert!(show(find("DeepVis")).iter().any(|b| b.node == find("deep.bin")));
+        assert!(show(find("NestedVis")).iter().any(|b| b.node == find("nested.dat")));
+    }
 }

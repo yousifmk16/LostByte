@@ -25,6 +25,8 @@ const WHEEL_REST: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 pub struct State {
+    /// What the disk said about the file last selected.
+    details: Option<(std::path::PathBuf, String)>,
     /// The blocks on show, in physical pixels.
     pub blocks: Vec<Nested>,
     pub coats: Vec<super::Coat>,
@@ -61,6 +63,7 @@ impl State {
         self.found = None;
         self.hover = None;
         self.at = None;
+        self.details = None;
         self.wheel = 0.0;
     }
 }
@@ -339,7 +342,7 @@ pub fn go_out(ui: &AppWindow, app: &Shared, to: Option<NodeId>) -> bool {
     let (from, to, name) = {
         let a = app.borrow();
         let Some(tree) = a.tree.as_ref() else { return false };
-        let vis = a.visible_sizes.as_deref().map(Vec::as_slice).filter(|_| !a.style.show_hidden);
+        let vis = a.visible_sizes.as_deref().map(Vec::as_slice).filter(|_| !a.show_hidden);
         let to = match to {
             Some(id) => tree.ancestors(a.focus).find(|&p| p == id),
             None => moves::out_of(tree, a.focus, vis),
@@ -431,6 +434,9 @@ fn show_facts(ui: &AppWindow, app: &Shared) {
             if !when.is_empty() {
                 meta.push(format!("changed {when}"));
             }
+            if let Some((_, more)) = a.map.details.as_ref().filter(|d| items.len() == 1 && d.0 == items[0].path) {
+                meta.push(more.clone());
+            }
             facts.meta = meta.join(", ").into();
         } else {
             let names: Vec<String> = ids.iter().take(6).map(|&id| tree.name(id).to_string()).collect();
@@ -439,6 +445,13 @@ fn show_facts(ui: &AppWindow, app: &Shared) {
         }
     }
     ui.set_pick(facts);
+}
+
+/// `more` about the file at `path` came from the disk; something else may be selected by now.
+pub fn set_details(ui: &AppWindow, path: std::path::PathBuf, more: String) {
+    let Some(app) = APP.with(|a| a.borrow().upgrade()) else { return };
+    app.borrow_mut().map.details = Some((path, more));
+    show_facts(ui, &app);
 }
 
 /// The biggest files show what is selected on the map, as far as they have it.
@@ -502,7 +515,7 @@ pub fn show_place(ui: &AppWindow, app: &Shared) {
         .collect();
     way.reverse();
     ui.set_here(tree.name(a.focus).as_ref().into());
-    let size = match a.visible_sizes.as_ref().filter(|_| !a.style.show_hidden) {
+    let size = match a.visible_sizes.as_ref().filter(|_| !a.show_hidden) {
         Some(v) => lostbyte_core::treemap::node_visible_size(tree, v, a.focus),
         None => tree.node(a.focus).size,
     };

@@ -137,17 +137,23 @@ pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
     crate::show_volume(ui, app);
     crate::show_kinds(ui, app);
     crate::fill_biggest(app, &tree, model.shows_hidden());
-    // On the map nothing is selected after a delete: a neighbour there can be anything.
-    let next_row = next_row.filter(|_| !ui.get_new_ui());
-    lists::rekey(lists::TREE, key, next_row.map(u64::from));
-    lists::rekey(lists::BIGGEST, key, next_biggest.map(u64::from));
+    // The next row of the list on show is selected, there and on the map. On the map alone
+    // nothing is: a neighbour there can be anything.
+    let next = match (ui.get_list_open(), ui.get_list_tab()) {
+        (false, _) => None,
+        (true, 0) => next_row,
+        (true, _) => next_biggest,
+    };
+    if let Some(id) = next {
+        model.reveal(id);
+    }
+    lists::rekey(lists::TREE, key, next.map(u64::from));
+    lists::rekey(lists::BIGGEST, key, next.map(u64::from));
     crate::show_found(ui, app, &tree, &found);
     ui.set_search_current(0);
     crate::analyze_actions::show_selection(ui, app);
     crate::render_treemap(ui, app, Zoom::None);
-    if ui.get_new_ui() {
-        crate::map::view::show_place(ui, app);
-    }
+    crate::map::view::show_place(ui, app);
     crate::temp_files_view::tree_changed(ui, tree.clone());
     crate::shrink_view::on_tree_changed(tree, app.borrow().labels.clone());
     crate::trim_memory();
