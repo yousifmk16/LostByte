@@ -239,9 +239,6 @@ fn main() -> Result<(), slint::PlatformError> {
             });
             return;
         }
-        if ui.get_page() != 1 {
-            return;
-        }
         match event {
             size_guard::DropEvent::Hover => shrink_view::on_drop_hover(&ui, true),
             size_guard::DropEvent::Cancel => shrink_view::on_drop_hover(&ui, false),
@@ -365,14 +362,15 @@ fn main() -> Result<(), slint::PlatformError> {
         .unwrap_or_else(default_path);
     ui.set_path(start_path.into());
     if prefs.remember_tab {
-        ui.set_page(prefs.last_page);
+        // The Schedule page is empty most of the time.
+        ui.set_page(if prefs.last_page == 1 { 0 } else { prefs.last_page });
     }
     // Screenshot hook: open page 0..4 right away.
     if let Some(page) = std::env::var("LOSTBYTE_PAGE").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| (0..5).contains(p)) {
         ui.set_page(page);
     }
     if shrink_path.is_some() {
-        ui.set_page(1);
+        ui.set_page(0);
     }
 
     let app = App::new(model, prefs.show_hidden, prefs.motion_factor());
@@ -402,8 +400,14 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Started with a path (for example after "Restart as administrator"): scan right away.
     // Otherwise show the last scan of the default drive right away, if one was saved.
-    if let Some(path) = arg_path {
+    // "Shrink with LostByte" in Explorer opens the pop-up; a single file needs no scan for it.
+    if let Some(file) = shrink_path.as_ref().map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+        shrink_view::show_files(&ui, vec![file]);
+    } else if let Some(path) = arg_path {
         start_scan(&ui, &app, &path);
+        if shrink_path.is_some() {
+            shrink_view::ask(&ui);
+        }
     } else if prefs.start_with_last_scan {
         load_cached(&ui, &app, &ui.get_path());
     }

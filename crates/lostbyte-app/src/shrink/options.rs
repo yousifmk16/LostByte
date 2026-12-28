@@ -1,4 +1,4 @@
-//! The Shrink page's options, saved as `key=value` lines in `options.txt` next to
+//! The options for shrinking, saved as `key=value` lines in `options.txt` next to
 //! the change log, so a demo journal (`LOSTBYTE_JOURNAL`) keeps its own options too.
 
 use std::path::{Component, Path, PathBuf};

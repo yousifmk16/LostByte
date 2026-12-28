@@ -93,7 +93,7 @@ impl Verb {
             Verb::Properties => format!("Show the properties of {what}"),
             Verb::Recycle => format!("Move {what} to the Recycle Bin"),
             Verb::Erase => format!("Delete {what} permanently, after a question"),
-            Verb::Shrink => format!("Add {what} to the Shrink list"),
+            Verb::Shrink => format!("Shrink {what}: choose how first"),
             Verb::Encode => format!("Encode {what} now"),
             Verb::Compress => format!("Compress {what} now"),
             Verb::Uncompress => format!("Undo Windows compression of {what}"),

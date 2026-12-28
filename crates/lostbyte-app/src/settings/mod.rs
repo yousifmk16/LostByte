@@ -125,7 +125,7 @@ pub struct Settings {
     /// The Analyze tree and treemap show files and folders Windows marks hidden.
     pub show_hidden: bool,
     /// Share of the PC (1..=100 percent) each shrink run starts at;
-    /// the Shrink page's slider changes a run's share live (0 there pauses).
+    /// the slider of a run changes its share live (0 there pauses).
     pub cpu_percent: u8,
     /// Shows manual CRF quality, encoding speed preset, and audio bitrate controls on Shrink.
     pub shrink_expert: bool,

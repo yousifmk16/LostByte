@@ -1,4 +1,5 @@
 // The row below the map: what could be freed, or what is selected and what can be done with it.
+import { ShrinkState } from "shrink.slint";
 import { Theme, ThemedButton, FocusRing, Enter, Again } from "theme.slint";
 import { Tag } from "widgets.slint";
 import { Glyph, BarButton, GainPart, GainShown, GainState } from "shell.slint";
@@ -286,11 +287,11 @@ export component Dock inherits Rectangle {
                 }
             }
             if root.lens > 0: DockButton {
-                text: root.lens == 1 ? "Open Shrink" : root.lens == 4 ? "Empty Recycle Bin…" : "Review and clean";
+                text: root.lens == 1 ? "Shrink…" : root.lens == 4 ? "Empty Recycle Bin…" : "Review and clean";
                 primary: true;
                 enabled: root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
                 clicked => {
-                    if (root.lens == 4) { TempFilesState.bin-empty(); } else { root.open-page(root.lens == 1 ? 1 : 2); }
+                    if (root.lens == 4) { TempFilesState.bin-empty(); } else if (root.lens == 1) { ShrinkState.open-ask(); } else { root.open-page(2); }
                 }
             }
             if root.lens > 0: DockIcon {
@@ -397,7 +398,7 @@ export component Dock inherits Rectangle {
             }
             if root.fix-text != "" && root.pick.count == 1: DockButton { text: root.fix-text; primary: !root.can-uninstall; clicked => { root.fix(); } }
             if root.pick.can-shrink && !root.pick.whole: DockButton {
-                text: "Add to Shrink";
+                text: "Shrink…";
                 primary: !root.can-uninstall && root.fix-text == "";
                 clicked => { root.act("shrink-list", 0px, 0px); }
             }

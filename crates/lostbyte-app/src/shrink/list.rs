@@ -57,12 +57,9 @@ fn tick(items: &[Item], on: bool) {
     let keys: std::collections::HashSet<u64> = items.iter().map(|i| i.key).collect();
     update(|c| {
         c.start_error.clear();
-        if c.running() {
-            return;
-        }
         if let Some(g) = c.expanded.and_then(|g| c.groups.get_mut(g)) {
             for it in &mut g.items {
-                if keys.contains(&lists::path_key(&it.path)) {
+                if !it.queued && keys.contains(&lists::path_key(&it.path)) {
                     it.selected = on;
                     it.user_override = Some(on);
                 }
@@ -118,7 +115,7 @@ impl FileList for ShrinkList {
     }
 
     fn extras(&self, items: &[Item]) -> Vec<Extra> {
-        if with_ctl(|c| c.running()) {
+        if items.iter().any(|i| super::is_queued(&i.path)) {
             return Vec::new();
         }
         let n = items.len();
@@ -135,7 +132,7 @@ impl FileList for ShrinkList {
         match id {
             "tick" => tick(items, true),
             "untick" => tick(items, false),
-            "recycle" if !with_ctl(|c| c.running()) => recycle_files(&items.iter().map(|i| i.path.clone()).collect::<Vec<_>>()),
+            "recycle" if !items.iter().any(|i| super::is_queued(&i.path)) => recycle_files(&items.iter().map(|i| i.path.clone()).collect::<Vec<_>>()),
             _ => {}
         }
     }

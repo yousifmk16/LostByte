@@ -214,14 +214,14 @@ pub fn connect(ui: &AppWindow) {
         if not_on_the_map(&path) {
             return;
         }
-        let note = match crate::shrink_view::add_to_list(vec![path.clone()]) {
-            Ok(_) => "Added to the Shrink list. Start it on the Shrink page when you are ready.".to_string(),
-            Err(e) => e,
-        };
-        with_ui(|_, p| {
-            p.set_note(note.into());
-            p.set_shrink_state(shrink_state(&path));
-        });
+        match crate::shrink_view::ask_for(vec![path.clone()]) {
+            // The pop-up has the window now.
+            Ok(_) => with_ui(|_, p| p.invoke_close()),
+            Err(e) => with_ui(|_, p| {
+                p.set_note(e.into());
+                p.set_shrink_state(shrink_state(&path));
+            }),
+        }
     });
     p.on_play_toggle(|| {
         let playing = with(|s| s.media.as_ref().map(|m| m.playing));
@@ -251,11 +251,11 @@ fn not_on_the_map(path: &Path) -> bool {
     refused
 }
 
-/// The Shrink button: 0 not for this file, 1 adds it to the list, 2 it is on the list.
+/// The Shrink button: 0 not for this file, 1 asks how, 2 it waits to be shrunk.
 fn shrink_state(path: &Path) -> i32 {
     if !crate::shrink_view::can_shrink(path) {
         0
-    } else if crate::shrink_view::is_listed(path) {
+    } else if crate::shrink_view::is_queued(path) {
         2
     } else {
         1
@@ -285,13 +285,13 @@ fn counter(s: &State) -> String {
     if s.items.len() > 1 { format!("{} of {}", s.at + 1, s.items.len()) } else { String::new() }
 }
 
-/// Says `text` where it is seen: on the preview when it is open, on the Shrink page, else in the
+/// Says `text` where it is seen: on the preview when it is open, in the shrink pop-up, else in the
 /// status line.
 pub fn note(text: &str) {
     with_ui(|ui, p| {
         if p.get_open() {
             p.set_note(text.into());
-        } else if ui.get_page() == 1 {
+        } else if ui.global::<crate::ShrinkState>().get_ask() {
             // Later: the list that asks is still in use here.
             let text = text.to_string();
             slint::Timer::single_shot(Duration::ZERO, move || crate::shrink_view::on_deleted(&[], Some(&text)));

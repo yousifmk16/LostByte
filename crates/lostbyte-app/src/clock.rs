@@ -1,4 +1,4 @@
-//! Local wall-clock time: "stop at 23:00" on the Shrink page and the times of run sessions on
+//! Local wall-clock time: "stop at 23:00" on the Schedule page and the times of run sessions on
 //! History. Windows gives the offset (with daylight saving) for any moment; elsewhere UTC.
 
 /// A moment broken down in local time.

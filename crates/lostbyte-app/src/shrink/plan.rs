@@ -232,17 +232,23 @@ pub struct Item {
     pub done: bool,
     /// What to say about it when the last run left it as it was.
     pub tried: Option<String>,
+    /// A run that is going, was stopped or waits will shrink it: it cannot be asked for again.
+    pub queued: bool,
 }
 
 impl Item {
     /// `found` with its estimated size, ticked.
     fn new(found: Found, after: u64) -> Item {
         let video = found.origin.map(|o| Box::new(VideoItemData { origin: Some(o), ..Default::default() }));
-        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done, tried: None }
+        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done, tried: None, queued: false }
     }
 
     pub fn saving(&self) -> u64 {
         self.size.saturating_sub(self.after)
+    }
+    /// The next run takes it.
+    pub fn ticked(&self) -> bool {
+        self.selected && !self.queued
     }
     /// LostByte ticks it by itself: worth shrinking, nothing is lost, and it belongs to no game or app.
     pub fn suggested(&self) -> bool {
@@ -309,7 +315,7 @@ impl Group {
             || worth_it(item.size, item.after, self.min_saving)
     }
     pub fn selected_items(&self) -> impl Iterator<Item = &Item> {
-        self.items.iter().filter(|i| i.selected)
+        self.items.iter().filter(|i| i.ticked())
     }
     fn sort(&mut self) {
         if self.kind == Kind::Video {
@@ -854,7 +860,7 @@ pub fn reestimate_photos(group: &mut Group, ratio: f64) {
     group.sort();
 }
 
-/// Applies a new minimum-saving threshold in place without reloading the Shrink page.
+/// Applies a new minimum-saving threshold in place without working out the plan again.
 pub fn reapply_min_saving(
     groups: &mut [Group],
     min_saving: f64,
@@ -875,7 +881,7 @@ fn scaled(size: u64, ratio: f64) -> u64 {
     (size as f64 * ratio.clamp(0.0, 1.0)).round() as u64
 }
 
-/// Instant zero-I/O estimate using fallback ratios so the Shrink page opens immediately.
+/// Instant zero-I/O estimate using fallback ratios so the pop-up opens immediately.
 /// No `ffprobe` spawns and no image header reads happen here.
 pub fn estimate_fast(
     collected: &Collected,
@@ -1178,6 +1184,19 @@ pub fn mark_tried(groups: &mut [Group], path: &Path, note: String) {
     }
 }
 
+/// Marks the files of `queued` (paths as [`norm_path`] writes them), and only those. Their ticks
+/// stay as they are, for when a file leaves the queue without being shrunk.
+pub fn mark_queued(groups: &mut [Group], queued: &std::collections::HashSet<PathBuf>) {
+    for i in groups.iter_mut().flat_map(|g| &mut g.items) {
+        i.queued = !queued.is_empty() && queued.contains(&norm_path(&i.path));
+    }
+}
+
+/// The file at `path` no longer waits.
+pub fn release(groups: &mut [Group], path: &Path) {
+    groups.iter_mut().flat_map(|g| &mut g.items).filter(|i| i.path == path).for_each(|i| i.queued = false);
+}
+
 /// Removes what is no longer on disk at `deleted` or inside those folders.
 pub fn remove_deleted(groups: &mut [Group], deleted: &[PathBuf]) {
     for g in groups {
@@ -1308,6 +1327,7 @@ mod tests {
             user_override: None,
             done: false,
             tried: None,
+            queued: false,
         };
         let mut groups = vec![
             finish_group(
@@ -1401,6 +1421,7 @@ mod tests {
             user_override: None,
             done: false,
             tried: None,
+            queued: false,
         };
         let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0, false);
         assert_eq!((g.items.len(), g.already_small), (2, 0));
@@ -1637,6 +1658,7 @@ mod tests {
             user_override: None,
             done: false,
             tried: None,
+            queued: false,
         };
         apply_video_tradeoff(&mut item, VideoSettings { mode: 4, ..page() }, 0.10);
         assert!(!item.selected, "warned video starts unchecked");
@@ -1666,6 +1688,7 @@ mod tests {
             user_override: None,
             done: false,
             tried: None,
+            queued: false,
         };
         assert_eq!(item.settings(page()).tuning, Tuning { kind: VideoKind::Game, ..Tuning::default() });
         item.video.as_mut().unwrap().own = OwnSettings { mode: Some(0), lower_fps: Some(true), ..OwnSettings::default() };
@@ -1688,6 +1711,7 @@ mod tests {
             user_override: ov,
             done: false,
             tried: None,
+            queued: false,
         };
         let mut jpeg_g = Group {
             kind: Kind::Jpeg,

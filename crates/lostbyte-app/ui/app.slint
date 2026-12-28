@@ -1,7 +1,7 @@
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
-import { ShrinkState, ShrinkPage, ShrinkAsk } from "shrink.slint";
+import { ShrinkState, SchedulePage, ShrinkAsk, DropOverlay } from "shrink.slint";
 import { RunBox } from "runbox.slint";
 import { TempFilesState, TempFilesPage, ConfirmDialog, OpStrip } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
@@ -1058,7 +1058,7 @@ export component AppWindow inherits Window {
             if root.page == 1: PageFade {
                 width: parent.width;
                 height: parent.height;
-                ShrinkPage {
+                SchedulePage {
                     width: parent.width;
                     height: parent.height;
                 }
@@ -1243,9 +1243,12 @@ export component AppWindow inherits Window {
             if ShrinkState.ask: ShrinkAsk {
                 width: parent.width;
                 height: parent.height;
-                more => { root.page = 1; }
             }
             if PreviewState.open: PreviewOverlay {
+                width: parent.width;
+                height: parent.height;
+            }
+            if ShrinkState.drop-hover: DropOverlay {
                 width: parent.width;
                 height: parent.height;
             }
@@ -1269,7 +1272,7 @@ export component AppWindow inherits Window {
         width: parent.width;
         height: parent.height;
         below: 28px;
-        away: root.page == 1;
+        away: root.page == 1 || ShrinkState.ask;
         open-page => { root.page = 1; }
     }
     }

@@ -634,7 +634,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
     }
     if l.is_scan() {
         if !menu_modes.is_empty() {
-            let line = entry("shrink-list", "Add to Shrink list", String::new(), "", true, false);
+            let line = entry("shrink-list", "Shrink…", "Choose how first".into(), "", true, false);
             let at = lines.len() - menu_modes.len();
             lines.insert(at, MenuEntry { gap: true, ..line });
             lines[at + 1].gap = false;
@@ -861,9 +861,8 @@ fn run(id: i32, what: &str, items: &[Item]) {
             {
                 return status(why);
             }
-            status(match crate::shrink_view::add_to_list(files.into_iter().map(|f| f.0).collect()) {
-                Ok(0) => "Already on the Shrink list.".into(),
-                Ok(n) => format!("Added {} to the Shrink list. Start it on the Shrink page.", plural(n, "file", "files")),
+            status(match crate::shrink_view::ask_for(files.into_iter().map(|f| f.0).collect()) {
+                Ok(n) => format!("{} to shrink. Choose how, then press Shrink.", plural(n, "file", "files")),
                 Err(e) => e,
             });
         }
@@ -912,10 +911,11 @@ fn run(id: i32, what: &str, items: &[Item]) {
                     return status(why);
                 }
                 let msg = match crate::shrink_view::start_files(files, mode) {
-                    Ok(n) => format!(
-                        "{}: {} sent to the shrink queue. Follow it on the Shrink tab; History can undo each one.",
+                    Ok((n, waits)) => format!(
+                        "{}: {} {}. History can undo each one.",
                         mode.label(),
-                        plural(n, "file", "files")
+                        plural(n, "file", "files"),
+                        if waits { "waiting in line, see the Schedule page" } else { "sent to be shrunk" }
                     ),
                     Err(e) => e,
                 };

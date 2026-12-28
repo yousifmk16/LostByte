@@ -1,5 +1,5 @@
-// The box at the bottom while files shrink. Closed it is only a line that fills; a press lets it
-// grow upwards, with the percentage, the CPU button, Pause and the way to the run's page.
+// The box at the bottom while files shrink or wait for it. Closed it is only a line that fills; a
+// press lets it grow upwards, with the percentage, the CPU button, Pause and the Schedule page.
 import { Theme, ThemedButton, FocusRing } from "theme.slint";
 import { ShrinkState, RunBar } from "shrink.slint";
 import { Prefs } from "settings.slint";
@@ -126,12 +126,13 @@ export component RunBox inherits Rectangle {
     in property <length> below;
     callback open-page();
     // The line is on show; the page leaves this much room for it.
-    out property <bool> shown: !root.away && (ShrinkState.running || root.lingers);
+    out property <bool> shown: !root.away && (ShrinkState.running || root.lingers || root.waits);
     out property <length> room: root.shown ? 48px : 0px;
     in-out property <bool> open;
     // A finished run shows a full line for a moment.
     property <bool> lingers;
     property <bool> running: ShrinkState.running;
+    property <bool> waits: ShrinkState.wait-title != "";
     changed running => {
         root.lingers = !root.running && ShrinkState.show-strip && !ShrinkState.can-resume;
         if (!root.running && !root.lingers) { root.open = false; }
@@ -146,7 +147,7 @@ export component RunBox inherits Rectangle {
     property <float> grow: root.open ? 1 : 0;
     animate grow { duration: Theme.anim-morph; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     property <length> head: 34px * Theme.zoom;
-    property <length> full: 16px + root.head + 12px + 8px + 16px + 40px + 16px + Theme.control-height + 16px;
+    property <length> full: 16px + root.head + 12px + 8px + 16px + (ShrinkState.running ? 56px : 0px) + Theme.control-height + 16px;
 
     TouchArea {
         visible: root.open;
@@ -163,7 +164,7 @@ export component RunBox inherits Rectangle {
         background: Theme.c.panel;
         drop-shadow-blur: 0px;
         accessible-role: button;
-        accessible-label: "Shrinking, " + floor(ShrinkState.run-progress * 100) + "% done";
+        accessible-label: (root.waits ? ShrinkState.wait-title + ", " : "Shrinking, ") + floor(ShrinkState.run-progress * 100) + "% done";
         accessible-expandable: true;
         accessible-expanded: root.open;
         accessible-action-default => { root.open = !root.open; }
@@ -201,7 +202,7 @@ export component RunBox inherits Rectangle {
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: ShrinkState.run-title;
+                        text: root.waits ? ShrinkState.wait-title : ShrinkState.run-title;
                         color: Theme.text-soft;
                         overflow: elide;
                         vertical-alignment: center;
@@ -233,9 +234,15 @@ export component RunBox inherits Rectangle {
                         text: ShrinkState.paused ? "Resume" : "Pause";
                         clicked => { ShrinkState.pause(); }
                     }
+                    if root.waits: ThemedButton {
+                        text: "Start now";
+                        accessible-name: "Go on shrinking now";
+                        clicked => { ShrinkState.start-now(); }
+                    }
                     Rectangle { horizontal-stretch: 1; }
                     ThemedButton {
-                        text: "Open Shrink";
+                        text: "Schedule";
+                        accessible-name: "Open the Schedule page";
                         clicked => { root.open = false; root.open-page(); }
                     }
                 }

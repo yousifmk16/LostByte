@@ -13,7 +13,7 @@ use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::{AppWindow, CleanDrive, CleanRow, CleanState, CleanTile, GainState, ShrinkState, TempFilesState};
+use crate::{AppWindow, CleanDrive, CleanRow, CleanState, CleanTile, GainState, TempFilesState};
 use crate::{choices, shrink_view, temp_files_view};
 
 pub const SHRINK: i32 = 0;
@@ -24,7 +24,7 @@ pub const BIN: i32 = 3;
 pub const GAMES: i32 = 4;
 pub const OLD: i32 = 5;
 
-/// Files listed for shrinking, largest saving first. The Shrink page has the rest.
+/// Files listed for shrinking, largest saving first. "Choose files" in the shrink pop-up has the rest.
 const LISTED: usize = 500;
 
 /// Something in the chosen part.
@@ -72,8 +72,6 @@ pub struct Sheet {
     /// Why something is missing or does not work.
     pub note: String,
     pub looking: bool,
-    /// A shrink run is on, or a stopped one waits: the button leads to it.
-    pub run: bool,
 }
 
 /// Adds `bytes` to the drive that holds `path`. A network folder has no drive letter to show.
@@ -210,9 +208,8 @@ fn explore(ui: &AppWindow, id: Option<NodeId>) {
 /// The sheet's button.
 fn act(ui: &AppWindow) {
     match ui.global::<CleanState>().get_slab() {
-        SHRINK if sheet(SHRINK).run => ui.set_page(1),
         // Asks how first; its own button starts.
-        SHRINK => ui.global::<ShrinkState>().set_ask(true),
+        SHRINK => shrink_view::ask(ui),
         BUILDS => temp_files_view::request_clean(temp_files_view::Scope::Builds),
         TEMP => temp_files_view::request_clean(temp_files_view::Scope::Temp),
         BIN => temp_files_view::request_empty_bin(),
@@ -374,10 +371,9 @@ fn things(n: usize, one: &str, many: &str) -> String {
 }
 
 /// The button's text for `n` ticked things that give `gives`.
-fn button(slab: i32, n: usize, gives: u64, run: bool) -> String {
+fn button(slab: i32, n: usize, gives: u64) -> String {
     let size = format::bytes(gives);
     match slab {
-        SHRINK if run => "Open the shrink run".into(),
         BIN => "Empty Recycle Bin…".into(),
         GAMES => String::new(),
         _ if n == 0 => "Nothing ticked".into(),
@@ -403,21 +399,20 @@ pub fn refresh(ui: &AppWindow) {
     let sheet = sheet(slab);
     let bin = ui.global::<TempFilesState>();
     let (text, can) = if slab == BIN {
-        (button(BIN, 1, 0, false), bin.get_bin_any() && !bin.get_busy())
+        (button(BIN, 1, 0), bin.get_bin_any() && !bin.get_busy())
     } else {
-        (button(slab, sheet.ticked, sheet.gives, sheet.run), sheet.can_act)
+        (button(slab, sheet.ticked, sheet.gives), sheet.can_act)
     };
     s.set_act_text(text.into());
     s.set_can_act(can);
     s.set_all(sheet.all);
     s.set_note(sheet.note.as_str().into());
-    let shrink = ui.global::<ShrinkState>();
-    s.set_looking(sheet.looking || (slab == SHRINK && matches!(shrink.get_phase(), 1 | 2)));
+    s.set_looking(sheet.looking || (slab == SHRINK && shrink_view::looking()));
     s.set_more(
         if sheet.more.0 == 0 {
             String::new()
         } else {
-            format!("{} with less to give, {} in all, are on the Shrink page.", things(sheet.more.0, "more file", "more files"), format::bytes(sheet.more.1))
+            format!("{} with less to give, {} in all, are under Choose files after you press Shrink.", things(sheet.more.0, "more file", "more files"), format::bytes(sheet.more.1))
         }
         .into(),
     );
@@ -519,10 +514,9 @@ mod tests {
 
     #[test]
     fn the_button_says_what_it_does() {
-        assert_eq!(button(SHRINK, 1, 2048, false), "Shrink 1 item, get 2.0 KB…");
-        assert_eq!(button(BUILDS, 2, 2048, false), "Delete 2 build folders, get 2.0 KB…");
-        assert_eq!(button(TEMP, 0, 0, false), "Nothing ticked");
-        assert_eq!(button(SHRINK, 0, 0, true), "Open the shrink run");
+        assert_eq!(button(SHRINK, 1, 2048), "Shrink 1 item, get 2.0 KB…");
+        assert_eq!(button(BUILDS, 2, 2048), "Delete 2 build folders, get 2.0 KB…");
+        assert_eq!(button(TEMP, 0, 0), "Nothing ticked");
     }
 
     #[cfg(windows)]

@@ -580,21 +580,24 @@ fn on_stop_and_update() {
 }
 
 /// Called by `shrink_view` when the active shrink queue finishes (normally or after stop).
-pub fn on_shrink_run_finished(ui: &AppWindow) {
+pub fn on_shrink_run_finished(ui: &AppWindow, more_waits: bool) -> bool {
     let to_apply = with_ctl(|c| match &c.phase {
         Phase::StoppingToApply(s) => Some((s.clone(), true)),
-        Phase::Ready(s) if c.apply_after_run => Some((s.clone(), false)),
+        Phase::Ready(s) if c.apply_after_run => Some((s.clone(), more_waits)),
         _ => None,
     });
+    let mut leaving = to_apply.is_some();
     if let Some((staged, auto_resume)) = to_apply
         && let Err(e) = spawn_apply_and_exit(&staged, auto_resume)
     {
+        leaving = false;
         with_ctl(|c| {
             c.phase = Phase::Error(e);
             c.dismissed = false;
         });
     }
     render(ui);
+    leaving
 }
 
 fn render(ui: &AppWindow) {

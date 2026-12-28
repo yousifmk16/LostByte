@@ -25,7 +25,7 @@ export global PreviewState {
     in property <bool> can-play;
     in property <bool> playing;
     in property <bool> has-sound;
-    // Shrink button: 0 not for this file, 1 adds it to the Shrink list, 2 it is on the list.
+    // Shrink button: 0 not for this file, 1 asks how, 2 it waits to be shrunk.
     in property <int> shrink-state;
     in property <float> position;
     in property <string> time-text;
@@ -206,8 +206,8 @@ export component PreviewOverlay inherits Rectangle {
                         ThemedButton {
                             width: self.min-width;
                             height: 32px;
-                            text: PreviewState.shrink-state == 2 ? "On Shrink list" : "Add to Shrink";
-                            accessible-name: PreviewState.shrink-state == 2 ? "This file is on the Shrink list" : "Add to the Shrink list";
+                            text: PreviewState.shrink-state == 2 ? "Waiting to shrink" : "Shrink…";
+                            accessible-name: PreviewState.shrink-state == 2 ? "This file waits to be shrunk" : "Shrink this file";
                             enabled: PreviewState.shrink-state == 1;
                             clicked => { PreviewState.shrink-file(); }
                         }
