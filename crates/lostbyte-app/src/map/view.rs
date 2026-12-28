@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use lostbyte_core::format;
 use lostbyte_core::treemap::Rect;
 use lostbyte_core::tree::{NodeId, Tree};
-use lostbyte_core::treemap::{Nested, hit_nested};
+use lostbyte_core::treemap::{Nested, Sizes, hit_nested};
 use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 
 use super::light::{Lens, Light};
@@ -33,6 +33,8 @@ pub struct State {
     /// The blocks on show, in physical pixels.
     pub blocks: Vec<Nested>,
     pub lens: Lens,
+    /// The folder that was on show before a part took the map.
+    before: Option<std::path::PathBuf>,
     /// Shrink, build folders and temporary files in this scan; empty until they are needed.
     lights: Option<std::rc::Rc<[Light; 3]>>,
     /// What the open search found.
@@ -110,7 +112,10 @@ const LIVE_NEW: usize = 24;
 impl State {
     pub fn lights(&mut self, tree: &Tree) -> std::rc::Rc<[Light; 3]> {
         let made = self.lights.get_or_insert_with(|| {
-            std::rc::Rc::new(crate::gain::counted(|c| [&c.shrink, &c.builds, &c.temp].map(|p| Light::of(tree, p))))
+            std::rc::Rc::new(crate::gain::counted(|c| {
+                let temp = Light::of(tree, &c.temp).without(tree, c.kept.iter().flat_map(|k| k.iter()));
+                [Light::of(tree, &c.shrink), Light::of(tree, &c.builds), temp]
+            }))
         });
         std::rc::Rc::clone(made)
     }
@@ -126,6 +131,16 @@ impl State {
         self.details = None;
         self.wheel = 0.0;
     }
+}
+
+/// Gives `f` what the map holds now: one part of what can be freed, or everything that is shown.
+pub fn with_sizes<R>(a: &mut crate::App, tree: &Tree, f: impl FnOnce(Sizes) -> R) -> R {
+    if let Some(i) = a.map.lens.part() {
+        let lights = a.map.lights(tree);
+        return f(Sizes::Only(&|id| lights[i].within(tree, id)));
+    }
+    let vis = a.visible_sizes.clone().filter(|_| !a.show_hidden);
+    f(vis.as_deref().map(Vec::as_slice).into())
 }
 
 thread_local! {
@@ -235,7 +250,17 @@ pub fn connect(ui: &AppWindow, app: &Shared) {
 pub fn lights_changed(ui: &AppWindow) {
     let Some(app) = APP.with(|a| a.borrow().upgrade()) else { return };
     app.borrow_mut().map.lights = None;
-    if app.borrow().tree.is_some() {
+    let tree = app.borrow().tree.clone();
+    if let Some(tree) = tree {
+        // The folder on show may have nothing of the part any more.
+        let gone = {
+            let mut a = app.borrow_mut();
+            let focus = a.focus;
+            a.map.lens.part().is_some() && focus != tree.root() && with_sizes(&mut a, &tree, |s| s.of(&tree, focus)) == 0
+        };
+        if gone {
+            show_folder(ui, &app, tree.root(), Zoom::None);
+        }
         render_treemap(ui, &app, Zoom::None);
         crate::analyze_actions::show_selection(ui, &app);
     }
@@ -256,22 +281,24 @@ pub fn light_found(ui: &AppWindow, app: &Shared, ids: &[NodeId]) {
     render_treemap(ui, app, Zoom::None);
 }
 
-/// Lights `lens`, or shows the whole map again when it was lit already.
+/// Lights `lens`, or shows the whole map again when it was lit already. A part of what can be
+/// freed gets the map to itself, from the top of the scan; after it the map is back where it was.
 pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
-    let (lens, top) = {
+    let (lens, go) = {
         let mut a = app.borrow_mut();
         let Some(tree) = a.tree.clone() else { return };
         let lens = if a.map.lens == lens { Lens::None } else { lens };
+        let (was, is) = (a.map.lens.part().is_some(), lens.part().is_some());
         a.map.lens = lens;
-        let part = match lens {
-            Lens::Shrink => Some(0),
-            Lens::Builds => Some(1),
-            Lens::Temp => Some(2),
+        if is && !was {
+            a.map.before = (a.focus != tree.root()).then(|| tree.path_buf(a.focus));
+        }
+        let go = match (was, is) {
+            (_, true) => Some(tree.root()),
+            (true, false) => Some(a.map.before.take().and_then(|p| super::light::at(&tree, &p)).unwrap_or(tree.root())),
             _ => None,
         };
-        // Nothing to light in here: the whole scan may have something.
-        let dark = part.is_some_and(|i| a.map.lights(&tree)[i].within(&tree, a.focus) == 0);
-        (lens, (dark && a.focus != tree.root()).then_some(tree.root()))
+        (lens, go)
     };
     ui.set_lens(lens.tile());
     ui.set_lens_kind(if let Lens::Kind(k) = lens { k.label().into() } else { Default::default() });
@@ -282,8 +309,13 @@ pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
         lists::clear(TREE);
         app.borrow_mut().map.at = None;
     }
-    match top {
-        Some(root) => show_folder(ui, app, root, Zoom::None),
+    match go {
+        Some(folder) => {
+            show_folder(ui, app, folder, Zoom::None);
+            if lens.part().is_none() {
+                ui.set_status("The whole map again.".into());
+            }
+        }
         None => render_treemap(ui, app, Zoom::None),
     }
 }
@@ -547,6 +579,7 @@ fn put(ui: &AppWindow, m: &mut State, blocks: Vec<Shown>, scale: f32, look: &sup
 
 /// A row of the folder list was clicked: shows it on the map, which moves only when it has to.
 pub fn follow(ui: &AppWindow, app: &Shared, id: NodeId) {
+    leave_part_without(ui, app, id);
     let (tree, seen, focus) = {
         let a = app.borrow();
         let Some(tree) = a.tree.clone() else { return };
@@ -560,6 +593,23 @@ pub fn follow(ui: &AppWindow, app: &Shared, id: NodeId) {
         render_treemap(ui, app, Zoom::None);
         show_place(ui, app);
     }
+}
+
+/// Gives the map back to everything when `id`, which is to show, is not in the part that has it.
+fn leave_part_without(ui: &AppWindow, app: &Shared, id: NodeId) {
+    {
+        let mut a = app.borrow_mut();
+        let Some(tree) = a.tree.clone().filter(|_| a.map.lens.part().is_some()) else { return };
+        if id != tree.root() && with_sizes(&mut a, &tree, |s| s.of(&tree, id)) > 0 {
+            return;
+        }
+        a.map.lens = Lens::None;
+        a.map.before = None;
+        a.focus = tree.root();
+    }
+    ui.set_lens(0);
+    render_treemap(ui, app, Zoom::None);
+    show_place(ui, app);
 }
 
 fn hit(app: &Shared, x: f32, y: f32) -> Option<usize> {
@@ -630,15 +680,15 @@ fn enter(ui: &AppWindow, app: &Shared, i: usize) {
 /// Goes out to `to`, or one step.
 pub fn go_out(ui: &AppWindow, app: &Shared, to: Option<NodeId>) -> bool {
     let (from, to, name) = {
-        let a = app.borrow();
-        let Some(tree) = a.tree.as_ref() else { return false };
-        let vis = a.visible_sizes.as_deref().map(Vec::as_slice).filter(|_| !a.show_hidden);
+        let mut a = app.borrow_mut();
+        let focus = a.focus;
+        let Some(tree) = a.tree.clone() else { return false };
         let to = match to {
-            Some(id) => tree.ancestors(a.focus).find(|&p| p == id),
-            None => moves::out_of(tree, a.focus, vis),
+            Some(id) => tree.ancestors(focus).find(|&p| p == id),
+            None => with_sizes(&mut a, &tree, |s| moves::out_of(&tree, focus, s)),
         };
         let Some(to) = to else { return false };
-        (a.focus, to, tree.name(to).to_string())
+        (focus, to, tree.name(to).to_string())
     };
     show_folder(ui, app, to, Zoom::Out(from));
     app.borrow_mut().map.at = Some(from);
@@ -662,6 +712,7 @@ pub fn show_folder(ui: &AppWindow, app: &Shared, id: NodeId, zoom: Zoom) {
 
 /// Shows `id` on the map and selects it. The map moves only when `id` has no block of its own.
 pub fn reveal(ui: &AppWindow, app: &Shared, id: NodeId) {
+    leave_part_without(ui, app, id);
     let (tree, seen, scale) = {
         let a = app.borrow();
         let Some(tree) = a.tree.clone() else { return };
@@ -794,21 +845,19 @@ pub fn show_picks(ui: &AppWindow, app: &Shared) {
 
 /// The way from the scan's top to the folder on show, for the top bar.
 pub fn show_place(ui: &AppWindow, app: &Shared) {
-    let a = app.borrow();
-    let Some(tree) = a.tree.as_ref().filter(|t| a.focus != t.root()) else {
+    let mut a = app.borrow_mut();
+    let focus = a.focus;
+    let Some(tree) = a.tree.clone().filter(|t| focus != t.root()) else {
         ui.set_crumbs(ModelRc::default());
         return;
     };
     let mut way: Vec<Crumb> = tree
-        .ancestors(a.focus)
-        .map(|id| Crumb { id: id as i32, name: if id == tree.root() { top_name(tree).into() } else { tree.name(id).as_ref().into() } })
+        .ancestors(focus)
+        .map(|id| Crumb { id: id as i32, name: if id == tree.root() { top_name(&tree).into() } else { tree.name(id).as_ref().into() } })
         .collect();
     way.reverse();
-    ui.set_here(tree.name(a.focus).as_ref().into());
-    let size = match a.visible_sizes.as_ref().filter(|_| !a.show_hidden) {
-        Some(v) => lostbyte_core::treemap::node_visible_size(tree, v, a.focus),
-        None => tree.node(a.focus).size,
-    };
+    ui.set_here(tree.name(focus).as_ref().into());
+    let size = with_sizes(&mut a, &tree, |s| s.of(&tree, focus));
     ui.set_here_size(format::bytes(size).into());
     ui.set_crumbs(ModelRc::new(VecModel::from(way)));
 }
@@ -851,15 +900,15 @@ fn hover(ui: &AppWindow, app: &Shared, x: f32, y: f32) {
 }
 
 fn tip_of(app: &Shared, b: &Nested) -> Option<MapTip> {
-    let a = app.borrow();
-    let tree = a.tree.as_ref()?;
+    let mut a = app.borrow_mut();
+    let tree = &*a.tree.clone()?;
     if b.node as usize >= tree.len() {
         return None;
     }
     let n = tree.node(b.end);
     let kind = super::kind_of(tree, &a.kinds, b.node);
     let around = if b.rest > 0 { b.node } else { n_parent(tree, b.node) };
-    let whole = tree.node(around).size.max(1);
+    let whole = with_sizes(&mut a, tree, |s| s.of(tree, around)).max(1);
     let share = b.size as f64 * 100.0 / whole as f64;
     let share = if share > 0.0 && share < 1.0 { "less than 1%".to_string() } else { format!("{share:.0}%") };
     let of = if around == tree.root() { top_name(tree) } else { tree.name(around).to_string() };

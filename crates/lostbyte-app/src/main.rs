@@ -1161,13 +1161,13 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
         return;
     }
     let kinds = a.kinds.clone();
-    let show_hidden = a.show_hidden || !a.has_hidden;
     let parts = a.map.lights(&tree);
     let found = a.map.found.clone();
-    let vis = a.visible_sizes.as_deref().map(Vec::as_slice).filter(|_| !show_hidden);
     let look = map::Look::with(&settings::current(), now_secs());
     let lit = map::Lit { lens: a.map.lens, parts: &parts, found: found.as_deref() };
-    let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &look, vis, lit);
+    let focus = a.focus;
+    let drawn = map::view::with_sizes(&mut a, &tree, |sizes| map::draw(&tree, &kinds, focus, w, h, scale, &look, sizes, lit));
+    ui.set_part_empty(lit.lens.part().is_some() && drawn.blocks.is_empty());
     let new = map::motion::shown(&drawn);
     a.map.blocks = drawn.blocks.clone();
     map::view::name(&mut a.map, drawn, 0);
@@ -1441,7 +1441,7 @@ mod tests {
         let temp_files: u64 = temp_jobs
             .par_iter()
             .filter_map(|(p, keep)| temp_files_view::temp::measure(p, *keep, now).ok())
-            .map(|s| s.files)
+            .map(|(s, _)| s.files)
             .sum();
         let temp_measure_ms = t.elapsed().as_secs_f64() * 1000.0;
 

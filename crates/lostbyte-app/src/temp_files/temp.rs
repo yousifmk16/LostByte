@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use lostbyte_core::safe_dir::{Dir, Freed, is_link};
@@ -237,13 +238,20 @@ impl Stats {
     }
 }
 
-/// Counts the files under `dir` (links are not followed). Fails when `dir` itself cannot be
-/// read, for example without administrator rights.
-pub fn measure(dir: &Path, keep: Option<Duration>, now: SystemTime) -> io::Result<Stats> {
-    measure_dir(dir, keep, now, true)
+/// Counts the files under `dir` (links are not followed), and lists those that a clean would keep
+/// because they changed recently, with their sizes. Fails when `dir` itself cannot be read, for
+/// example without administrator rights.
+pub fn measure(dir: &Path, keep: Option<Duration>, now: SystemTime) -> io::Result<(Stats, Vec<(PathBuf, u64)>)> {
+    let kept = Mutex::new(Vec::new());
+    let note = |path: PathBuf, size| kept.lock().unwrap_or_else(PoisonError::into_inner).push((path, size));
+    let stats = measure_dir(dir, keep, now, true, &note)?;
+    let mut kept = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // The threads finish in any order.
+    kept.sort_unstable();
+    Ok((stats, kept))
 }
 
-fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) -> io::Result<Stats> {
+fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool, kept: &(impl Fn(PathBuf, u64) + Sync)) -> io::Result<Stats> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if root => return Err(e),
@@ -264,13 +272,14 @@ fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) 
             if is_recent(&meta, keep, now) {
                 stats.recent_files += 1;
                 stats.recent_bytes += meta.len();
+                kept(entry.path(), meta.len());
             }
         }
     }
     if subdirs.len() >= 2 {
         let sub_stats: Vec<Stats> = subdirs
             .par_iter()
-            .filter_map(|p| measure_dir(p, keep, now, false).ok())
+            .filter_map(|p| measure_dir(p, keep, now, false, kept).ok())
             .collect();
         for s in sub_stats {
             stats.files += s.files;
@@ -280,7 +289,7 @@ fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) 
         }
     } else {
         for p in subdirs {
-            if let Ok(s) = measure_dir(&p, keep, now, false) {
+            if let Ok(s) = measure_dir(&p, keep, now, false, kept) {
                 stats.files += s.files;
                 stats.bytes += s.bytes;
                 stats.recent_files += s.recent_files;
@@ -518,9 +527,10 @@ mod tests {
         fs::set_permissions(&ro, p).unwrap();
 
         let now = SystemTime::now();
-        let m = measure(&dir, Some(KEEP_NEWER_THAN), now).unwrap();
+        let (m, kept) = measure(&dir, Some(KEEP_NEWER_THAN), now).unwrap();
         assert_eq!((m.files, m.bytes, m.recent_files, m.recent_bytes), (4, 190, 1, 30));
         assert_eq!(m.removable_bytes(), 160);
+        assert_eq!(kept, [(c.clone(), 30)]);
 
         let freed = AtomicU64::new(0);
         let r = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &Freed::new(&freed)).unwrap();
@@ -555,7 +565,7 @@ mod tests {
             eprintln!("skipped: could not create a directory link");
             return;
         }
-        let m = measure(&dir, Some(KEEP_NEWER_THAN), SystemTime::now()).unwrap();
+        let (m, _) = measure(&dir, Some(KEEP_NEWER_THAN), SystemTime::now()).unwrap();
         assert_eq!(m.files, 0, "the link's target is not counted");
         let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0)))
             .unwrap();

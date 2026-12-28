@@ -263,7 +263,7 @@ fn a_smaller_scan_after_a_delete_forgets_the_old_place() {
 }
 
 #[test]
-fn a_tile_lights_its_part_and_escape_puts_it_out() {
+fn a_tile_gives_its_part_the_whole_map_and_escape_brings_the_rest_back() {
     let s = open();
     let ui = &s.page.ui;
     crate::gain::set_counted(crate::gain::Counted { builds: vec![(s.dir().join("two"), 1 << 40)], ..Default::default() });
@@ -271,17 +271,45 @@ fn a_tile_lights_its_part_and_escape_puts_it_out() {
     double_click(&s, "one");
     ui.invoke_lens_chosen(2);
     s.page.wait(200);
-    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""), "nothing to light in here, so the whole scan shows");
-    click(&s, "one");
-    assert!(!ui.get_pick().can_shrink);
+    let names = || {
+        let a = s.app.borrow();
+        let tree = a.tree.clone().unwrap();
+        a.map.blocks.iter().filter(|b| b.depth == 0).map(|b| tree.name(b.node).to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""), "from the top of the scan");
+    assert_eq!(names(), ["two"], "and only what belongs to the part");
+    click(&s, "two");
+    assert_eq!(ui.get_pick().count, 1);
     key(&s, Key::Escape);
     assert_eq!((s.selected(TREE).len(), ui.get_lens()), (0, 2), "first the selection goes");
+    // Inside a place it is still the part.
+    double_click(&s, "two");
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, "two"));
+    key(&s, Key::Backspace);
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""));
     key(&s, Key::Escape);
-    assert_eq!(ui.get_lens(), 0);
-    // The same tile again also puts it out, and a kind takes its place.
+    s.page.wait(200);
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (0, "one"), "back where the map was");
+    key(&s, Key::Backspace);
+    assert!(names().len() > 1);
+
+    // Something found that is not in the part shows on the map of everything.
     ui.invoke_lens_chosen(2);
-    ui.invoke_lens_chosen(2);
+    view::reveal(ui, &s.app, id_of(&s, "one"));
     assert_eq!(ui.get_lens(), 0);
+    assert_eq!(s.selected(TREE), ["one"]);
+    ui.invoke_lens_chosen(2);
+    view::reveal(ui, &s.app, id_of(&s, "two"));
+    assert_eq!(ui.get_lens(), 2, "and something that is in it stays there");
+    // Nothing left of the part where the map is.
+    double_click(&s, "two");
+    crate::gain::set_counted(crate::gain::Counted::default());
+    view::lights_changed(ui);
+    assert_eq!((shown(&s).as_str(), names().len(), ui.get_part_empty()), ("", 0, true));
+
+    // The same tile again also brings everything back, and a kind takes its place.
+    ui.invoke_lens_chosen(2);
+    assert_eq!((ui.get_lens(), ui.get_part_empty()), (0, false));
     ui.invoke_lens_chosen(4);
     ui.invoke_kind_chosen("Video".into());
     assert_eq!((ui.get_lens(), ui.get_lens_kind().as_str()), (0, "Video"));
