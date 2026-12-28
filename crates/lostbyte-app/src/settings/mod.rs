@@ -32,6 +32,7 @@ pub enum Density {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Font {
+    MonaSans,
     Manrope,
     Inter,
     Geist,
@@ -41,7 +42,8 @@ pub enum Font {
 }
 
 impl Font {
-    pub const ALL: [Font; 6] = [
+    pub const ALL: [Font; 7] = [
+        Font::MonaSans,
         Font::Manrope,
         Font::Inter,
         Font::Geist,
@@ -58,7 +60,7 @@ impl Font {
         usize::try_from(i)
             .ok()
             .and_then(|i| Font::ALL.get(i).copied())
-            .unwrap_or(Font::Manrope)
+            .unwrap_or(Font::MonaSans)
     }
 }
 
@@ -145,7 +147,7 @@ impl Default for Settings {
             animation_speed: 1.0,
             ui_scale: 1.0,
             density: Density::Comfortable,
-            font: Font::Inter,
+            font: Font::MonaSans,
             default_path: String::new(),
             start_with_last_scan: true,
             remember_tab: false,
@@ -297,6 +299,8 @@ pub fn migrate(value: Value) -> Value {
         if light || !map.contains_key("palette") {
             map.insert("palette".into(), Value::from("graphite"));
         }
+        // So was the font.
+        map.entry("font").or_insert_with(|| Value::from("inter"));
         map.entry("appearance").or_insert_with(|| Value::from(if light { "light" } else { "dark" }));
     }
     map.insert("version".into(), Value::from(VERSION));
@@ -396,8 +400,8 @@ mod tests {
             assert_eq!(f.index(), i as i32);
             assert_eq!(Font::from_index(i as i32), *f);
         }
-        assert_eq!(Font::from_index(-1), Font::Manrope);
-        assert_eq!(Font::from_index(99), Font::Manrope);
+        assert_eq!(Font::from_index(-1), Font::MonaSans);
+        assert_eq!(Font::from_index(99), Font::MonaSans);
         assert_eq!(
             serde_json::to_value(Font::IbmPlexSans).unwrap(),
             "ibm-plex-sans"
@@ -454,6 +458,7 @@ mod tests {
             Settings {
                 palette: "nord".into(),
                 appearance: Appearance::Dark,
+                font: Font::Inter,
                 ..Settings::default()
             }
         );

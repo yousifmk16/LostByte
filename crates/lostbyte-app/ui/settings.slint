@@ -31,7 +31,7 @@ export global Prefs {
     in-out property <float> ui-scale: 1;
     in-out property <int> density: 1;
     in-out property <int> font: 0;
-    out property <string> font-family: font == 1 ? "Inter" : font == 2 ? "Geist" : font == 3 ? "IBM Plex Sans" : font == 4 ? "Figtree" : font == 5 ? "Segoe UI Variable Text" : "Manrope";
+    out property <string> font-family: font == 1 ? "Manrope" : font == 2 ? "Inter" : font == 3 ? "Geist" : font == 4 ? "IBM Plex Sans" : font == 5 ? "Figtree" : font == 6 ? "Segoe UI Variable Text" : "Mona Sans VF";
     in-out property <string> default-path;
     in-out property <bool> start-with-last-scan: true;
     in-out property <bool> remember-tab;
@@ -566,8 +566,8 @@ export component SettingsPage inherits Rectangle {
                                 title: "Font";
                                 hint: "Used for all text in the window.";
                                 Segmented {
-                                    width: 540px;
-                                    options: ["Manrope", "Inter", "Geist", "IBM Plex", "Figtree", "Segoe UI"];
+                                    width: 640px;
+                                    options: ["Mona Sans", "Manrope", "Inter", "Geist", "IBM Plex", "Figtree", "Segoe UI"];
                                     accessible-name: "Font";
                                     index: Prefs.font;
                                     picked(i) => {
@@ -726,9 +726,10 @@ export component SettingsPage inherits Rectangle {
                             spacing: 12px;
                             SectionTitle { title: "Safety and performance"; }
                             Row {
-                                title: "Confirm before deleting or moving files";
+                                title: "Ask before moving files to the Recycle Bin";
+                                hint: "LostByte always asks before it deletes something for good.";
                                 Toggle {
-                                    accessible-name: "Confirm before deleting or moving files";
+                                    accessible-name: "Ask before moving files to the Recycle Bin";
                                     checked: Prefs.confirm-before-delete;
                                     toggled(v) => {
                                         Prefs.confirm-before-delete = v;

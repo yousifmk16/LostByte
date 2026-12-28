@@ -49,6 +49,7 @@ impl TrashItem {
 }
 
 /// Waiting for the person to confirm.
+#[derive(Debug)]
 enum Pending {
     Trash(TrashItem, Option<Warning>),
     /// Several items picked together in a list.
@@ -73,10 +74,18 @@ pub struct Warning {
 }
 
 impl Pending {
-    /// Whether the dialog must be shown even with "Confirm before deleting" off.
+    /// Whether the dialog must be shown even with "Ask before moving files to the Recycle Bin"
+    /// off: for everything but normal files that go to the bin.
     fn forced(&self) -> bool {
-        matches!(self, Pending::Trash(_, Some(w)) | Pending::TrashMany(_, Some(w)) if w.danger)
-            || matches!(self, Pending::Uninstall(..) | Pending::Erase(..) | Pending::CleanTemp { builds: true })
+        match self {
+            Pending::Trash(_, w) | Pending::TrashMany(_, w) => w.as_ref().is_some_and(|w| w.danger),
+            Pending::Erase(..) | Pending::CleanTemp { .. } | Pending::Uninstall(..) => true,
+        }
+    }
+
+    /// Whether it cannot be undone.
+    fn is_final(&self) -> bool {
+        matches!(self, Pending::Erase(..) | Pending::CleanTemp { .. })
     }
 }
 
@@ -154,11 +163,11 @@ struct Ctl {
     builds: Vec<BuildRow>,
     builds_from: BuildsFrom,
     builds_generation: u64,
-    /// Screenshot hook: keep the dialog even with "Confirm before deleting" off, and open it
+    /// Screenshot hook: keep the dialog even with that setting off, and open it
     /// once after the first measurement (`auto_open`).
     auto_confirm: bool,
     auto_open: bool,
-    /// The next question is shown even with "Confirm before deleting" off.
+    /// The next question is shown even with "Ask before moving files to the Recycle Bin" off.
     ask_anyway: bool,
 }
 
@@ -189,7 +198,7 @@ fn update(f: impl FnOnce(&mut Ctl)) {
     with_ui(|ui| refresh(&ui));
 }
 
-/// With "Confirm before deleting" off, a pending change runs without the dialog
+/// With "Ask before moving files to the Recycle Bin" off, a pending change runs without the dialog
 /// (the screenshot hook still shows it).
 fn skip_dialog(pending: bool, ask: bool, screenshot_hook: bool) -> bool {
     pending && !ask && !screenshot_hook
@@ -755,6 +764,7 @@ fn refresh_status(ui: &AppWindow) {
         };
         s.set_confirm_warning(warning.as_ref().map(|w| w.text.clone()).unwrap_or_default().into());
         s.set_confirm_always(c.pending.as_ref().is_some_and(Pending::forced));
+        s.set_confirm_final(c.pending.as_ref().is_some_and(Pending::is_final));
         s.set_confirm_danger(warning.as_ref().is_some_and(|w| w.danger));
         s.set_confirm_ack_text(warning.map(|w| w.ack).unwrap_or_default().into());
         s.set_confirm_open(open);
@@ -888,6 +898,26 @@ mod tests {
         };
         assert!(!run(0).lasting());
         assert!(run(700).lasting());
+    }
+
+    #[test]
+    fn only_normal_files_for_the_bin_can_go_without_a_question() {
+        let item = || TrashItem { path: "/a/b.txt".into(), size: 1, modified: 0, is_dir: false };
+        let warn = |danger| Some(Warning { text: "In use".into(), danger, ack: String::new() });
+        for p in [Pending::Trash(item(), None), Pending::Trash(item(), warn(false)), Pending::TrashMany(vec![item()], None)] {
+            assert!(!p.forced() && !p.is_final(), "{p:?}");
+        }
+        for (p, is_final) in [
+            (Pending::Trash(item(), warn(true)), false),
+            (Pending::TrashMany(vec![item()], warn(true)), false),
+            (Pending::Uninstall("App".into(), "app.exe".into()), false),
+            (Pending::Erase(vec![item()], None), true),
+            (Pending::CleanTemp { builds: false }, true),
+            (Pending::CleanTemp { builds: true }, true),
+        ] {
+            assert!(p.forced(), "{p:?}");
+            assert_eq!(p.is_final(), is_final, "{p:?}");
+        }
     }
 
     #[test]

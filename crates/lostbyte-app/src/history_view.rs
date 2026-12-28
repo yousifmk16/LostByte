@@ -26,7 +26,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, 
 
 use self::model::Row;
 use crate::shrink_view::{journal_path, recycler};
-use crate::{AppWindow, HistoryRow, HistoryState, Prefs, RunLine};
+use crate::{AppWindow, HistoryRow, HistoryState, RunLine};
 
 #[derive(Default)]
 struct Ctl {
@@ -310,10 +310,10 @@ fn show_rows() {
     });
 }
 
-/// Undo all asks for a second click unless "Confirm before deleting" is off.
+/// Undo all always asks for a second click.
 /// Returns the new armed state and whether to run now.
-fn undo_all_step(armed: bool, ask: bool) -> (bool, bool) {
-    if !ask || armed {
+fn undo_all_step(armed: bool) -> (bool, bool) {
+    if armed {
         (false, true)
     } else {
         (true, false)
@@ -321,10 +321,8 @@ fn undo_all_step(armed: bool, ask: bool) -> (bool, bool) {
 }
 
 fn undo_all() {
-    let mut ask = true;
-    with_ui(|ui| ask = ui.global::<Prefs>().get_confirm_before_delete());
     let (run, ids) = with_ctl(|c| {
-        let (armed, run) = undo_all_step(c.undo_all_armed, ask);
+        let (armed, run) = undo_all_step(c.undo_all_armed);
         c.undo_all_armed = armed;
         (run, c.undoable.clone())
     });
@@ -507,10 +505,8 @@ mod tests {
     use super::undo_all_step;
 
     #[test]
-    fn undo_all_needs_a_second_click_only_when_asking() {
-        assert_eq!(undo_all_step(false, true), (true, false));
-        assert_eq!(undo_all_step(true, true), (false, true));
-        assert_eq!(undo_all_step(false, false), (false, true));
-        assert_eq!(undo_all_step(true, false), (false, true));
+    fn undo_all_needs_a_second_click() {
+        assert_eq!(undo_all_step(false), (true, false));
+        assert_eq!(undo_all_step(true), (false, true));
     }
 }

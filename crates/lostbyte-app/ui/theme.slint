@@ -95,6 +95,8 @@ export global Theme {
     in-out property <float> motion: 1;
     in-out property <float> zoom: 1;
     in-out property <length> row-height: 30px;
+    // The two-mode interface: flat buttons.
+    in-out property <bool> modern;
     // A split handle is being dragged: the treemap picture is stretched instead of redrawn.
     in-out property <bool> dragging;
 
@@ -191,12 +193,14 @@ export component ThemedButton inherits Rectangle {
 
     min-width: label.preferred-width + 30px;
     height: Theme.control-height;
-    border-radius: Theme.radius + 1px;
+    border-radius: Theme.modern ? 8px : Theme.radius + 1px;
     border-width: 1px;
-    border-color: primary ? Theme.accent.mix(#ffffff, touch.has-hover && enabled ? 0.55 : 0.75).with-alpha(enabled ? 0.9 : 0.4)
+    border-color: primary && (Theme.modern || danger) ? transparent : primary ? Theme.accent.mix(#ffffff, touch.has-hover && enabled ? 0.55 : 0.75).with-alpha(enabled ? 0.9 : 0.4)
         : danger ? Theme.danger.with-alpha(touch.has-hover && enabled ? 0.6 : 0.35)
         : touch.has-hover && enabled ? Theme.line-strong.mix(Theme.text, 0.75) : Theme.control-border;
-    background: !enabled ? (primary ? Theme.accent.with-alpha(0.4) : Theme.control)
+    property <color> fill: danger ? Theme.danger : Theme.accent;
+    background: !enabled ? (primary ? fill.with-alpha(0.4) : Theme.control)
+        : primary && (Theme.modern || danger) ? (touch.pressed ? fill.mix(Theme.card, 0.8) : touch.has-hover ? fill.mix(Theme.card, 0.9) : fill)
         : primary ? (touch.pressed ? @linear-gradient(180deg, Theme.accent-pressed 0%, Theme.accent-pressed 100%)
             : touch.has-hover ? @linear-gradient(180deg, Theme.accent-hover 0%, Theme.accent 100%)
             : @linear-gradient(180deg, Theme.accent.mix(#ffffff, 0.85) 0%, Theme.accent.mix(Theme.accent-pressed, 0.4) 100%))
@@ -225,7 +229,7 @@ export component ThemedButton inherits Rectangle {
     label := Text {
         y: (parent.height - self.height) / 2 + (touch.pressed ? 1px : 0px);
         text: root.text;
-        color: !root.enabled ? Theme.text-faint : root.primary ? Theme.on-accent : root.danger ? Theme.danger : Theme.text;
+        color: !root.enabled ? Theme.text-faint : root.primary && root.danger ? (Theme.dark ? Theme.ink : #ffffff) : root.primary ? Theme.on-accent : root.danger ? Theme.danger : Theme.text;
         font-size: Theme.font-body;
         font-weight: root.primary ? 600 : 500;
         horizontal-alignment: center;

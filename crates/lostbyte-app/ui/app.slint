@@ -8,12 +8,13 @@ import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
 import { MapView, MapLine, Frac } from "map.slint";
+import { Icons, Glyph, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine } from "shell.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
 import "fonts/IBMPlexSans.ttf";
 import "fonts/Figtree.ttf";
-export { ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo }
+export { Icons, ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo }
 
 export struct TreeRow {
     depth: int,
@@ -88,87 +89,6 @@ global Metrics {
     out property <length> col-mod: 90px;
     // Height of the folder name strip on first-level treemap frames (Rust reserves it).
     out property <length> frame-header: 20px;
-}
-
-export global Icons {
-    in property <string> font: "Segoe Fluent Icons";
-}
-
-// 24 x 24 stroke icon.
-component Glyph inherits Path {
-    in property <color> tone: Theme.text-muted;
-    width: 16px;
-    height: 16px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    stroke: tone;
-    stroke-width: 1.8px;
-    fill: transparent;
-}
-
-// Chevron that turns (0 = pointing right, 1 = down) instead of swapping glyphs.
-component Chevron inherits Path {
-    in property <float> turn;
-    in property <color> tone: Theme.text-faint;
-    property <angle> a: turn * 90deg;
-    width: 12px;
-    height: 12px;
-    viewbox-width: 12;
-    viewbox-height: 12;
-    stroke: tone;
-    stroke-width: 1.6px;
-    fill: transparent;
-    MoveTo { x: 6 - 2 * cos(a) + 4 * sin(a); y: 6 - 2 * sin(a) - 4 * cos(a); }
-    LineTo { x: 6 + 2 * cos(a); y: 6 + 2 * sin(a); }
-    LineTo { x: 6 - 2 * cos(a) - 4 * sin(a); y: 6 - 2 * sin(a) + 4 * cos(a); }
-}
-
-// Popup body: panel color, crisp edge, and a fast drop-in without CPU blur or opacity layers.
-component PopBody inherits Rectangle {
-    property <bool> shown;
-    init => { shown = true; }
-    Rectangle {
-        y: root.shown || Theme.motion == 0 ? 0px : -6px;
-        width: parent.width;
-        height: parent.height;
-        animate y { duration: Theme.anim-enter; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-        background: Theme.c.panel;
-        border-radius: 12px;
-        border-width: 1px;
-        border-color: Theme.popover-border;
-        @children
-    }
-}
-
-component CaptionButton inherits Rectangle {
-    in property <bool> is-close;
-    in property <string> label;
-    in property <string> glyph;
-    callback clicked();
-    width: 48px;
-    background: !ta.has-hover ? transparent
-        : root.is-close ? (ta.pressed ? #a62317 : #c42b1c)
-        : (ta.pressed ? Theme.track : Theme.hover);
-    animate background { duration: Theme.anim-fast; }
-    accessible-role: button;
-    accessible-label: root.label;
-    accessible-action-default => { root.clicked(); }
-    ta := TouchArea {
-        mouse-cursor: default;
-        clicked => { root.clicked(); }
-    }
-    Text {
-        x: 0;
-        y: 0;
-        width: parent.width;
-        height: parent.height;
-        text: root.glyph;
-        font-family: Icons.font;
-        font-size: 11px;
-        color: root.is-close && ta.has-hover ? #ffffff : ta.has-hover ? Theme.text : Theme.text-soft;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
 }
 
 component TabButton inherits Rectangle {
@@ -558,7 +478,7 @@ export component AppWindow inherits Window {
     background: Theme.window;
     default-font-size: Theme.font-body;
     default-font-family: Prefs.font-family;
-    default-font-weight: Prefs.font == 5 ? 400 : 500;
+    default-font-weight: Prefs.font == 6 ? 400 : 500;
 
     in-out property <bool> window-maximized: false;
     callback window-drag();
@@ -642,6 +562,9 @@ export component AppWindow inherits Window {
     in property <bool> has-tree;
     in property <[PlaceItem]> places;
     in property <string> place-title;
+    // Size of what the scan found, next to its name.
+    in property <string> place-size;
+    property <length> places-x;
     in property <string> selection-text;
     in property <bool> selection-is-root;
     // Deep scan: what the selected item is, what uses it, and the right way to remove it.
@@ -716,8 +639,8 @@ export component AppWindow inherits Window {
     // ------------------------------------------------------------ popups
 
     places-popup := PopupWindow {
-        x: 30px + 12px;
-        y: 52px + 16px + 58px + 6px;
+        x: root.new-ui ? root.places-x : 30px + 12px;
+        y: root.new-ui ? 54px : 52px + 16px + 58px + 6px;
         width: 460px;
         height: place-list.preferred-height + 12px;
         close-policy: close-on-click-outside;
@@ -791,8 +714,8 @@ export component AppWindow inherits Window {
     }
 
     search-popup := PopupWindow {
-        x: max(10px, root.width - 220px - 520px);
-        y: 52px + 16px + 58px + 6px;
+        x: max(10px, root.width - (root.new-ui ? 204px : 220px) - 520px);
+        y: root.new-ui ? 54px : 52px + 16px + 58px + 6px;
         width: 520px;
         height: search-body.preferred-height + 2px;
         close-policy: close-on-click-outside;
@@ -934,9 +857,27 @@ export component AppWindow inherits Window {
         }
     }
 
+    menu-popup := PopupWindow {
+        x: root.width - 152px - self.width;
+        y: 54px;
+        width: 300px;
+        height: menu-lines.preferred-height;
+        close-policy: close-on-click-outside;
+        PopBody {
+            menu-lines := AppMenu {
+                can-export: root.has-tree && !root.scanning;
+                hidden-text: root.hidden-text;
+                open-page(p) => { root.page = p; }
+                export-csv => { root.export-csv(); }
+                about => { about-popup.show(); }
+                done => { menu-popup.close(); }
+            }
+        }
+    }
+
     activity-popup := PopupWindow {
         x: root.width - 380px - 20px;
-        y: 58px;
+        y: root.new-ui ? root.height - self.height - 34px : 58px;
         width: 380px;
         height: act-body.preferred-height + 2px;
         close-policy: close-on-click-outside;
@@ -1075,7 +1016,7 @@ export component AppWindow inherits Window {
                     color: Theme.text-soft;
                 }
                 Text {
-                    text: "Built with Slint, FFmpeg, qpdf, oxipng, mozjpeg, and bundled OFL fonts (Inter, Manrope, Geist, Figtree, IBM Plex Sans).";
+                    text: "Built with Slint, FFmpeg, qpdf, oxipng, mozjpeg, and bundled OFL fonts (Mona Sans, Inter, Manrope, Geist, Figtree, IBM Plex Sans).";
                     font-size: Theme.font-small;
                     wrap: word-wrap;
                     color: Theme.text-muted;
@@ -1098,8 +1039,27 @@ export component AppWindow inherits Window {
         }
 
     VerticalLayout {
+        if root.new-ui: TopBar {
+            tight: root.tight;
+            page: root.page;
+            place: root.place-title != "" ? root.place-title : root.path;
+            place-size: root.scanning ? "" : root.place-size;
+            scanning: root.scanning;
+            has-tree: root.has-tree;
+            has-place: root.path != "";
+            maximized: root.window-maximized;
+            drag => { root.window-drag(); }
+            back => { root.page = 0; }
+            open-places => { root.places-x = self.place-x; root.open-places(); }
+            rescan => { root.scan(root.path); }
+            open-search => { root.open-search(); }
+            open-menu => { menu-popup.show(); }
+            minimize => { root.window-minimize(); }
+            toggle-maximize => { root.window-toggle-maximize(); }
+            close => { root.window-close(); }
+        }
         // ---------------- integrated frameless title bar + centered navigation (52px)
-        Rectangle {
+        if !root.new-ui: Rectangle {
             height: 52px;
             background: Theme.window;
             // Full-bar background drag area behind brand and empty space.
@@ -1253,26 +1213,12 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 0px;
+                CaptionButtons {
                     horizontal-stretch: 0;
-                    width: 144px;
-                    CaptionButton {
-                        label: "Minimize";
-                        glyph: "\u{E921}";
-                        clicked => { root.window-minimize(); }
-                    }
-                    CaptionButton {
-                        label: root.window-maximized ? "Restore" : "Maximize";
-                        glyph: root.window-maximized ? "\u{E923}" : "\u{E922}";
-                        clicked => { root.window-toggle-maximize(); }
-                    }
-                    CaptionButton {
-                        is-close: true;
-                        label: "Close";
-                        glyph: "\u{E8BB}";
-                        clicked => { root.window-close(); }
-                    }
+                    maximized: root.window-maximized;
+                    minimize => { root.window-minimize(); }
+                    toggle-maximize => { root.window-toggle-maximize(); }
+                    close => { root.window-close(); }
                 }
             }
             Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
@@ -1403,7 +1349,7 @@ export component AppWindow inherits Window {
                     x: 8px;
                     y: 0px;
                     width: parent.width - 16px;
-                    height: parent.height - 36px;
+                    height: parent.height - 4px;
                     picture: root.treemap-image;
                     previous: root.treemap-prev;
                     lines: root.map-lines;
@@ -1417,18 +1363,6 @@ export component AppWindow inherits Window {
                     moved(x, y) => { root.treemap-hover(x, y); }
                     left => { root.treemap-left(); }
                     clicked(x, y) => { root.treemap-clicked(x, y); }
-                }
-                HorizontalLayout {
-                    x: 16px;
-                    y: parent.height - 34px;
-                    width: parent.width - 32px;
-                    height: 32px;
-                    spacing: 16px;
-                    padding-top: 2px;
-                    ThemedButton { width: 60px; height: 28px; text: "Up"; enabled: root.can-go-up; clicked => { root.go-up(); } }
-                    Text { text: root.focus-path; color: Theme.text; font-size: 14px; vertical-alignment: center; }
-                    Text { horizontal-stretch: 1; text: root.hover-name == "" ? "" : root.hover-name + ", " + root.hover-size; color: Theme.text-muted; font-size: 14px; vertical-alignment: center; overflow: elide; }
-                    Text { text: root.treemap-info; color: Theme.text-muted; font-size: 14px; vertical-alignment: center; }
                 }
             }
             analyze := Rectangle {
@@ -2181,6 +2115,12 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
             }
+        }
+        if root.new-ui: StatusLine {
+            text: root.status;
+            drive: root.page == 0 ? root.volume-text : "";
+            busy: root.scanning;
+            open-activity => { activity-popup.show(); }
         }
     }
     }
