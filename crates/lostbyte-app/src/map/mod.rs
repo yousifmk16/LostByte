@@ -2,8 +2,11 @@
 //! This module paints the blocks and says where the names go; the window sets the names.
 
 pub mod labels;
+pub mod light;
 pub mod moves;
 pub mod view;
+
+use std::collections::HashSet;
 
 use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};
@@ -11,6 +14,7 @@ use lostbyte_core::treemap::{Nest, Nested, Rect, layout_nested};
 use slint::{Rgba8Pixel, SharedPixelBuffer};
 
 use crate::filetype::{Bucket, bucket_for_name};
+use light::Lens;
 
 /// What the map is drawn with. Colors are RGB.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -19,12 +23,26 @@ pub struct Look {
     /// Frames, by depth; deeper ones use the last.
     pub shells: [[u8; 3]; 4],
     pub kinds: [[u8; 3]; crate::filetype::BUCKETS],
+    /// Can be freed, and what stays of something that shrinks.
+    pub free: [u8; 3],
+    pub free_dull: [u8; 3],
+    /// Blocks that are not lit.
+    pub unlit: [u8; 3],
 }
 
 impl Look {
     pub fn of(t: &crate::settings::palette::Tokens) -> Look {
         let rgb = |c: crate::settings::palette::Rgb| [c.0, c.1, c.2];
-        Look { ground: rgb(t.canvas), shells: t.shells.map(rgb), kinds: Bucket::ALL.map(|b| b.rgb_in(t.dark)) }
+        let (ground, shells) = (rgb(t.canvas), t.shells.map(rgb));
+        let between = |i: usize| ((u16::from(ground[i]) + u16::from(shells[0][i])) / 2) as u8;
+        Look {
+            ground,
+            shells,
+            kinds: Bucket::ALL.map(|b| b.rgb_in(t.dark)),
+            free: rgb(t.free),
+            free_dull: rgb(t.free_dull),
+            unlit: [between(0), between(1), between(2)],
+        }
     }
 }
 
@@ -38,12 +56,42 @@ pub struct Line {
     pub size: f32,
     pub face: usize,
     pub weight: i32,
-    /// On a frame's name strip, not on a colored block.
-    pub on_shell: bool,
+    pub on: On,
 }
 
+/// What a line of text is on, which decides its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum On {
+    Block,
+    /// A frame's name strip.
+    Shell,
+    Unlit,
+}
+
+/// How a block is painted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Coat {
+    color: [u8; 3],
+    /// Share of the block, from the bottom, that can be freed.
+    lit: f32,
+    /// Marks a block of which a good part can be freed.
+    corner: bool,
+}
+
+/// What the map lights up, with the numbers for it.
+#[derive(Clone, Copy)]
+pub struct Lit<'a> {
+    pub lens: light::Lens,
+    /// Shrink, build folders, temporary files.
+    pub parts: &'a [light::Light; 3],
+}
+
+/// Least share of a block that must be free to get its corner marked.
+const CORNER_SHARE: f64 = 0.1;
+
 pub struct Drawn {
-    pub image: SharedPixelBuffer<Rgba8Pixel>,
+    /// One for each block.
+    pub coats: Vec<Coat>,
     /// In physical pixels.
     pub blocks: Vec<Nested>,
     pub lines: Vec<Line>,
@@ -62,25 +110,68 @@ fn nest(scale: f32) -> Nest {
     }
 }
 
-/// Draws `focus` into `w` by `h` physical pixels; `scale` is physical pixels per logical one.
+/// Lays `focus` out in `w` by `h` physical pixels; `scale` is physical pixels per logical one.
 /// `kinds` comes from [`crate::filetype::folder_kinds`], `vis` as in `layout_nested`.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32, look: &Look, vis: Option<&[u64]>) -> Drawn {
+pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32, look: &Look, vis: Option<&[u64]>, lit: Lit) -> Drawn {
+    let area = Rect { x: 0.0, y: 0.0, w: w.max(1) as f32, h: h.max(1) as f32 };
+    let blocks = layout_nested(tree, focus, area, &nest(scale), vis);
+    let shown: HashSet<NodeId> = blocks.iter().filter(|b| b.rest == 0).map(|b| b.node).collect();
+    let mut lines = Vec::new();
+    let mut coats = Vec::with_capacity(blocks.len());
+    for b in &blocks {
+        if b.head.is_some() {
+            coats.push(Coat { color: look.shells[usize::from(b.depth).min(look.shells.len() - 1)], lit: 0.0, corner: false });
+            write_name(tree, b, scale, On::Shell, None, &mut lines);
+            continue;
+        }
+        let kind = kind_of(tree, kinds, b.node);
+        let free = |i: usize| lit.parts[i].in_block(tree, b, &shown);
+        let part = match lit.lens {
+            Lens::Shrink => Some(free(0)),
+            Lens::Builds => Some(free(1)),
+            Lens::Temp => Some(free(2)),
+            Lens::Bin => Some(0),
+            Lens::Kind(k) if k != kind => Some(0),
+            Lens::Kind(_) | Lens::None => None,
+        };
+        let coat = match part {
+            Some(0) => Coat { color: look.unlit, lit: 0.0, corner: false },
+            Some(f) => Coat { color: look.free_dull, lit: (f as f64 / b.size.max(1) as f64).min(1.0) as f32, corner: false },
+            None => {
+                let some = (0..3).map(free).fold(0, u64::saturating_add);
+                let corner = lit.lens == Lens::None && b.rect.w.min(b.rect.h) >= 30.0 * scale && some as f64 >= b.size as f64 * CORNER_SHARE && some > 0;
+                Coat { color: look.kinds[kind as usize], lit: 0.0, corner }
+            }
+        };
+        coats.push(coat);
+        let on = if part == Some(0) { On::Unlit } else { On::Block };
+        // Says how much of it goes when a part stays.
+        let of = part.filter(|&f| f > 0 && coat.lit < 0.98);
+        write_name(tree, b, scale, on, of, &mut lines);
+    }
+    Drawn { coats, blocks, lines }
+}
+
+/// Paints the blocks. `rise` goes from 0 to 1 while the light comes up.
+pub fn paint(blocks: &[Nested], coats: &[Coat], w: u32, h: u32, scale: f32, look: &Look, rise: f32) -> SharedPixelBuffer<Rgba8Pixel> {
     let (w, h) = (w.max(1), h.max(1));
     let mut image = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    let blocks = layout_nested(tree, focus, Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 }, &nest(scale), vis);
     let g = look.ground;
-    image.make_mut_slice().fill(Rgba8Pixel { r: g[0], g: g[1], b: g[2], a: 255 });
-    let mut lines = Vec::new();
-    for b in &blocks {
-        let color = match b.head {
-            Some(_) => look.shells[usize::from(b.depth).min(look.shells.len() - 1)],
-            None => look.kinds[kind_of(tree, kinds, b.node) as usize],
-        };
-        fill_block(image.make_mut_slice(), w as usize, h as usize, &b.rect, 3.0 * scale, color);
-        write_name(tree, b, scale, &mut lines);
+    let px = image.make_mut_slice();
+    px.fill(Rgba8Pixel { r: g[0], g: g[1], b: g[2], a: 255 });
+    let (pw, ph) = (w as usize, h as usize);
+    for (b, c) in blocks.iter().zip(coats) {
+        let radius = 3.0 * scale;
+        fill_block(px, pw, ph, &b.rect, radius, c.color, b.rect.y);
+        if c.lit > 0.0 && rise > 0.0 {
+            fill_block(px, pw, ph, &b.rect, radius, look.free, b.rect.y + b.rect.h * (1.0 - c.lit * rise));
+        }
+        if c.corner {
+            fill_corner(px, pw, ph, &b.rect, radius, 14.0 * scale, look.free);
+        }
     }
-    Drawn { image, blocks, lines }
+    image
 }
 
 pub fn kind_of(tree: &Tree, kinds: &[u8], id: NodeId) -> Bucket {
@@ -103,12 +194,13 @@ pub fn block_name(tree: &Tree, b: &Nested) -> String {
     run.iter().rev().map(|&id| tree.name(id).to_string()).collect::<Vec<_>>().join(" › ")
 }
 
-fn write_name(tree: &Tree, b: &Nested, scale: f32, out: &mut Vec<Line>) {
+/// `freed`: how much of the block goes, when that is not all of it.
+fn write_name(tree: &Tree, b: &Nested, scale: f32, on: On, freed: Option<u64>, out: &mut Vec<Line>) {
     let (x, y, w, h) = (b.rect.x / scale, b.rect.y / scale, b.rect.w / scale, b.rect.h / scale);
     if w < 44.0 || h < 16.0 {
         return;
     }
-    let size = format::bytes(b.size);
+    let mut size = format::bytes(b.size);
     if let Some(head) = b.head {
         let head = head / scale;
         let (font, pad) = if b.depth == 0 { (16.0, 9.0) } else { (13.0, 7.0) };
@@ -118,34 +210,37 @@ fn write_name(tree: &Tree, b: &Nested, scale: f32, out: &mut Vec<Line>) {
         let with_size = room - size_w - 8.0 >= 40.0;
         let name_w = (labels::width(&name, labels::TEXT) * font).min(if with_size { room - size_w - 8.0 } else { room });
         let y = y + (head - font * 1.3) / 2.0;
-        out.push(Line { x: x + pad, y, w: name_w, text: name, size: font, face: labels::TEXT, weight: 700, on_shell: true });
+        out.push(Line { x: x + pad, y, w: name_w, text: name, size: font, face: labels::TEXT, weight: 700, on });
         if with_size {
-            out.push(Line { x: x + pad + name_w + 8.0, y, w: size_w, text: size, size: font, face: labels::TEXT, weight: 400, on_shell: true });
+            out.push(Line { x: x + pad + name_w + 8.0, y, w: size_w, text: size, size: font, face: labels::TEXT, weight: 400, on });
         }
         return;
     }
     let name = block_name(tree, b);
+    if let Some(f) = freed {
+        size = format!("{} of {size}", format::bytes(f));
+    }
     let Some(fit) = labels::fit(&name, &size, w, h) else { return };
     let mut top = y + fit.pad;
     let inner = w - 2.0 * fit.pad;
     let weight = if fit.face == labels::TEXT && fit.size < 15.0 { 640 } else { 800 };
     for text in fit.lines {
-        out.push(Line { x: x + fit.pad, y: top, w: inner, text, size: fit.size, face: fit.face, weight, on_shell: false });
+        out.push(Line { x: x + fit.pad, y: top, w: inner, text, size: fit.size, face: fit.face, weight, on });
         top += fit.size * labels::LINE;
     }
     if let Some(s) = fit.sub {
-        out.push(Line { x: x + fit.pad, y: top, w: inner, text: size, size: s, face: labels::TEXT, weight: if s < 15.0 { 420 } else { 340 }, on_shell: false });
+        out.push(Line { x: x + fit.pad, y: top, w: inner, text: size, size: s, face: labels::TEXT, weight: if s < 15.0 { 420 } else { 340 }, on });
     }
 }
 
-/// Fills a rectangle with rounded corners, on whole pixels.
-fn fill_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, c: [u8; 3]) {
+/// Fills a rectangle with rounded corners, on whole pixels, from `from` down.
+fn fill_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, c: [u8; 3], from: f32) {
     let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
     let (x0, y0) = (at(r.x, w), at(r.y, h));
     let (x1, y1) = (at(r.x + r.w, w).max(x0), at(r.y + r.h, h).max(y0));
     let radius = radius.min((x1 - x0) as f32 / 2.0).min((y1 - y0) as f32 / 2.0);
     let corner = radius.ceil() as usize;
-    for y in y0..y1 {
+    for y in y0.max(at(from, h))..y1 {
         let row = &mut px[y * w..][x0..x1];
         let edge = (y - y0).min(y1 - 1 - y);
         let solid = Rgba8Pixel { r: c[0], g: c[1], b: c[2], a: 255 };
@@ -170,6 +265,22 @@ fn fill_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, 
     }
 }
 
+/// Fills the lower right corner of a block, `side` along both edges.
+fn fill_corner(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, side: f32, c: [u8; 3]) {
+    let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
+    let (x1, y1) = (at(r.x + r.w, w), at(r.y + r.h, h));
+    let n = (side.round() as usize).min(x1).min(y1);
+    for up in 0..n {
+        for left in 0..n - up {
+            let (dx, dy) = (radius - (left as f32 + 0.5), radius - (up as f32 + 0.5));
+            if dx > 0.0 && dy > 0.0 && dx.hypot(dy) > radius {
+                continue;
+            }
+            px[(y1 - 1 - up) * w + x1 - 1 - left] = Rgba8Pixel { r: c[0], g: c[1], b: c[2], a: 255 };
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,6 +290,12 @@ mod tests {
 
     fn entry(name: &str, parent: NodeId, size: u64, is_dir: bool) -> RawEntry {
         entry_hidden(name, parent, size, is_dir, false)
+    }
+
+    static NOTHING: std::sync::LazyLock<[light::Light; 3]> = std::sync::LazyLock::new(Default::default);
+
+    fn dark() -> Lit<'static> {
+        Lit { lens: Lens::None, parts: &NOTHING }
     }
 
     fn look() -> Look {
@@ -202,8 +319,9 @@ mod tests {
         let kinds = folder_kinds(&tree);
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (w, h) in [(1u32, 1u32), (7, 300), (300, 7), (1060, 500), (2560, 1300)] {
-                let d = draw(&tree, &kinds, tree.root(), w, h, scale, &look(), None);
-                assert_eq!((d.image.width(), d.image.height()), (w, h));
+                let d = draw(&tree, &kinds, tree.root(), w, h, scale, &look(), None, dark());
+                let image = paint(&d.blocks, &d.coats, w, h, scale, &look(), 0.5);
+                assert_eq!((image.width(), image.height(), d.coats.len()), (w, h, d.blocks.len()));
                 for l in &d.lines {
                     assert!(l.x >= 0.0 && l.y >= 0.0 && l.w > 0.0, "{l:?}");
                     assert!((l.x + l.w) * scale <= w as f32 + 1.0 && (l.y + l.size) * scale <= h as f32 + 1.0, "{l:?}");
@@ -215,10 +333,39 @@ mod tests {
     #[test]
     fn names_a_run_of_folders_and_the_small_items() {
         let tree = sample();
-        let d = draw(&tree, &folder_kinds(&tree), tree.root(), 1200, 700, 1.0, &look(), None);
-        assert!(d.lines.iter().any(|l| l.text == "Steam › common" && l.on_shell));
+        let d = draw(&tree, &folder_kinds(&tree), tree.root(), 1200, 700, 1.0, &look(), None, dark());
+        assert!(d.lines.iter().any(|l| l.text == "Steam › common" && l.on == On::Shell));
         assert!(d.lines.iter().any(|l| l.text == "trip.mp4" || l.text == "trip") && d.lines.iter().any(|l| l.size > 40.0));
         assert!(d.blocks.iter().any(|b| b.rest == 4000));
+    }
+
+    #[test]
+    fn a_lens_lights_what_can_be_freed_and_nothing_else() {
+        let tree = sample();
+        let kinds = folder_kinds(&tree);
+        let at = |name: &str| {
+            let id = (0..tree.len() as NodeId).find(|&i| tree.name(i) == name).unwrap();
+            tree.path_buf(id)
+        };
+        let parts = [light::Light::of(&tree, &[(at("trip.mp4"), 2_500_000)]), light::Light::default(), light::Light::default()];
+        let look = look();
+        let color_at = |lens, name: &str, share: f32| {
+            let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, None, Lit { lens, parts: &parts });
+            let b = d.blocks.iter().find(|b| b.rest == 0 && tree.name(b.node) == name).unwrap().rect;
+            let image = paint(&d.blocks, &d.coats, 1200, 700, 1.0, &look, 1.0);
+            let p = image.as_slice()[(b.y + b.h * share) as usize * 1200 + (b.x + b.w / 2.0) as usize];
+            ([p.r, p.g, p.b], d.lines)
+        };
+        assert_eq!(color_at(Lens::Shrink, "trip.mp4", 0.75).0, look.free);
+        let (top, lines) = color_at(Lens::Shrink, "trip.mp4", 0.25);
+        assert_eq!(top, look.free_dull);
+        assert!(lines.iter().any(|l| l.text.contains(" of ")), "says how much of it goes");
+        assert_eq!(color_at(Lens::Shrink, "game.pak", 0.5).0, look.unlit);
+        assert_eq!(color_at(Lens::Builds, "trip.mp4", 0.75).0, look.unlit);
+        let video = look.kinds[Bucket::Video as usize];
+        assert_eq!(color_at(Lens::None, "trip.mp4", 0.5).0, video);
+        assert_eq!(color_at(Lens::Kind(Bucket::Video), "trip.mp4", 0.5).0, video);
+        assert_eq!(color_at(Lens::Kind(Bucket::Video), "game.pak", 0.5).0, look.unlit);
     }
 
     /// A drive with a million files; run with `--release -- --ignored --nocapture`.
@@ -238,7 +385,8 @@ mod tests {
             let t = std::time::Instant::now();
             let mut n = (0, 0);
             for _ in 0..10 {
-                let d = draw(&tree, &kinds, tree.root(), w, h, 1.0, &look(), None);
+                let d = draw(&tree, &kinds, tree.root(), w, h, 1.0, &look(), None, dark());
+                paint(&d.blocks, &d.coats, w, h, 1.0, &look(), 1.0);
                 n = (d.blocks.len(), d.lines.len());
             }
             println!("{w}x{h}: {:.1} ms, {} blocks, {} lines", t.elapsed().as_secs_f64() * 100.0, n.0, n.1);

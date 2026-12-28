@@ -354,6 +354,10 @@ fn no_click_menu() {
 /// instead, and a double-click shows the preview.
 fn click_menu(id: i32, row: usize, l: &dyn FileList) {
     no_click_menu();
+    // With the map, what is selected has its buttons below it.
+    if ui().is_some_and(|ui| ui.get_new_ui()) {
+        return;
+    }
     let Some(item) = l.item(row).filter(|i| l.is_scan() && !i.is_dir) else { return };
     let now = std::time::Instant::now();
     let before = with(|s| s.last_click.replace((id, item.key, now)));

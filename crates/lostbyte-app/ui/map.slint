@@ -19,7 +19,8 @@ export struct MapLine {
     // See `WIDTHS` and `TEXT` in src/map/labels.rs.
     face: int,
     weight: int,
-    on-shell: bool,
+    // 0 a block, 1 a frame's name strip, 2 a block that is not lit.
+    on: int,
 }
 
 // A rectangle in shares of the map.
@@ -136,7 +137,7 @@ export component MapView inherits Rectangle {
             font-family: root.faces[l.face];
             font-size: l.size * 1px;
             font-weight: l.weight;
-            color: l.on-shell ? Theme.text : Theme.ink;
+            color: l.on == 1 ? Theme.text : l.on == 2 ? Theme.text-muted : Theme.ink;
         }
     }
     if root.has-hover && root.zoom-t >= 1: Rectangle {

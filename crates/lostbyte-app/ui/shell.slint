@@ -183,6 +183,8 @@ export component TopBar inherits Rectangle {
     callback open-places();
     callback rescan();
     callback open-search();
+    in property <bool> list-open;
+    callback toggle-list();
     callback open-menu();
     callback minimize();
     callback toggle-maximize();
@@ -352,7 +354,7 @@ export component TopBar inherits Rectangle {
         VerticalLayout {
             alignment: center;
             search := BarButton {
-                width: root.tight ? 230px : 330px;
+                width: root.tight ? 180px : 330px;
                 boxed: true;
                 enabled: root.has-tree;
                 label: "Search this scan, or type a command (Control K)";
@@ -373,6 +375,26 @@ export component TopBar inherits Rectangle {
                         vertical-alignment: center;
                     }
                     Text { text: "Ctrl K"; font-size: Theme.font-small; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; }
+                }
+            }
+        }
+        if root.page == 0: VerticalLayout {
+            alignment: center;
+            BarButton {
+                width: list-row.preferred-width;
+                enabled: root.has-tree;
+                label: root.list-open ? "Close the list" : "Show the list of folders and biggest files";
+                clicked => { root.toggle-list(); }
+                if root.list-open: Rectangle { border-radius: 8px; background: Theme.track; }
+                list-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 10px;
+                    spacing: 7px;
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph { size: 20px; commands: "M8.5 7 L20 7 M8.5 12 L20 12 M8.5 17 L20 17 M3.8 7 L4.6 7 M3.8 12 L4.6 12 M3.8 17 L4.6 17"; tone: root.has-tree ? Theme.text : Theme.text-faint; }
+                    }
+                    if !root.tight: Text { text: "List"; color: root.has-tree ? Theme.text : Theme.text-faint; vertical-alignment: center; }
                 }
             }
         }
@@ -516,6 +538,8 @@ export component AppMenu inherits VerticalLayout {
 
 // The line at the bottom of every page: what happened last, the drive, and a run that goes on.
 export component StatusLine inherits Rectangle {
+    // Not where the total stands in large type already.
+    in property <bool> show-total: true;
     in property <string> text;
     in property <string> drive;
     in property <bool> busy;
@@ -545,7 +569,7 @@ export component StatusLine inherits Rectangle {
             font-size: Theme.font-small;
             accessible-role: AccessibleRole.text;
         }
-        if GainState.any: Text {
+        if GainState.any && root.show-total: Text {
             text: GainState.total + " you could free" + (GainState.measuring ? " so far" : "");
             vertical-alignment: center;
             color: Theme.text;
