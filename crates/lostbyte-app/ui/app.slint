@@ -1,7 +1,8 @@
 import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
-import { ShrinkState, ShrinkPage, ShrinkAsk, CpuLimit, RunBar } from "shrink.slint";
+import { ShrinkState, ShrinkPage, ShrinkAsk } from "shrink.slint";
+import { RunBox } from "runbox.slint";
 import { TempFilesState, TempFilesPage, ConfirmDialog, OpStrip } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
@@ -512,6 +513,7 @@ export component AppWindow inherits Window {
         root.page-changed(root.page);
     }
     // Something that has the keyboard covers the page.
+    in-out property <bool> run-box-open;
     property <bool> covered: TempFilesState.confirm-open || PreviewState.open || ShrinkState.ask;
     changed covered => {
         if (!root.covered) {
@@ -894,68 +896,6 @@ export component AppWindow inherits Window {
             }
         }
     }
-    activity-popup := PopupWindow {
-        x: root.width - 380px - 20px;
-        y: root.height - self.height - 34px;
-        width: 380px;
-        height: act-body.preferred-height + 2px;
-        close-policy: close-on-click-outside;
-        PopBody {
-            lift: 10px;
-            act-body := VerticalLayout {
-                padding: 18px;
-                spacing: 14px;
-                HorizontalLayout {
-                    spacing: 10px;
-                    VerticalLayout {
-                        alignment: center;
-                        Rectangle { width: 8px; height: 8px; border-radius: 4px; background: ShrinkState.paused || ShrinkState.cpu-percent == 0 ? Theme.warn : Theme.ok; }
-                    }
-                    Text { text: ShrinkState.run-title; font-weight: 700; color: Theme.text; horizontal-stretch: 1; overflow: elide; }
-                    Text { text: round(ShrinkState.run-progress * 100) + "%"; color: Theme.text-muted; }
-                }
-                RunBar { height: 8px; }
-                HorizontalLayout {
-                    spacing: 12px;
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        Text { text: "Saved so far"; color: Theme.text-muted; font-size: Theme.font-small; }
-                        Text { text: ShrinkState.run-freed == "" ? "—" : ShrinkState.run-freed; color: Theme.text; font-weight: 700; }
-                    }
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        Text { text: "Time left"; color: Theme.text-muted; font-size: Theme.font-small; }
-                        Text { text: ShrinkState.run-left == "" ? "—" : ShrinkState.run-left; color: Theme.text; font-weight: 700; }
-                    }
-                }
-                Rectangle { height: 1px; background: Theme.line; }
-                CpuLimit {
-                    value: ShrinkState.cpu-percent;
-                    edited(v) => {
-                        ShrinkState.cpu-percent = v;
-                        ShrinkState.cpu-edited(v);
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: end;
-                    ThemedButton {
-                        text: ShrinkState.paused ? "Resume" : "Pause";
-                        clicked => { ShrinkState.pause(); }
-                    }
-                    ThemedButton {
-                        text: "Open Shrink";
-                        primary: true;
-                        clicked => {
-                            root.page = 1;
-                            activity-popup.close();
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // Right-click menu of the file lists; ListSel holds its lines and where it opens.
     file-menu := PopupWindow {
         x: max(8px, min(ListSel.menu-x, root.width - self.width - 8px));
@@ -1315,13 +1255,22 @@ export component AppWindow inherits Window {
                 height: parent.height;
             }
         }
+        // The place of the run's box, so that it covers nothing.
+        Rectangle { height: run-box.room; }
         StatusLine {
             text: root.status;
             drive: root.page == 0 ? root.volume-text : "";
             busy: root.scanning;
             show-total: root.page != 0;
-            open-activity => { activity-popup.show(); }
         }
+    }
+    run-box := RunBox {
+        open <=> root.run-box-open;
+        width: parent.width;
+        height: parent.height;
+        below: 28px;
+        away: root.page == 1;
+        open-page => { root.page = 1; }
     }
     }
     // Crisp 1px outer frame when unmaximized (frameless window).

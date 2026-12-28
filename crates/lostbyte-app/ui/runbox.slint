@@ -1,0 +1,252 @@
+// The box at the bottom while files shrink. Closed it is only a line that fills; a press lets it
+// grow upwards, with the percentage, the CPU button, Pause and the way to the run's page.
+import { Theme, ThemedButton, FocusRing } from "theme.slint";
+import { ShrinkState, RunBar } from "shrink.slint";
+import { Prefs } from "settings.slint";
+
+// Off: a button, and shrinking may use the whole CPU. On: it stretches into a slider.
+component CpuButton inherits Rectangle {
+    in property <int> value;
+    callback edited(int);
+    property <bool> on: root.value < 100;
+    // Where the slider was when it was turned off.
+    property <int> last: 50;
+    property <bool> drag;
+    changed value => { if (root.value > 0 && root.value < 100) { root.last = root.value; } }
+    init => { if (root.value > 0 && root.value < 100) { root.last = root.value; } }
+
+    function press() { root.edited(root.on ? 100 : root.last); }
+    function set-from(x: length) {
+        root.edited(clamp(round((x - 11px) / max(1px, slide.width - 22px) * 100 / 5) * 5, 5, 95));
+    }
+
+    height: 40px;
+    // Below the button: on top it would take the presses.
+    keys := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.press(); return accept; }
+            if (root.on && (e.text == Key.LeftArrow || e.text == Key.DownArrow)) { root.edited(max(5, root.value - 5)); return accept; }
+            if (root.on && (e.text == Key.RightArrow || e.text == Key.UpArrow)) { root.edited(min(95, root.value + 5)); return accept; }
+            reject
+        }
+    }
+    body := Rectangle {
+        x: 0px;
+        width: root.on ? parent.width : min(parent.width, name.preferred-width + 32px);
+        height: parent.height;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: Theme.control-border;
+        background: off-ta.has-hover && !root.on ? Theme.hover : Theme.control;
+        clip: true;
+        animate width { duration: Theme.anim-morph; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+        animate background { duration: Theme.anim-fast; }
+        accessible-role: button;
+        accessible-label: root.on ? "CPU limit, on" : "CPU limit, off. Shrinking may use the whole CPU";
+        accessible-action-default => { root.press(); }
+        off-ta := TouchArea {
+            mouse-cursor: pointer;
+            clicked => { if (!root.on) { root.press(); keys.focus(); } }
+        }
+        name := Text {
+            x: 16px;
+            height: parent.height;
+            text: root.on ? "CPU " + root.value + "%" : "Limit CPU use";
+            color: Theme.text;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+        slide := Rectangle {
+            x: 16px + 92px * Theme.zoom;
+            width: max(60px, root.width - self.x - 64px * Theme.zoom - 12px);
+            height: parent.height;
+            visible: root.on;
+            accessible-role: slider;
+            accessible-label: "How much of the CPU shrinking may use, percent";
+            accessible-value: root.value;
+            accessible-value-minimum: 5;
+            accessible-value-maximum: 95;
+            accessible-value-step: 5;
+            property <length> knob: clamp(root.value / 100, 0, 1) * (self.width - 22px);
+            Rectangle { y: (parent.height - 6px) / 2; height: 6px; border-radius: 3px; background: Theme.track; }
+            Rectangle {
+                x: 0px;
+                y: (parent.height - 6px) / 2;
+                width: slide.knob + 11px;
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.accent;
+            }
+            Rectangle {
+                x: slide.knob + 2px;
+                y: (parent.height - 18px) / 2;
+                width: 18px;
+                height: 18px;
+                border-radius: 9px;
+                background: Theme.text;
+                border-width: 3px;
+                border-color: Theme.accent;
+            }
+            TouchArea {
+                mouse-cursor: pointer;
+                pointer-event(e) => {
+                    if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) {
+                        keys.focus();
+                        root.drag = true;
+                        root.set-from(self.mouse-x);
+                    }
+                    if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) { root.drag = false; }
+                }
+                moved => { if (self.pressed && root.drag) { root.set-from(self.mouse-x); } }
+            }
+        }
+        if root.on: Rectangle {
+            x: root.width - self.width - 6px;
+            y: 6px;
+            width: 58px * Theme.zoom;
+            height: parent.height - 12px;
+            border-radius: 7px;
+            background: end-ta.has-hover ? Theme.hover : transparent;
+            accessible-role: button;
+            accessible-label: "Turn the CPU limit off";
+            accessible-action-default => { root.press(); }
+            end-ta := TouchArea { mouse-cursor: pointer; clicked => { root.press(); keys.focus(); } }
+            Text { text: "Off"; color: Theme.text-soft; font-size: Theme.font-small; horizontal-alignment: center; vertical-alignment: center; }
+        }
+    }
+    forward-focus: keys;
+    FocusRing { x: -3px; width: body.width + 6px; visible: keys.has-focus; radius: 13px; }
+}
+
+// Fills the window; only the box itself takes presses while it is closed.
+export component RunBox inherits Rectangle {
+    // The page that shows all of this is open.
+    in property <bool> away;
+    // From the window's lower edge to the box.
+    in property <length> below;
+    callback open-page();
+    // The line is on show; the page leaves this much room for it.
+    out property <bool> shown: !root.away && (ShrinkState.running || root.lingers);
+    out property <length> room: root.shown ? 48px : 0px;
+    in-out property <bool> open;
+    // A finished run shows a full line for a moment.
+    property <bool> lingers;
+    property <bool> running: ShrinkState.running;
+    changed running => {
+        root.lingers = !root.running && ShrinkState.show-strip && !ShrinkState.can-resume;
+        if (!root.running && !root.lingers) { root.open = false; }
+    }
+    changed shown => { if (!root.shown) { root.open = false; } }
+    Timer {
+        interval: 5s;
+        running: root.lingers && !root.open;
+        triggered => { root.lingers = false; }
+    }
+
+    property <float> grow: root.open ? 1 : 0;
+    animate grow { duration: Theme.anim-morph; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    property <length> head: 34px * Theme.zoom;
+    property <length> full: 16px + root.head + 12px + 8px + 16px + 40px + 16px + Theme.control-height + 16px;
+
+    TouchArea {
+        visible: root.open;
+        clicked => { root.open = false; }
+    }
+    if root.shown: box := Rectangle {
+        width: min(460px * Theme.zoom, root.width - 32px);
+        height: 36px + root.grow * (root.full - 36px);
+        x: (root.width - self.width) / 2;
+        y: root.height - root.below - 6px - self.height;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: box-ta.has-hover || root.open ? Theme.popover-border.mix(Theme.text, 0.7) : Theme.popover-border;
+        background: Theme.c.panel;
+        drop-shadow-blur: 0px;
+        accessible-role: button;
+        accessible-label: "Shrinking, " + floor(ShrinkState.run-progress * 100) + "% done";
+        accessible-expandable: true;
+        accessible-expanded: root.open;
+        accessible-action-default => { root.open = !root.open; }
+        accessible-action-expand => { root.open = !root.open; }
+
+        keys := FocusScope {
+            key-pressed(e) => {
+                if (e.text == Key.Escape && root.open) { root.open = false; return accept; }
+                if (e.text == " " || e.text == "\n") { root.open = !root.open; return accept; }
+                reject
+            }
+        }
+        box-ta := TouchArea {
+            mouse-cursor: root.open ? default : pointer;
+            clicked => { if (!root.open) { root.open = true; keys.focus(); } }
+        }
+        inside := Rectangle {
+            clip: true;
+            if root.grow > 0.02: Rectangle {
+                opacity: root.grow;
+                x: 18px;
+                y: 0px;
+                width: parent.width - 36px;
+                height: root.full;
+                HorizontalLayout {
+                    y: 16px;
+                    height: root.head;
+                    spacing: 12px;
+                    Text {
+                        text: floor(ShrinkState.run-progress * 100) + "%";
+                        font-size: Theme.font-heading;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: ShrinkState.run-title;
+                        color: Theme.text-soft;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if ShrinkState.running && !ShrinkState.paused && ShrinkState.run-left-short != "": Text {
+                        text: ShrinkState.run-left-short;
+                        color: Theme.text-muted;
+                        font-size: Theme.font-small;
+                        vertical-alignment: center;
+                    }
+                }
+                if ShrinkState.running: CpuButton {
+                    y: 16px + root.head + 12px + 8px + 16px;
+                    width: parent.width;
+                    value: ShrinkState.cpu-percent;
+                    edited(v) => {
+                        ShrinkState.cpu-percent = v;
+                        ShrinkState.cpu-edited(v);
+                        // The next run starts with the same choice.
+                        Prefs.cpu-percent = v;
+                        Prefs.changed();
+                    }
+                }
+                HorizontalLayout {
+                    y: root.full - 16px - Theme.control-height;
+                    height: Theme.control-height;
+                    spacing: 10px;
+                    if ShrinkState.running: ThemedButton {
+                        text: ShrinkState.paused ? "Resume" : "Pause";
+                        clicked => { ShrinkState.pause(); }
+                    }
+                    Rectangle { horizontal-stretch: 1; }
+                    ThemedButton {
+                        text: "Open Shrink";
+                        clicked => { root.open = false; root.open-page(); }
+                    }
+                }
+            }
+            RunBar {
+                x: 18px;
+                y: 14px + root.grow * (root.head + 14px);
+                width: parent.width - 36px;
+                height: 8px;
+            }
+        }
+        FocusRing { visible: keys.has-focus && !root.open; radius: 15px; }
+    }
+}

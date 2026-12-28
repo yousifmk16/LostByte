@@ -635,7 +635,6 @@ export component StatusLine inherits Rectangle {
     in property <string> text;
     in property <string> drive;
     in property <bool> busy;
-    callback open-activity();
     height: 28px;
     background: Theme.window;
     HorizontalLayout {
@@ -674,31 +673,6 @@ export component StatusLine inherits Rectangle {
             vertical-alignment: center;
             color: Theme.text-muted;
             font-size: Theme.font-small;
-        }
-        if ShrinkState.running: BarButton {
-            height: 28px;
-            width: run-row.preferred-width;
-            label: ShrinkState.run-title + ". Show run progress and CPU limit";
-            clicked => { root.open-activity(); }
-            run-row := HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 8px;
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: 7px;
-                        height: 7px;
-                        border-radius: 4px;
-                        background: ShrinkState.paused || ShrinkState.cpu-percent == 0 ? Theme.warn : Theme.ok;
-                    }
-                }
-                Text { text: ShrinkState.chip-text; color: Theme.text; font-size: Theme.font-small; vertical-alignment: center; }
-                VerticalLayout {
-                    alignment: center;
-                    RunBar { width: 60px; height: 4px; }
-                }
-            }
         }
     }
 }

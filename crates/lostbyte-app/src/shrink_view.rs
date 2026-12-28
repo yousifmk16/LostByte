@@ -2506,7 +2506,6 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
         s.set_current(ModelRc::default());
         s.set_run_files(ModelRc::default());
         s.set_run_issues(SharedString::default());
-        s.set_chip_text(SharedString::default());
         s.set_run_groups(ModelRc::default());
         return;
     };
@@ -2539,14 +2538,6 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
     };
     s.set_run_progress(if run.ended.is_some() { 1.0 } else { overall.clamp(0.0, 1.0) as f32 });
     s.set_run_done(format!("{} of {}", format::count(run.finished as u64), format::count(total as u64)).into());
-    s.set_chip_text(
-        if running {
-            format!("Shrinking {} / {}", format::count(run.finished as u64), format::count(total as u64))
-        } else {
-            String::new()
-        }
-        .into(),
-    );
     s.set_run_title(
         match run.ended {
             Some(End::Cancelled) => "Run cancelled".to_string(),
@@ -2560,6 +2551,7 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
     s.set_run_groups(ModelRc::new(VecModel::from(run.groups())));
     s.set_run_freed(format::bytes(run.freed).into());
     s.set_run_elapsed(clock_text(run.elapsed.as_secs_f64()).into());
+    s.set_run_left_short(run.eta.map_or_else(String::new, |e| format!("{} left", duration_text(e.as_secs_f64()))).into());
     let left = run.views.iter().filter(|v| !v.is_final()).count();
     s.set_run_left(
         match run.ended {
