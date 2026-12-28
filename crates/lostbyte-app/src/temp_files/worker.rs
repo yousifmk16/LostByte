@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use lostbyte_core::classify;
 use lostbyte_core::format;
 
+use crate::recycle_bin::{self, Bin};
+
 /// Places that never go to the bin, warning or not: the bin itself, System Volume Information
 /// and the NTFS metadata files at a drive's top (Windows would refuse or break).
 fn never_moved(path: &Path) -> bool {
@@ -72,6 +74,8 @@ pub enum Op {
         size: u64,
         log: PathBuf,
     },
+    /// Deletes everything in the Recycle Bin of every drive for good.
+    EmptyBin { bin: Bin, log: PathBuf },
 }
 
 impl Op {
@@ -83,6 +87,7 @@ impl Op {
             Op::Pack { undo: false, .. } => "COMPRESSING",
             Op::Pack { undo: true, .. } => "UNCOMPRESSING",
             Op::CleanTemp { .. } => "CLEANING",
+            Op::EmptyBin { .. } => "EMPTYING",
         }
     }
 
@@ -100,6 +105,7 @@ impl Op {
             Op::Pack { items, .. } if items.len() == 1 => name(&items[0]),
             Op::TrashMany { items, .. } | Op::Erase { items, .. } => format!("{} items", items.len()),
             Op::Pack { items, .. } => format!("{} items", items.len()),
+            Op::EmptyBin { .. } => "Recycle Bin".into(),
             Op::CleanTemp { places, builds, .. } => match (places.as_slice(), builds.as_slice()) {
                 ([(p, _)], []) => p.label().to_string(),
                 ([], [b]) => b.display().to_string(),
@@ -115,6 +121,7 @@ impl Op {
             Op::Trash { path, .. } => vec![path.clone()],
             Op::TrashMany { items, .. } | Op::Erase { items, .. } => items.iter().map(|(p, _)| p.clone()).collect(),
             Op::Pack { .. } => Vec::new(),
+            Op::EmptyBin { .. } => recycle_bin::folders(),
             Op::CleanTemp { places, builds, .. } => places.iter().map(|(_, p)| p).chain(builds).cloned().collect(),
         }
     }
@@ -122,7 +129,7 @@ impl Op {
     /// Whether the run can be stopped part way, and what the button says.
     pub fn cancel_text(&self) -> Option<&'static str> {
         match self {
-            Op::Trash { .. } | Op::TrashMany { .. } => None,
+            Op::Trash { .. } | Op::TrashMany { .. } | Op::EmptyBin { .. } => None,
             Op::Erase { .. } | Op::Pack { .. } | Op::CleanTemp { .. } => Some("Stop"),
         }
     }
@@ -169,7 +176,41 @@ fn run(op: Op, c: &Control) -> Done {
         Op::Erase { items, log } => erase(items, &log, c),
         Op::Pack { items, undo } => pack(&items, undo, c),
         Op::CleanTemp { places, builds, size, log } => clean_temp(&places, &builds, size, &log, c),
+        Op::EmptyBin { bin, log } => empty_bin(bin, &log, c),
     }
+}
+
+fn empty_bin(asked: Bin, log: &Path, c: &Control) -> Done {
+    // What was in it a moment ago, which can be more than when the question opened.
+    let before = recycle_bin::measure().unwrap_or(asked);
+    c.total.store(before.bytes.max(1), Ordering::Relaxed);
+    let (left, problem) = match recycle_bin::empty() {
+        Ok(left) => (left, None),
+        Err(e) => (recycle_bin::measure().unwrap_or(before), Some(e)),
+    };
+    let entry = super::temp::LogEntry {
+        time: lostbyte_core::cache::now().max(0) as u64,
+        place: super::temp::BIN.into(),
+        path: "All drives".into(),
+        freed: before.bytes.saturating_sub(left.bytes),
+        deleted: before.items.saturating_sub(left.items),
+        skipped: left.items,
+    };
+    let mut message = if entry.deleted == 0 && left.items == 0 {
+        "The Recycle Bin was empty already.".to_string()
+    } else if left.items == 0 {
+        format!("Emptied the Recycle Bin. Freed {}.", format::bytes(entry.freed))
+    } else {
+        format!("Freed {} from the Recycle Bin. {} could not be deleted.", format::bytes(entry.freed), format::count(left.items))
+    };
+    let mut problems: Vec<String> = problem.map(|e| format!("Windows says: {e}")).into_iter().collect();
+    if entry.deleted > 0
+        && let Err(e) = super::temp::append_log(log, &entry)
+    {
+        problems.push(format!("History not updated: {e}"));
+    }
+    add_problems(&mut message, &problems);
+    Done { ok: problems.is_empty() && left.items == 0, message, ..Done::default() }
 }
 
 /// Deletes each item for good; one that is refused or fails does not stop the rest.
@@ -530,6 +571,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn emptying_the_bin_says_what_came_back_and_goes_into_history() {
+        use crate::recycle_bin::pretend;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.jsonl");
+        pretend::set(Bin { bytes: 3 << 20, items: 4 });
+        // The question was asked when less was in it.
+        let done = run(Op::EmptyBin { bin: Bin { bytes: 1, items: 1 }, log: log.clone() }, &Control::default());
+        assert!(done.ok);
+        assert_eq!(done.message, "Emptied the Recycle Bin. Freed 3.0 MB.");
+        assert_eq!(pretend::get(), Some(Bin::default()));
+        let logged = super::super::temp::read_log(&log);
+        assert_eq!(logged.len(), 1);
+        assert_eq!((logged[0].freed, logged[0].deleted), (3 << 20, 4));
+        // Empty already: nothing new in History.
+        let done = run(Op::EmptyBin { bin: Bin { bytes: 1, items: 1 }, log: log.clone() }, &Control::default());
+        assert_eq!(done.message, "The Recycle Bin was empty already.");
+        assert_eq!(super::super::temp::read_log(&log).len(), 1);
     }
 
     #[test]

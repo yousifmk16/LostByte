@@ -242,6 +242,10 @@ impl Item {
     pub fn saving(&self) -> u64 {
         self.size.saturating_sub(self.after)
     }
+    /// LostByte ticks it by itself: worth shrinking, nothing is lost, and it belongs to no game or app.
+    pub fn suggested(&self) -> bool {
+        !self.done && self.after < self.size && self.origin().is_none() && self.warnings().is_empty()
+    }
     pub fn probe(&self) -> Option<&ProbeInfo> {
         self.video.as_ref().and_then(|v| v.probe.as_ref())
     }
@@ -294,6 +298,13 @@ impl Group {
     }
     pub fn after(&self) -> u64 {
         self.items.iter().map(|i| i.after).sum()
+    }
+    /// Whether a ticked `item` really goes into the queue.
+    pub fn takes(&self, item: &Item) -> bool {
+        self.kind == Kind::Video
+            || self.explicit
+            || matches!(self.kind, Kind::Pdf | Kind::Png)
+            || worth_it(item.size, item.after, self.min_saving)
     }
     pub fn selected_items(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|i| i.selected)
@@ -1133,12 +1144,7 @@ pub fn queue(groups: &[Group], page: VideoSettings) -> Vec<Job> {
         .filter(|g| g.runnable())
         .flat_map(|g| {
             g.selected_items()
-                .filter(|i| {
-                    g.kind == Kind::Video
-                        || g.explicit
-                        || matches!(g.kind, Kind::Pdf | Kind::Png)
-                        || worth_it(i.size, i.after, g.min_saving)
-                })
+                .filter(|i| g.takes(i))
                 .map(move |i| Job {
                     kind: g.kind,
                     path: i.path.clone(),

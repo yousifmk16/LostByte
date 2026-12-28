@@ -44,6 +44,12 @@ export global TempFilesState {
     in property <string> builds-note;
     callback build-toggled(int);
     callback temp-refresh();
+    // The Recycle Bin of every drive.
+    in property <bool> bin-known;
+    in property <bool> bin-any;
+    in property <string> bin-size;
+    in property <string> bin-detail;
+    callback bin-empty();
     callback temp-clean();
     callback temp-restart-admin();
 
@@ -187,6 +193,45 @@ component TempRowView inherits Rectangle {
     }
 }
 
+// How much is in the Recycle Bin, and the button that empties it after a question.
+component BinSection inherits VerticalLayout {
+    Divider { }
+    HorizontalLayout {
+        padding: 18px;
+        spacing: 14px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 4px;
+            CardTitle { title: "Recycle Bin"; note: "all drives"; }
+            Text {
+                text: TempFilesState.bin-any ? "Files here still take up space until the bin is emptied." : "The Recycle Bin is empty.";
+                color: Theme.text-muted;
+                font-size: Theme.font-small;
+                wrap: word-wrap;
+            }
+        }
+        if TempFilesState.bin-any: VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            spacing: 2px;
+            Text { text: TempFilesState.bin-size; color: Theme.text; font-weight: 700; horizontal-alignment: right; }
+            Text { text: TempFilesState.bin-detail; color: Theme.text-muted; font-size: Theme.font-small; horizontal-alignment: right; }
+        }
+        if TempFilesState.bin-any: VerticalLayout {
+            horizontal-stretch: 0;
+            alignment: center;
+            ThemedButton {
+                horizontal-stretch: 0;
+                text: "Empty Recycle Bin…";
+                enabled: !TempFilesState.busy;
+                clicked => { TempFilesState.bin-empty(); }
+            }
+        }
+    }
+}
+
 component TempSection inherits Card {
     clip: true;
     VerticalLayout {
@@ -225,6 +270,7 @@ component TempSection inherits Card {
                     index: i + 1;
                     toggled => { TempFilesState.build-toggled(i); }
                 }
+                if Theme.modern && TempFilesState.bin-known: BinSection { }
             }
         }
         Divider { }
