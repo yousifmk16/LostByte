@@ -2,8 +2,9 @@
 //! the last result at startup and the USN journal can bring it up to date without a full scan.
 //!
 //! What is stored is the [`RecordTable`] (file records by NTFS record number; for a walk of a
-//! folder, by their place in the walk) plus a header: the scanned path, the volume serial, the scan method, when it was
-//! saved, and for a scan of a whole NTFS drive the USN journal id and the next USN to read.
+//! folder, by their place in the walk) plus a header: the scanned path, the volume serial, the
+//! scan method, when it was saved, and for a scan of a whole NTFS drive the USN journal id and the
+//! next USN to read.
 //!
 //! Files live in `%LOCALAPPDATA%\LostByte\cache\` on Windows (`$XDG_CACHE_HOME/lostbyte` or
 //! `~/.cache/lostbyte` elsewhere), one per path: `vol-C.lbcache` for a drive root,
