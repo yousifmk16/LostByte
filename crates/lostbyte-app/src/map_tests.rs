@@ -1,0 +1,252 @@
+//! The map of the two-mode interface in a real window: clicks, double-clicks, the wheel and the
+//! keyboard, over a scan of real (temporary) files.
+
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, Model};
+
+use crate::after_delete_tests::Scanned;
+use crate::lists::{self, TREE};
+use crate::map::{moves, view};
+use crate::{ListSel, TempFilesState, Zoom};
+
+fn open() -> Scanned {
+    let s = Scanned::open();
+    let ui = &s.page.ui;
+    ui.set_new_ui(true);
+    view::connect(ui, &s.app);
+    crate::temp_files_view::connect(ui);
+    crate::preview::connect(ui);
+    s.page.wait(300);
+    let root = s.app.borrow().tree.as_ref().unwrap().root();
+    view::show_folder(ui, &s.app, root, Zoom::None);
+    s.page.wait(300);
+    s
+}
+
+fn id_of(s: &Scanned, rel: &str) -> lostbyte_core::tree::NodeId {
+    let a = s.app.borrow();
+    let tree = a.tree.as_ref().unwrap();
+    let path = s.dir().join(rel);
+    (0..tree.len() as u32).find(|&i| tree.path_buf(i) == path).unwrap_or_else(|| panic!("{rel} is not in the scan"))
+}
+
+/// The middle of the name strip of a folder, or of a file's block, in the window.
+fn spot(s: &Scanned, rel: &str) -> LogicalPosition {
+    let id = id_of(s, rel);
+    let a = s.app.borrow();
+    let tree = a.tree.as_ref().unwrap();
+    let i = moves::block_of(tree, &a.map.blocks, id).unwrap_or_else(|| panic!("{rel} has no block"));
+    let b = &a.map.blocks[i];
+    let y = b.rect.y + b.head.unwrap_or(b.rect.h) / 2.0;
+    LogicalPosition::new((b.rect.x + b.rect.w / 2.0) / a.scale + s.page.ui.get_map_x(), y / a.scale + s.page.ui.get_map_y())
+}
+
+fn press(s: &Scanned, position: LogicalPosition, button: PointerEventButton) {
+    let w = s.page.ui.window();
+    w.dispatch_event(WindowEvent::PointerMoved { position });
+    w.dispatch_event(WindowEvent::PointerPressed { position, button });
+    s.page.wait(20);
+    w.dispatch_event(WindowEvent::PointerReleased { position, button });
+}
+
+fn click(s: &Scanned, rel: &str) {
+    press(s, spot(s, rel), PointerEventButton::Left);
+    // Longer than a double-click.
+    s.page.wait(900);
+}
+
+fn double_click(s: &Scanned, rel: &str) {
+    let at = spot(s, rel);
+    press(s, at, PointerEventButton::Left);
+    s.page.wait(60);
+    press(s, at, PointerEventButton::Left);
+    s.page.wait(900);
+}
+
+fn key(s: &Scanned, key: Key) {
+    s.page.hold(key);
+    s.page.let_go(key);
+}
+
+fn shown(s: &Scanned) -> String {
+    let a = s.app.borrow();
+    let path = a.tree.as_ref().unwrap().path_buf(a.focus);
+    path.strip_prefix(s.dir()).unwrap().to_string_lossy().replace('\\', "/")
+}
+
+#[test]
+fn a_click_selects_and_a_double_click_goes_in() {
+    let s = open();
+    let ui = &s.page.ui;
+    click(&s, "one");
+    assert_eq!((s.selected(TREE), shown(&s)), (vec!["one".to_string()], String::new()));
+    assert_eq!(ui.get_map_picks().row_count(), 1);
+    click(&s, "two/two 00.bin");
+    assert_eq!(s.selected(TREE), ["two/two 00.bin"]);
+    assert!(!lists::menu_is_open(), "a click only selects");
+    double_click(&s, "two");
+    assert_eq!((s.selected(TREE), shown(&s)), (Vec::<String>::new(), "two".to_string()), "nothing is selected inside");
+    assert_eq!(ui.get_map_picks().row_count(), 0);
+    let way: Vec<String> = ui.get_crumbs().iter().map(|c| c.name.to_string()).collect();
+    assert_eq!((way, ui.get_here().to_string()), (vec!["data".to_string()], "two".to_string()));
+    ui.invoke_crumb_chosen(ui.get_crumbs().row_data(0).unwrap().id);
+    assert_eq!(shown(&s), "");
+    assert_eq!(ui.get_crumbs().row_count(), 0);
+}
+
+#[test]
+fn ctrl_click_adds_and_takes_away() {
+    let s = open();
+    let w = s.page.ui.window();
+    click(&s, "one");
+    w.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    click(&s, "two");
+    let mut both = s.selected(TREE);
+    both.sort();
+    assert_eq!(both, ["one", "two"]);
+    assert_eq!(s.page.ui.get_map_picks().row_count(), 2);
+    click(&s, "one");
+    assert_eq!(s.selected(TREE), ["two"]);
+    w.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+}
+
+#[test]
+fn the_keyboard_does_all_of_it() {
+    let s = open();
+    let ui = &s.page.ui;
+    ui.invoke_keys_to_tree();
+    s.page.wait(100);
+    key(&s, Key::RightArrow);
+    let first = s.selected(TREE);
+    assert_eq!(first.len(), 1);
+    assert!(first[0].starts_with("one/"), "{first:?}");
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    key(&s, Key::UpArrow);
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    assert_eq!(s.selected(TREE), ["one"], "Ctrl+Up selects the folder around it");
+    key(&s, Key::Return);
+    s.page.wait(600);
+    assert_eq!((shown(&s).as_str(), s.selected(TREE).len()), ("one", 0));
+    key(&s, Key::Backspace);
+    s.page.wait(600);
+    assert_eq!(shown(&s), "");
+    // The arrows go on from where it was.
+    key(&s, Key::Return);
+    assert_eq!(s.selected(TREE), ["one"]);
+    key(&s, Key::Escape);
+    assert!(s.selected(TREE).is_empty());
+    // At the top there is nowhere to go out to.
+    key(&s, Key::Backspace);
+    assert_eq!(shown(&s), "");
+    // Without a selection Delete asks nothing; with one it asks, and Cancel has the keyboard.
+    let ask = ui.global::<TempFilesState>();
+    key(&s, Key::Delete);
+    assert!(!ask.get_confirm_open());
+    click(&s, "two");
+    key(&s, Key::Delete);
+    assert!(ask.get_confirm_open());
+    s.page.wait(300);
+    key(&s, Key::Return);
+    s.page.wait(100);
+    assert!(!ask.get_confirm_open());
+    assert!(s.dir().join("two").exists());
+    // The map has the keyboard back.
+    key(&s, Key::Escape);
+    assert!(s.selected(TREE).is_empty());
+}
+
+#[test]
+fn the_wheel_goes_in_and_out_one_step_at_a_time() {
+    let s = open();
+    let position = spot(&s, "one/one 00.bin");
+    let turn = |delta_y| {
+        s.page.ui.window().dispatch_event(WindowEvent::PointerScrolled { position, delta_x: 0.0, delta_y });
+        s.page.wait(20);
+    };
+    turn(30.0);
+    assert_eq!(shown(&s), "", "a small movement does nothing");
+    turn(60.0);
+    assert_eq!(shown(&s), "one");
+    turn(-240.0);
+    assert_eq!(shown(&s), "one", "the rest of the same turn does nothing");
+    std::thread::sleep(std::time::Duration::from_millis(520));
+    turn(-240.0);
+    assert_eq!(shown(&s), "");
+}
+
+#[test]
+fn a_right_click_opens_the_menu_for_what_is_under_it() {
+    let s = open();
+    press(&s, spot(&s, "two"), PointerEventButton::Right);
+    s.page.wait(300);
+    assert!(lists::menu_is_open());
+    assert_eq!(s.selected(TREE), ["two"]);
+    assert_eq!(s.page.ui.global::<ListSel>().get_menu_title(), "two");
+}
+
+#[test]
+fn a_found_item_shows_on_the_map() {
+    let s = open();
+    let id = id_of(&s, "three/deep/last.log");
+    crate::find(&s.page.ui, &s.app, id);
+    s.page.wait(500);
+    assert_eq!(s.selected(TREE), ["three/deep/last.log"]);
+    let a = s.app.borrow();
+    assert!(moves::block_near(a.tree.as_ref().unwrap(), &a.map.blocks, id).is_some());
+}
+
+#[test]
+fn after_a_delete_nothing_else_gets_selected() {
+    let s = open();
+    double_click(&s, "two");
+    click(&s, "two/two 00.bin");
+    std::fs::remove_file(s.dir().join("two/two 00.bin")).unwrap();
+    assert!(s.catch_up(&["two/two 00.bin"]));
+    assert!(s.selected(TREE).is_empty());
+    assert_eq!(shown(&s), "two");
+    // The folder on show goes away: the map shows the one around it.
+    std::fs::remove_dir_all(s.dir().join("two")).unwrap();
+    assert!(s.catch_up(&["two"]));
+    assert_eq!(shown(&s), "");
+    assert_eq!(s.page.ui.get_crumbs().row_count(), 0);
+}
+
+#[test]
+fn the_note_beside_the_pointer_waits_and_goes_away() {
+    let s = open();
+    let ui = &s.page.ui;
+    let point = |position| ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+    point(spot(&s, "one"));
+    s.page.wait(100);
+    assert!(!ui.get_tip_on(), "not while passing over");
+    s.page.wait(400);
+    assert!(ui.get_tip_on());
+    let tip = ui.get_map_tip();
+    assert_eq!(tip.name, "one");
+    assert!(tip.size.ends_with("of data") && tip.facts.starts_with("40 files"), "{} / {}", tip.size, tip.facts);
+    assert_eq!(tip.hint, "Double-click to go in");
+    point(spot(&s, "two/two 00.bin"));
+    assert!(!ui.get_tip_on(), "gone as soon as the pointer is on something else");
+    s.page.wait(500);
+    assert_eq!(ui.get_map_tip().hint, "Double-click to preview");
+    // Nothing is said about what is selected alone; that is described below the map.
+    click(&s, "two/two 00.bin");
+    assert!(!ui.get_tip_on());
+}
+
+#[test]
+fn a_smaller_scan_after_a_delete_forgets_the_old_place() {
+    let s = open();
+    // Going out leaves the place of the folder it came from.
+    double_click(&s, "two");
+    key(&s, Key::Backspace);
+    s.page.wait(600);
+    std::fs::remove_dir_all(s.dir().join("one")).unwrap();
+    std::fs::remove_dir_all(s.dir().join("two")).unwrap();
+    assert!(s.catch_up(&["one", "two"]));
+    s.page.ui.invoke_keys_to_tree();
+    s.page.wait(100);
+    key(&s, Key::RightArrow);
+    let now = s.selected(TREE);
+    assert!(now.len() == 1 && now[0].starts_with("three"), "{now:?}");
+}

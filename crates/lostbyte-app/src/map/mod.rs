@@ -2,6 +2,8 @@
 //! This module paints the blocks and says where the names go; the window sets the names.
 
 pub mod labels;
+pub mod moves;
+pub mod view;
 
 use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};

@@ -1,6 +1,7 @@
 // The map's picture and the names on it. Rust draws the blocks and fits the names
 // (src/map); zooming scales pictures only, and the names come back when it ends.
 import { Theme } from "theme.slint";
+import { ListSel } from "lists.slint";
 import "fonts/MonaSans.ttf";
 import "fonts/MonaSansExpanded-ExtraBold.ttf";
 import "fonts/MonaSansSemiExpanded-ExtraBold.ttf";
@@ -29,6 +30,42 @@ export struct Frac {
     h: float,
 }
 
+// The note beside the pointer.
+export struct MapTip {
+    name: string,
+    size: string,
+    facts: string,
+    kind: string,
+    swatch: color,
+    hint: string,
+}
+
+component Tip inherits Rectangle {
+    in property <MapTip> tip;
+    width: min(360px, body.preferred-width);
+    height: body.preferred-height;
+    background: Theme.c.panel;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.popover-border;
+    body := VerticalLayout {
+        padding: 12px;
+        spacing: 3px;
+        Text { text: root.tip.name; color: Theme.text; font-weight: 700; overflow: elide; }
+        Text { text: root.tip.size; color: Theme.text; overflow: elide; }
+        if root.tip.facts != "": Text { text: root.tip.facts; color: Theme.text-soft; font-size: Theme.font-small; overflow: elide; }
+        HorizontalLayout {
+            spacing: 7px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle { width: 10px; height: 10px; border-radius: 2px; background: root.tip.swatch; }
+            }
+            Text { horizontal-stretch: 1; text: root.tip.kind; color: Theme.text-soft; font-size: Theme.font-small; overflow: elide; vertical-alignment: center; }
+        }
+        if root.tip.hint != "": Text { text: root.tip.hint; color: Theme.text-muted; font-size: Theme.font-small; overflow: elide; }
+    }
+}
+
 export component MapView inherits Rectangle {
     in property <image> picture;
     in property <image> previous;
@@ -38,10 +75,28 @@ export component MapView inherits Rectangle {
     in property <Frac> zoom-from;
     in property <Frac> hover;
     in property <bool> has-hover;
+    // The selected blocks.
+    in property <[Frac]> picks;
+    in property <MapTip> tip;
+    in property <bool> tip-on;
+    in property <float> tip-x;
+    in property <float> tip-y;
+    // Gives the map the keyboard whenever it goes up.
+    in property <int> take-keys;
+    in property <bool> active;
+    in property <string> label;
     callback moved(float, float);
     callback left();
-    callback clicked(float, float);
+    // Where, and whether Ctrl or Shift adds to the selection.
+    callback picked(float, float, bool);
+    callback entered(float, float);
+    // Where on the map, and where in the window.
+    callback menu(float, float, length, length);
+    callback wheel(float, float, float);
+    // Key, Ctrl, Shift; true when the map did something with it.
+    callback key(string, bool, bool) -> bool;
 
+    private property <bool> adding;
     private property <[string]> faces: [
         "Mona Sans Expanded", "Mona Sans SemiExpanded", "Mona Sans", "Mona Sans SemiCondensed", "Mona Sans Condensed", "Mona Sans VF"
     ];
@@ -91,14 +146,59 @@ export component MapView inherits Rectangle {
         height: parent.height * root.hover.h;
         border-width: 2px;
         border-radius: 3px;
-        border-color: Theme.text;
+        border-color: Theme.text.with-alpha(0.55);
     }
+    if root.zoom-t >= 1: Rectangle {
+        for p in root.picks: Rectangle {
+            x: parent.width * p.l - 1px;
+            y: parent.height * p.t - 1px;
+            width: parent.width * p.w + 2px;
+            height: parent.height * p.h + 2px;
+            border-width: 3px;
+            border-radius: 4px;
+            border-color: Theme.text;
+        }
+    }
+    keys := FocusScope {
+        width: 0px;
+        height: 0px;
+        accessible-role: list;
+        accessible-label: root.label;
+        key-pressed(e) => {
+            if (e.modifiers.alt) {
+                return e.text == Key.Return && root.key("properties", false, false) ? accept : reject;
+            }
+            if (e.modifiers.control && (e.text == "c" || e.text == "C")) { return root.key("copy", true, false) ? accept : reject; }
+            if (e.text == Key.Backspace) { return root.key("backspace", false, false) ? accept : reject; }
+            if (e.text == Key.Menu || (e.text == Key.F10 && e.modifiers.shift)) { return root.key("menu", false, false) ? accept : reject; }
+            return root.key(ListSel.key-name(e.text), e.modifiers.control, e.modifiers.shift) ? accept : reject;
+        }
+    }
+    changed take-keys => { if (root.active) { keys.focus(); } }
     touch := TouchArea {
         mouse-cursor: pointer;
         pointer-event(ev) => {
             if (ev.kind == PointerEventKind.move) { root.moved(self.mouse-x / 1px, self.mouse-y / 1px); }
+            if (ev.kind == PointerEventKind.down) { keys.focus(); }
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.right) {
+                root.menu(self.mouse-x / 1px, self.mouse-y / 1px, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+            // On the press, so that a double-click has selected before it goes in.
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
+                root.adding = ev.modifiers.control || ev.modifiers.shift;
+                root.picked(self.mouse-x / 1px, self.mouse-y / 1px, root.adding);
+            }
+        }
+        scroll-event(ev) => {
+            root.wheel(self.mouse-x / 1px, self.mouse-y / 1px, ev.delta-y / 1px);
+            return accept;
         }
         changed has-hover => { if (!self.has-hover) { root.left(); } }
-        clicked => { root.clicked(self.mouse-x / 1px, self.mouse-y / 1px); }
+        double-clicked => { if (!root.adding) { root.entered(self.mouse-x / 1px, self.mouse-y / 1px); } }
+    }
+    if root.tip-on && root.zoom-t >= 1: Tip {
+        tip: root.tip;
+        x: root.tip-x * 1px + 18px + self.width > parent.width - 8px ? max(4px, root.tip-x * 1px - self.width - 14px) : root.tip-x * 1px + 18px;
+        y: max(4px, min(root.tip-y * 1px + 18px, parent.height - self.height - 8px));
     }
 }

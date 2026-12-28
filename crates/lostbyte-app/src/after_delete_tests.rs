@@ -19,9 +19,9 @@ use crate::{App, Shared, after_delete};
 
 const ON_TREE: f32 = 330.0;
 
-struct Scanned {
-    page: Page,
-    app: Shared,
+pub struct Scanned {
+    pub page: Page,
+    pub app: Shared,
     tmp: tempfile::TempDir,
 }
 
@@ -39,7 +39,7 @@ fn files(dir: &Path) {
 }
 
 impl Scanned {
-    fn open() -> Scanned {
+    pub fn open() -> Scanned {
         Scanned::with(&[])
     }
 
@@ -78,7 +78,7 @@ impl Scanned {
         s
     }
 
-    fn dir(&self) -> PathBuf {
+    pub fn dir(&self) -> PathBuf {
         self.tmp.path().join("data")
     }
 
@@ -102,7 +102,7 @@ impl Scanned {
     }
 
     /// What a delete at these paths leads to, without the thread in between.
-    fn catch_up(&self, rels: &[&str]) -> bool {
+    pub fn catch_up(&self, rels: &[&str]) -> bool {
         let tree = self.app.borrow().tree.clone().unwrap();
         let paths: Vec<PathBuf> = rels.iter().map(|r| self.dir().join(r)).collect();
         let update = after_delete::look(&tree, &paths, &self.cache());
@@ -114,7 +114,7 @@ impl Scanned {
         some
     }
 
-    fn selected(&self, list: i32) -> Vec<String> {
+    pub fn selected(&self, list: i32) -> Vec<String> {
         lists::selection(list).iter().map(|i| self.rel(&i.path)).collect()
     }
 

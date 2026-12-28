@@ -7,8 +7,8 @@ import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
-import { MapView, MapLine, Frac } from "map.slint";
-import { Icons, Glyph, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, GainPart, GainState } from "shell.slint";
+import { MapView, MapLine, MapTip, Frac } from "map.slint";
+import { Icons, Glyph, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainState } from "shell.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
@@ -500,6 +500,7 @@ export component AppWindow inherits Window {
     callback page-changed(int);
     changed page => {
         ListSel.keys-list = -1;
+        if (root.new-ui && root.page == 0) { root.keys-to-tree(); }
         root.page-changed(root.page);
     }
     // Something that has the keyboard covers the page.
@@ -547,6 +548,18 @@ export component AppWindow inherits Window {
     // The two-mode interface, shown instead of the Analyze page while it is being built.
     in property <bool> new-ui;
     in property <[MapLine]> map-lines;
+    in property <[Frac]> map-picks;
+    in property <MapTip> map-tip;
+    in property <bool> tip-on;
+    in property <float> tip-x;
+    in property <float> tip-y;
+    // Where the map is in the window.
+    out property <float> map-x: map.absolute-position.x / 1px;
+    out property <float> map-y: map.absolute-position.y / 1px;
+    // The folders around the one the map shows, from the top of the scan; empty at the top.
+    in property <[Crumb]> crumbs;
+    in property <string> here;
+    in property <string> here-size;
     out property <length> treemap-width: new-ui ? map.width : tm-area.width;
     out property <length> treemap-height: new-ui ? map.height : tm-area.height;
     out property <length> frame-header: Metrics.frame-header;
@@ -585,6 +598,14 @@ export component AppWindow inherits Window {
     callback treemap-left();
     callback treemap-clicked(float, float);
     callback go-up();
+    callback map-hover(float, float);
+    callback map-left();
+    callback map-picked(float, float, bool);
+    callback map-entered(float, float);
+    callback map-menu(float, float, float, float);
+    callback map-wheel(float, float, float);
+    callback map-key(string, bool, bool) -> bool;
+    callback crumb-chosen(int);
     callback scan-finished();
     callback place-chosen(int);
     callback place-forget(int);
@@ -601,9 +622,9 @@ export component AppWindow inherits Window {
     callback search-accepted(string);
     callback search-opened();
 
-    // The tree gets the keyboard, once what has it now has closed.
-    function keys-to-tree() {
-        ListSel.keys-list = 0;
+    // The tree or the map (9) gets the keyboard, once what has it now has closed.
+    public function keys-to-tree() {
+        ListSel.keys-list = root.new-ui ? 9 : 0;
         ListSel.keys-back += 1;
     }
 
@@ -1047,6 +1068,10 @@ export component AppWindow inherits Window {
             scanning: root.scanning;
             has-tree: root.has-tree;
             has-place: root.path != "";
+            crumbs: root.scanning ? [] : root.crumbs;
+            here: root.here;
+            here-size: root.here-size;
+            crumb-chosen(id) => { root.crumb-chosen(id); root.keys-to-tree(); }
             maximized: root.window-maximized;
             drag => { root.window-drag(); }
             back => { root.page = 0; }
@@ -1360,9 +1385,21 @@ export component AppWindow inherits Window {
                     has-hover: root.has-hover-block;
                     changed width => { if (root.new-ui) { root.treemap-resized(); } }
                     changed height => { if (root.new-ui) { root.treemap-resized(); } }
-                    moved(x, y) => { root.treemap-hover(x, y); }
-                    left => { root.treemap-left(); }
-                    clicked(x, y) => { root.treemap-clicked(x, y); }
+                    picks: root.map-picks;
+                    tip: root.map-tip;
+                    tip-on: root.tip-on;
+                    tip-x: root.tip-x;
+                    tip-y: root.tip-y;
+                    take-keys: ListSel.keys-back;
+                    active: root.new-ui && root.page == 0 && ListSel.keys-list == 9;
+                    label: "Map of " + (root.crumbs.length > 0 ? root.here : root.path) + ". Arrow keys select, Enter goes in, Backspace goes out.";
+                    moved(x, y) => { root.map-hover(x, y); }
+                    left => { root.map-left(); }
+                    picked(x, y, add) => { ListSel.keys-list = 9; root.map-picked(x, y, add); }
+                    entered(x, y) => { root.map-entered(x, y); }
+                    menu(x, y, wx, wy) => { ListSel.keys-list = 9; root.map-menu(x, y, wx / 1px, wy / 1px); }
+                    wheel(x, y, by) => { root.map-wheel(x, y, by); }
+                    key(name, ctrl, shift) => { return root.map-key(name, ctrl, shift); }
                 }
             }
             analyze := Rectangle {
