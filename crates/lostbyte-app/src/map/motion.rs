@@ -113,9 +113,9 @@ impl Motion {
         self.way != Way::Glide || !self.old.is_empty() || self.start.iter().zip(&self.new).any(|(s, n)| s.0 != n.rect)
     }
 
-    /// Where the blocks of the new picture begin in [`Motion::at`] of a [`Way::Glide`].
-    pub fn first(&self) -> usize {
-        self.old.len()
+    /// Where the blocks of the new picture begin in [`Motion::at`] `t` of a [`Way::Glide`].
+    pub fn first(&self, t: f32) -> usize {
+        if t >= 1.0 { 0 } else { self.old.len() }
     }
 
     /// Whether anything changes at all.
@@ -198,6 +198,19 @@ mod tests {
 
     const FULL: Rect = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 600.0 };
 
+    /// Just before the end an eased time is already 1: this once crashed when many blocks left.
+    #[test]
+    fn the_new_blocks_are_found_at_every_moment() {
+        let coat = Coat { color: [1; 3], lit: 0.0, corner: 0.0 };
+        let block = |key| Shown { key, rect: Rect { x: key as f32, y: 0.0, w: 1.0, h: 1.0 }, frame: false, coat };
+        let m = Motion::new((1..50).map(block).collect(), vec![block(7), block(90)], Way::Glide, FULL, coat);
+        for t in [0.0f32, 0.5, 0.97, 0.99, 0.999, 1.0] {
+            let eased = 1.0 - (1.0 - t).powi(4);
+            let keys: Vec<u64> = m.at(eased)[m.first(eased)..].iter().map(|s| s.key).collect();
+            assert_eq!(keys, [7, 90], "at {t}");
+        }
+    }
+
     fn coat(c: u8) -> Coat {
         Coat { color: [c; 3], lit: 0.0, corner: 0.0 }
     }
@@ -228,7 +241,7 @@ mod tests {
     fn a_first_picture_comes_block_by_block() {
         let new = vec![block(1, 0.0, 0.0, 500.0, 600.0, false), block(2, 500.0, 0.0, 500.0, 600.0, false)];
         let m = Motion::new(Vec::new(), new.clone(), Way::Glide, FULL, coat(0));
-        assert!(m.moves() && m.first() == 0);
+        assert!(m.moves() && m.first(0.0) == 0);
         assert!(m.at(0.0).iter().all(|s| s.rect.w == 0.0));
         let half = m.at(0.3);
         assert!(half[0].rect.w > 0.0 && half[1].rect.w == 0.0);
