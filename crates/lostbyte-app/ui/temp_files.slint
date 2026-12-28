@@ -270,7 +270,7 @@ component TempSection inherits Card {
                     index: i + 1;
                     toggled => { TempFilesState.build-toggled(i); }
                 }
-                if Theme.modern && TempFilesState.bin-known: BinSection { }
+                if TempFilesState.bin-known: BinSection { }
             }
         }
         Divider { }

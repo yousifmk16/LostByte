@@ -265,11 +265,6 @@ pub fn age_rgb(modified: i64, now: i64) -> [u8; 3] {
     AGE_STOPS[AGE_STOPS.len() - 1].1
 }
 
-/// Multiplies each channel by `f` and clamps.
-pub fn shade(rgb: [u8; 3], f: f32) -> [u8; 3] {
-    rgb.map(|c| (c as f32 * f).round().clamp(0.0, 255.0) as u8)
-}
-
 /// Blends `a` towards `b` by `t` (0 = `a`, 1 = `b`).
 pub fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let mut out = [0u8; 3];
@@ -490,12 +485,6 @@ mod tests {
             assert!(spread > 40, "{c:?} is too grey");
         }
         assert_eq!(file_rgb("x.XYZ"), a);
-    }
-
-    #[test]
-    fn shading_clamps() {
-        assert_eq!(shade([200, 100, 0], 1.5), [255, 150, 0]);
-        assert_eq!(shade([200, 100, 10], 0.5), [100, 50, 5]);
     }
 
     #[test]

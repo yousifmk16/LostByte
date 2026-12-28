@@ -224,7 +224,7 @@ fn arrow_keys_go_through_the_search_results() {
     press(Key::DownArrow, 30);
     assert_eq!(p.ui.get_search_current(), 11, "stops at the last result");
     // The list scrolled along: its last row in view is the last result.
-    let last = LogicalPosition::new(700.0, 380.0);
+    let last = LogicalPosition::new(700.0, 302.0);
     p.send(WindowEvent::PointerMoved { position: last });
     p.send(WindowEvent::PointerPressed { position: last, button: PointerEventButton::Left });
     p.send(WindowEvent::PointerReleased { position: last, button: PointerEventButton::Left });

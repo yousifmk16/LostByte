@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use lostbyte_core::cache;
 use lostbyte_core::classify::Labels;
-use lostbyte_core::classify::store::{self, LabelTiming};
+use lostbyte_core::classify::store;
 use lostbyte_core::deleted;
 use lostbyte_core::scan::{self, Progress, ScanError, Source, Timed};
 use lostbyte_core::tree::{NodeId, Tree};
@@ -25,17 +25,15 @@ pub struct Outcome {
 }
 
 /// Totals, colors, labels and lists worked out from a tree.
+#[derive(Default)]
 pub struct Derived {
     /// Bytes and file count per extension, largest first.
     pub breakdown: Vec<(String, u64, u64)>,
     /// Main kind of every folder, by node id, for treemap colors (see `filetype::folder_kinds`).
     pub kinds: Vec<u8>,
-    /// Time spent building the breakdown, for the spike's measurements.
-    pub breakdown_ms: f64,
     /// Deep scan labels of the tree (made before the tree is shown, so no delete is ever
-    /// offered without them), and how long they took.
+    /// offered without them).
     pub labels: Labels,
-    pub labels_timing: LabelTiming,
     /// Total hidden bytes.
     pub hidden_bytes: u64,
     /// Visible sizes per node when the tree contains hidden items.
@@ -45,27 +43,10 @@ pub struct Derived {
     pub biggest_all: Vec<NodeId>,
 }
 
-impl Default for Derived {
-    fn default() -> Self {
-        Derived {
-            breakdown: Vec::new(),
-            kinds: Vec::new(),
-            breakdown_ms: 0.0,
-            labels: Labels::default(),
-            labels_timing: LabelTiming { from_cache: false, ms: 0.0 },
-            hidden_bytes: 0,
-            visible_sizes: None,
-            biggest_visible: Vec::new(),
-            biggest_all: Vec::new(),
-        }
-    }
-}
-
 /// Works out what the pages show about `tree`, a scan of `path`. The labels are kept in
 /// `cache_dir` for the next time.
 pub fn derive(tree: &Tree, path: &std::path::Path, cache_dir: &std::path::Path) -> Derived {
-    let t = Instant::now();
-    let ((breakdown, kinds), ((labels, labels_timing), (hidden_bytes, visible_sizes, biggest_visible, biggest_all))) =
+    let ((breakdown, kinds), ((labels, _), (hidden_bytes, visible_sizes, biggest_visible, biggest_all))) =
         rayon::join(
             || rayon::join(|| tree.extension_breakdown(), || crate::filetype::folder_kinds(tree)),
             || {
@@ -87,13 +68,10 @@ pub fn derive(tree: &Tree, path: &std::path::Path, cache_dir: &std::path::Path) 
                 )
             },
         );
-    let breakdown_ms = t.elapsed().as_secs_f64() * 1000.0;
     Derived {
         breakdown,
         kinds,
-        breakdown_ms,
         labels,
-        labels_timing,
         hidden_bytes,
         visible_sizes,
         biggest_visible,

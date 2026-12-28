@@ -107,20 +107,10 @@ struct Lists {
     menu: Option<(i32, Vec<Item>)>,
     menu_serial: u64,
     menu_cancel: Option<Arc<AtomicBool>>,
-    /// Opens the menu a moment after a click, unless a second click makes it a double-click.
-    click_menu: Option<slint::Timer>,
-    last_click: Option<(i32, u64, std::time::Instant)>,
-    /// The file whose menu the mouse button now down closed: its click does not open it again.
-    menu_shut: Option<(i32, u64)>,
 }
 
 /// Least distance of the menu to the edges of the window, as in app.slint.
 const MENU_EDGE: f32 = 8.0;
-
-/// Windows' usual time between the two clicks of a double-click.
-const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
-/// How long a click waits for a second one before its menu opens.
-const MENU_AFTER: std::time::Duration = std::time::Duration::from_millis(260);
 
 thread_local! {
     static LISTS_STATE: RefCell<Lists> = RefCell::new(Lists {
@@ -313,13 +303,11 @@ pub fn connect(ui: &AppWindow) {
             && let Some(l) = list(id)
         {
             l.clicked(row);
-            click_menu(id, row, &*l);
         }
         shared(id);
     });
     s.on_dragged(|id, from, y, h| {
         cancel_menu_estimate();
-        no_click_menu();
         let Some(to) = list(id).map(|l| l.row_at(y, h)) else { return };
         change(id, |s, keys| s.drag(keys, i64::from(from), to));
         shared(id);
@@ -329,7 +317,6 @@ pub fn connect(ui: &AppWindow) {
         RowSpan { top, height }
     });
     s.on_activated(|id, row| {
-        no_click_menu();
         let item = list(id).and_then(|l| l.item(row.max(0) as usize));
         if item.is_some_and(|i| !i.is_dir) {
             preview(id);
@@ -369,46 +356,10 @@ pub fn connect(ui: &AppWindow) {
 /// changed it in the biggest files, the folder list, which the map follows, takes it over.
 fn shared(id: i32) {
     if id == BIGGEST
-        && let Some(ui) = ui().filter(|ui| ui.get_new_ui())
+        && let Some(ui) = ui()
     {
         crate::map::view::biggest_picked(&ui, &selected_keys(BIGGEST));
     }
-}
-
-fn no_click_menu() {
-    with(|l| l.click_menu = None);
-}
-
-/// A plain click on a file of the scan: its menu opens beside the pointer. Folders open or close
-/// instead, and a double-click shows the preview.
-fn click_menu(id: i32, row: usize, l: &dyn FileList) {
-    no_click_menu();
-    // With the map, what is selected has its buttons below it.
-    if ui().is_some_and(|ui| ui.get_new_ui()) {
-        return;
-    }
-    let Some(item) = l.item(row).filter(|i| l.is_scan() && !i.is_dir) else { return };
-    let now = std::time::Instant::now();
-    let before = with(|s| s.last_click.replace((id, item.key, now)));
-    if before.is_some_and(|(list, key, at)| (list, key) == (id, item.key) && now - at < DOUBLE_CLICK) {
-        return;
-    }
-    if with(|s| s.menu_shut.take()) == Some((id, item.key)) {
-        return;
-    }
-    let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::SingleShot, MENU_AFTER, move || {
-        let Some(ui) = ui() else { return };
-        let busy = ui.global::<crate::PreviewState>().get_open() || ui.global::<crate::TempFilesState>().get_confirm_open() || ui.get_page() != 0;
-        // The rows may have changed since.
-        let same = list(id).and_then(|l| l.item(row)).is_some_and(|i| i.key == item.key && i.path == item.path);
-        // So may the selection, with the keyboard.
-        if !busy && same && selected_count(id) == 1 && is_selected(id, item.key) {
-            let s = ui.global::<ListSel>();
-            open_menu(id, row, s.get_click_x() + 10.0, s.get_click_y() + 6.0);
-        }
-    });
-    with(|s| s.click_menu = Some(timer));
 }
 
 /// The pointer moved to `y` in the window. While rows are being selected by dragging, the list
@@ -422,12 +373,10 @@ pub fn pointer_moved(y: f32) {
 }
 
 /// A mouse button went down at `x`, `y` in the window, before Slint sees it. Slint would use up
-/// a click beside the open menu to close it, and every click on a file opens one: it closes here,
-/// so that the click still reaches the row under it.
+/// a click beside the open menu to close it: it closes here, so that the click still reaches the row under it.
 pub fn pointer_pressed(x: f32, y: f32) {
-    with(|l| l.menu_shut = None);
     let Some(ui) = ui() else { return };
-    let Some((list, only)) = with(|l| l.menu.as_ref().map(|(id, items)| (*id, (items.len() == 1).then(|| items[0].key)))) else { return };
+    let Some(list) = with(|l| l.menu.as_ref().map(|(id, _)| *id)) else { return };
     let s = ui.global::<ListSel>();
     let window = ui.window().size().to_logical(ui.window().scale_factor());
     let (w, h) = (s.get_menu_width(), s.get_menu_height());
@@ -438,7 +387,6 @@ pub fn pointer_pressed(x: f32, y: f32) {
         return;
     }
     close_scan_menu(&ui);
-    with(|l| l.menu_shut = only.map(|key| (list, key)));
 }
 
 /// The left button came up, or the window lost the pointer: ends a drag.
@@ -508,7 +456,6 @@ fn rows_in_view(l: &dyn FileList, from: usize, last: usize, down: bool, view: f3
 /// Page Up and Page Down: as many rows as the list shows at once.
 fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
     cancel_menu_estimate();
-    no_click_menu();
     let Some(l) = list(id) else { return };
     let at = change(id, |s, keys| {
         let rows = s.focus_index(keys).map_or(1, |from| rows_in_view(&*l, from, keys.len() - 1, down, view, h));
@@ -521,7 +468,6 @@ fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
 
 fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     cancel_menu_estimate();
-    no_click_menu();
     let Some(l) = list(id) else { return false };
     let step = |delta: i64| {
         let at = change(id, |s, keys| s.step(keys, delta, shift)).flatten();

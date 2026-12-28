@@ -12,7 +12,6 @@ use crate::{ListSel, TempFilesState, Zoom};
 fn open() -> Scanned {
     let s = Scanned::open();
     let ui = &s.page.ui;
-    ui.set_new_ui(true);
     view::connect(ui, &s.app);
     crate::temp_files_view::connect(ui);
     crate::preview::connect(ui);
@@ -316,6 +315,15 @@ fn the_row_says_what_is_selected() {
     assert!(ui.get_pick().whole);
     ui.invoke_selection_recycle();
     assert!(!ui.global::<TempFilesState>().get_confirm_open());
+    // What the disk says comes later, stays when the map is drawn again, and is only about its file.
+    click(&s, "two/two 03.bin");
+    let file = lists::selection(0)[0].path.clone();
+    crate::map::view::set_details(ui, file.clone(), "8 KB on disk".into());
+    ui.invoke_treemap_resized();
+    assert!(ui.get_pick().meta.ends_with(", 8 KB on disk"), "{}", ui.get_pick().meta);
+    click(&s, "two/two 04.bin");
+    crate::map::view::set_details(ui, file, "8 KB on disk".into());
+    assert!(!ui.get_pick().meta.contains("on disk"), "{}", ui.get_pick().meta);
     ui.invoke_pick_act("clear".into(), 0.0, 0.0);
     assert_eq!(ui.get_pick().count, 0);
 }
@@ -458,7 +466,7 @@ fn the_first_open_asks_once_and_settings_switch_the_mode() {
     crate::connect_settings(ui, &s.app, &v);
     crate::cleanup::connect(ui);
 
-    crate::open_mode(ui, &v, "");
+    crate::open_mode(ui, &v);
     assert!(ui.get_choosing() && !ui.get_clean());
     assert_eq!(settings::current().mode, Mode::Map, "closing now counts as asked");
     s.page.wait(100);
@@ -471,7 +479,7 @@ fn the_first_open_asks_once_and_settings_switch_the_mode() {
     prefs.invoke_changed();
     assert!(ui.get_clean());
     ui.set_explore(true);
-    crate::open_mode(ui, &v, "");
+    crate::open_mode(ui, &v);
     assert!(!ui.get_choosing(), "asked once");
     assert!(ui.get_clean());
 

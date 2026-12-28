@@ -129,19 +129,10 @@ pub struct Settings {
     pub shrink_expert: bool,
     /// Folders picked with Choose a folder… in the Analyze scan picker, newest first.
     pub saved_folders: Vec<String>,
-    /// Analyze splits, as shares: tree and side column above the treemap (height), tree
-    /// beside the side column (width), By kind above Biggest files (side column height).
-    pub split_top: f32,
-    pub split_tree: f32,
-    pub split_side: f32,
-    /// Width of the list beside the map.
+    /// Width of the list beside the map, as a share.
     pub split_list: f32,
 }
 
-/// Default Analyze splits (see `Settings::split_top` and the two after it).
-pub const SPLIT_TOP: f32 = 0.8;
-pub const SPLIT_TREE: f32 = 0.66;
-pub const SPLIT_SIDE: f32 = 0.5;
 pub const SPLIT_LIST: f32 = 0.36;
 
 /// Logical processors of this PC.
@@ -166,7 +157,7 @@ impl Default for Settings {
             start_with_last_scan: true,
             remember_tab: false,
             last_page: 0,
-            treemap_style: TreemapStyle::Cushion,
+            treemap_style: TreemapStyle::Flat,
             treemap_color: TreemapColor::Type,
             treemap_frames: true,
             confirm_before_delete: true,
@@ -174,9 +165,6 @@ impl Default for Settings {
             cpu_percent: 50,
             shrink_expert: false,
             saved_folders: Vec::new(),
-            split_top: SPLIT_TOP,
-            split_tree: SPLIT_TREE,
-            split_side: SPLIT_SIDE,
             split_list: SPLIT_LIST,
         }
     }
@@ -199,9 +187,6 @@ impl Settings {
         self.default_path = self.default_path.trim().to_string();
         // A default of 0 would start every run paused.
         self.cpu_percent = self.cpu_percent.clamp(1, 100);
-        self.split_top = finite_clamp(self.split_top, 0.3, 0.92, d.split_top);
-        self.split_tree = finite_clamp(self.split_tree, 0.3, 0.85, d.split_tree);
-        self.split_side = finite_clamp(self.split_side, 0.15, 0.85, d.split_side);
         self.split_list = finite_clamp(self.split_list, 0.2, 0.6, d.split_list);
         self.saved_folders.retain(|f| !f.trim().is_empty());
         self.saved_folders.truncate(crate::places::MAX_SAVED);
@@ -243,9 +228,6 @@ impl Settings {
         take(map, "cpu-percent", &mut s.cpu_percent);
         take(map, "shrink-expert", &mut s.shrink_expert);
         take(map, "saved-folders", &mut s.saved_folders);
-        take(map, "split-top", &mut s.split_top);
-        take(map, "split-tree", &mut s.split_tree);
-        take(map, "split-side", &mut s.split_side);
         take(map, "split-list", &mut s.split_list);
         s.sanitized()
     }
@@ -320,6 +302,8 @@ pub fn migrate(value: Value) -> Value {
         // So was the font.
         map.entry("font").or_insert_with(|| Value::from("inter"));
         map.entry("appearance").or_insert_with(|| Value::from(if light { "light" } else { "dark" }));
+        // Shaded blocks were the default and saved like a choice. Names read better on flat ones.
+        map.remove("treemap-style");
     }
     map.insert("version".into(), Value::from(VERSION));
     Value::Object(map)
@@ -358,7 +342,7 @@ mod tests {
         assert_eq!(v["palette"], "tide");
         assert_eq!(v["appearance"], "system");
         assert!(v.get("backdrop").is_none());
-        assert_eq!(v["treemap-style"], "cushion");
+        assert_eq!(v["treemap-style"], "flat");
         assert_eq!(Settings::from_value(v), s);
     }
 
@@ -377,16 +361,13 @@ mod tests {
             start_with_last_scan: false,
             remember_tab: true,
             last_page: 3,
-            treemap_style: TreemapStyle::Flat,
+            treemap_style: TreemapStyle::Cushion,
             treemap_color: TreemapColor::Age,
             treemap_frames: false,
             confirm_before_delete: false,
             show_hidden: true,
             cpu_percent: 25,
             shrink_expert: true,
-            split_top: 0.7,
-            split_tree: 0.5,
-            split_side: 0.4,
             ..Settings::default()
         };
         let text = serde_json::to_string(&s).unwrap();
@@ -523,6 +504,14 @@ mod tests {
         assert_eq!(from(json!({"version": 2})), ("graphite".into(), Appearance::Dark), "the old default stays");
         assert_eq!(from(json!({"theme": "daylight"})), ("graphite".into(), Appearance::Light), "version 1");
         assert_eq!(from(json!({"version": 3, "palette": "nord", "appearance": "light"})), ("nord".into(), Appearance::Light));
+    }
+
+    #[test]
+    fn blocks_become_flat_once() {
+        let from = |v: Value| Settings::from_value(v).treemap_style;
+        assert_eq!(from(json!({"version": 2, "treemap-style": "cushion"})), TreemapStyle::Flat);
+        assert_eq!(from(json!({"version": 3, "treemap-style": "cushion"})), TreemapStyle::Cushion, "chosen since");
+        assert_eq!(from(json!({})), TreemapStyle::Flat);
     }
 
     #[test]

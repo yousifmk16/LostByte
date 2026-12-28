@@ -319,9 +319,6 @@ pub fn write_prefs(ui: &AppWindow, s: &Settings) {
     p.set_cpu_percent(i32::from(s.cpu_percent));
     p.set_cpu_cores(super::logical_cores() as i32);
     p.set_shrink_expert(s.shrink_expert);
-    p.set_split_top(s.split_top);
-    p.set_split_tree(s.split_tree);
-    p.set_split_side(s.split_side);
     p.set_split_list(s.split_list);
 }
 
@@ -371,9 +368,6 @@ pub fn read_prefs(ui: &AppWindow, base: &Settings) -> Settings {
         show_hidden: p.get_show_hidden(),
         cpu_percent: u8::try_from(p.get_cpu_percent().clamp(1, 100)).unwrap_or(base.cpu_percent),
         shrink_expert: p.get_shrink_expert(),
-        split_top: p.get_split_top(),
-        split_tree: p.get_split_tree(),
-        split_side: p.get_split_side(),
         split_list: p.get_split_list(),
 
         ..base.clone()

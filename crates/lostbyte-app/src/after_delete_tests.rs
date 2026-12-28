@@ -43,6 +43,14 @@ impl Scanned {
         Scanned::with(&[])
     }
 
+    /// With the list open beside the map.
+    fn listed() -> Scanned {
+        let s = Scanned::open();
+        s.page.ui.set_list_open(true);
+        s.page.wait(500);
+        s
+    }
+
     /// The usual test files and `more` in the scanned folder.
     fn with(more: &[&str]) -> Scanned {
         let page = Page::empty();
@@ -54,7 +62,7 @@ impl Scanned {
         let ui = &page.ui;
         let model = Rc::new(TreeModel::default());
         ui.set_rows(ModelRc::from(model.clone()));
-        let app = App::new(model.clone(), Default::default(), 0.0);
+        let app = App::new(model.clone(), false, 0.0);
         ui.set_biggest(ModelRc::from(app.borrow().biggest_model.clone()));
         lists::connect(ui);
         let biggest = app.borrow().biggest_model.clone();
@@ -89,6 +97,12 @@ impl Scanned {
     /// Path below the scanned folder.
     fn rel(&self, p: &Path) -> String {
         p.strip_prefix(self.dir()).unwrap().to_string_lossy().replace('\\', "/")
+    }
+
+    /// The folder the map shows.
+    fn focus(&self) -> String {
+        let a = self.app.borrow();
+        self.rel(&a.tree.as_ref().unwrap().path_buf(a.focus))
     }
 
     fn toggle(&self, rel: &str) {
@@ -150,7 +164,7 @@ impl Scanned {
 
 #[test]
 fn a_deleted_file_leaves_and_the_page_keeps_its_place() {
-    let s = Scanned::open();
+    let s = Scanned::listed();
     s.toggle("two");
     s.toggle("one");
     // Far down in "one".
@@ -167,7 +181,7 @@ fn a_deleted_file_leaves_and_the_page_keeps_its_place() {
     s.assert_like_a_new_scan();
     let next = format!("one/one {:02}.bin", number + 1);
     assert_eq!(s.selected(TREE), std::slice::from_ref(&next), "the next file is selected");
-    assert!(s.page.ui.get_selection_text().starts_with(&next[4..]), "{}", s.page.ui.get_selection_text());
+    assert_eq!(s.page.ui.get_pick().name, next[4..]);
     s.page.click_in(TREE, ON_TREE);
     assert_eq!(s.selected(TREE), [next], "and is where the deleted one was");
     let open: Vec<String> = s.rows().into_iter().filter(|r| r.1).map(|r| r.0).collect();
@@ -176,7 +190,7 @@ fn a_deleted_file_leaves_and_the_page_keeps_its_place() {
 
 #[test]
 fn the_list_has_the_keyboard_again_after_the_dialog() {
-    let s = Scanned::open();
+    let s = Scanned::listed();
     s.toggle("one");
     s.page.click_in(TREE, ON_TREE);
     let state = s.page.ui.global::<crate::TempFilesState>();
@@ -199,7 +213,7 @@ fn the_list_has_the_keyboard_again_after_the_dialog() {
 
 #[test]
 fn the_arrow_keys_go_on_from_a_search_result() {
-    let s = Scanned::open();
+    let s = Scanned::listed();
     s.page.ui.invoke_open_search();
     s.page.ui.invoke_search_edited("one 05".into());
     s.page.wait(500);
@@ -213,7 +227,7 @@ fn the_arrow_keys_go_on_from_a_search_result() {
 
 #[test]
 fn several_files_and_a_folder() {
-    let s = Scanned::open();
+    let s = Scanned::listed();
     s.toggle("three");
     s.toggle("one");
     let id = |rel: &str| {
@@ -234,22 +248,30 @@ fn several_files_and_a_folder() {
     assert!(s.catch_up(&[gone[0], gone[1], gone[2], "one/one 00.bin"]));
     s.assert_like_a_new_scan();
     assert_eq!(s.selected(TREE), ["one/one 36.bin"]);
-    assert_eq!(s.selected(BIGGEST), ["one/one 01.bin"]);
+    assert_eq!(s.selected(BIGGEST), ["one/one 36.bin"], "the lists and the map share the selection");
+    // With the biggest files on show it is the next one of them.
+    s.page.ui.set_list_tab(1);
+    lists::select_only(TREE, id("one/one 01.bin"));
+    lists::select_only(BIGGEST, id("one/one 01.bin"));
+    fs::remove_file(s.dir().join("one/one 01.bin")).unwrap();
+    assert!(s.catch_up(&["one/one 01.bin"]));
+    assert_eq!((s.selected(TREE), s.selected(BIGGEST)), (vec!["one/one 02.bin".into()], vec!["one/one 02.bin".into()]));
+    s.page.ui.set_list_tab(0);
 
     // The treemap shows a folder that goes away: it goes up to the one around it.
-    s.toggle("three/deep");
-    assert_eq!(s.page.ui.get_focus_path(), s.dir().join("three").join("deep").to_string_lossy().as_ref());
+    crate::map::view::show_folder(&s.page.ui, &s.app, id("three/deep") as NodeId, crate::Zoom::None);
+    assert_eq!(s.focus(), "three/deep");
     fs::remove_dir_all(s.dir().join("three")).unwrap();
     assert!(s.catch_up(&["three"]));
     s.assert_like_a_new_scan();
-    assert_eq!(s.page.ui.get_focus_path(), s.dir().to_string_lossy().as_ref());
+    assert_eq!(s.focus(), "");
     assert!(s.rows().iter().all(|r| !r.0.starts_with("three")));
 }
 
 /// The menu's items are places in the old scan: chosen after the update, they would be other files.
 #[test]
 fn an_open_menu_goes_with_the_scan_it_was_opened_on() {
-    let s = Scanned::open();
+    let s = Scanned::listed();
     s.toggle("one");
     for (list, gone) in [(TREE, "one/one 05.bin"), (BIGGEST, "one/one 06.bin")] {
         s.page.ui.global::<crate::ListSel>().invoke_menu(list, 20, 600.0, 600.0);
@@ -312,40 +334,31 @@ fn menu_ids(s: &Scanned) -> Vec<String> {
 }
 
 #[test]
-fn a_click_on_a_file_opens_its_menu_and_a_double_click_does_not() {
-    let s = Scanned::open();
+fn a_right_click_opens_the_menu_of_a_file_and_a_double_click_the_preview() {
+    let s = Scanned::listed();
     s.toggle("three");
     let sel = s.page.ui.global::<crate::ListSel>();
     crate::preview::connect(&s.page.ui);
     let row = |rel: &str| s.rows().iter().position(|r| r.0 == rel).unwrap() as i32;
     let file = row("three/other.log");
     sel.invoke_clicked(TREE, file, false, false);
-    assert!(!lists::menu_is_open(), "a second click may follow");
-    s.page.wait(400);
+    s.page.wait(600);
+    assert!(!lists::menu_is_open(), "a click only selects: the buttons are below the map");
+    assert_eq!(s.selected(TREE), ["three/other.log"]);
+    sel.invoke_menu(TREE, file, 500.0, 100.0);
+    s.page.wait(200);
     assert!(lists::menu_is_open());
     let ids = menu_ids(&s);
     for id in ["preview", "open", "explorer", "copy", "name", "properties", "pack", "recycle", "erase"] {
         assert!(ids.iter().any(|i| i == id), "{id} in {ids:?}");
     }
     assert!(!ids.iter().any(|i| i == "shrink-list"), "a log cannot be shrunk");
-    // A press beside the menu closes it and still reaches the list; one on the file itself does
-    // not open it again.
-    let at = |x: f32, y: f32| {
-        sel.set_menu_x(500.0);
-        sel.set_menu_y(100.0);
-        lists::pointer_pressed(x, y);
-    };
-    at(520.0, 120.0);
+    // A press beside the menu closes it and still reaches the list.
+    lists::pointer_pressed(520.0, 120.0);
     assert!(lists::menu_is_open(), "a press on the menu");
-    at(300.0, 120.0);
+    lists::pointer_pressed(300.0, 120.0);
     assert!(!lists::menu_is_open());
-    std::thread::sleep(std::time::Duration::from_millis(520));
-    sel.invoke_clicked(TREE, file, false, false);
-    s.page.wait(600);
-    assert!(!lists::menu_is_open());
-    at(300.0, 120.0);
 
-    std::thread::sleep(std::time::Duration::from_millis(520));
     sel.invoke_clicked(TREE, file, false, false);
     sel.invoke_clicked(TREE, file, false, false);
     sel.invoke_activated(TREE, file);
@@ -356,24 +369,25 @@ fn a_click_on_a_file_opens_its_menu_and_a_double_click_does_not() {
 
     sel.invoke_clicked(TREE, row("two"), false, false);
     s.page.wait(600);
-    assert!(!lists::menu_is_open(), "a folder opens instead");
+    assert!(s.rows().contains(&("two".into(), true)), "a folder opens");
 }
 
 #[test]
-fn the_list_keys_go_on_working_while_the_click_menu_is_open() {
-    let s = Scanned::open();
+fn the_list_keys_go_on_working_while_the_menu_is_open() {
+    let s = Scanned::listed();
     s.toggle("one");
     for (key, least) in [(Key::DownArrow, 1), (Key::PageDown, 3)] {
         let from = s.page.click_in(TREE, ON_TREE);
+        let ids = s.app.borrow().model.ids();
+        let row = |key: u64| ids.iter().position(|&id| u64::from(id) == key).unwrap();
+        s.page.ui.global::<crate::ListSel>().invoke_menu(TREE, row(from) as i32, 500.0, 300.0);
+        s.page.wait(200);
         assert!(lists::menu_is_open());
         s.page.hold(key);
         s.page.let_go(key);
         s.page.wait(300);
         assert!(!lists::menu_is_open(), "{least}");
-        let ids = s.app.borrow().model.ids();
-        let row = |key: u64| ids.iter().position(|&id| u64::from(id) == key).unwrap();
         assert!(row(lists::selection(TREE)[0].key) >= row(from) + least, "{least}");
-        std::thread::sleep(std::time::Duration::from_millis(520));
     }
 }
 
@@ -461,13 +475,13 @@ fn the_action_bar_is_about_what_is_selected_after_a_ctrl_click_takes_one_out() {
     sel.invoke_clicked(TREE, row("one/one 03.bin"), true, false);
     s.page.wait(100);
     assert_eq!(s.selected(TREE), ["one/one 01.bin"]);
-    let text = s.page.ui.get_selection_text();
-    assert!(text.starts_with("one 01.bin"), "{text}");
+    assert_eq!(s.page.ui.get_pick().name, "one 01.bin");
+    s.page.wait(500);
     let picked = s.app.borrow().model.selected().unwrap();
     assert_eq!(s.app.borrow().tree.as_ref().unwrap().name(picked), "one 01.bin", "the bar's buttons act on this");
     sel.invoke_clicked(TREE, row("one/one 01.bin"), true, false);
     s.page.wait(100);
-    assert_eq!(s.page.ui.get_selection_text(), "", "nothing is selected any more");
+    assert_eq!(s.page.ui.get_pick().count, 0, "nothing is selected any more");
 }
 
 #[test]

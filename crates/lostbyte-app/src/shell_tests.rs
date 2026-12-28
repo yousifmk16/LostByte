@@ -10,7 +10,6 @@ use crate::{AppWindow, GainState, TempFilesState};
 
 fn open() -> Page {
     let page = Page::empty();
-    page.ui.set_new_ui(true);
     page.ui.show().unwrap();
     page.wait(300);
     page

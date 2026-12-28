@@ -41,13 +41,6 @@ export struct TreeRow {
     stagger: int,
 }
 
-export struct CapSeg {
-    start: float,
-    share: float,
-    color: color,
-    label: string,
-}
-
 // A file or folder in Biggest files or in the search results.
 export struct FileItem {
     name: string,
@@ -56,14 +49,6 @@ export struct FileItem {
     swatch: color,
     is-dir: bool,
     selected: bool,
-}
-
-// Name over a first-level folder frame of the treemap (fractions of the treemap area).
-export struct TmLabel {
-    l: float,
-    t: float,
-    w: float,
-    text: string,
 }
 
 // One line of the Analyze scan picker. kind: 0 All drives, 1 a drive, 2 a saved folder, 3 Choose a folder….
@@ -83,80 +68,6 @@ global Metrics {
     out property <length> col-files: 70px;
     out property <length> col-mod: 90px;
     // Height of the folder name strip on first-level treemap frames (Rust reserves it).
-    out property <length> frame-header: 20px;
-}
-
-component TabButton inherits Rectangle {
-    in property <string> text;
-    in property <string> badge;
-    in property <bool> active;
-    callback clicked();
-    width: row.preferred-width + 30px;
-    height: 52px;
-    accessible-role: tab;
-    accessible-label: text;
-    accessible-item-selected: active;
-    accessible-action-default => { root.clicked(); }
-    forward-focus: fs;
-    fs := FocusScope {
-        key-pressed(e) => {
-            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
-            reject
-        }
-    }
-    // Subtle hover pill (borderless, no box-inside-a-box).
-    Rectangle {
-        x: 3px;
-        y: 10px;
-        width: max(0px, parent.width - 6px);
-        height: 32px;
-        border-radius: 7px;
-        background: touch.has-hover && !root.active ? Theme.hover.with-alpha(0.55) : transparent;
-        animate background { duration: Theme.anim-fast; }
-    }
-    touch := TouchArea {
-        mouse-cursor: pointer;
-        clicked => { root.clicked(); }
-    }
-    row := HorizontalLayout {
-        alignment: center;
-        spacing: 7px;
-        Text {
-            text: root.text;
-            vertical-alignment: center;
-            color: root.active ? Theme.text : touch.has-hover ? Theme.text-soft : Theme.text-muted;
-            font-weight: root.active ? 600 : 500;
-            font-size: 14.5px * Theme.zoom;
-            animate color { duration: Theme.anim-fast; }
-        }
-        if root.badge != "": VerticalLayout {
-            alignment: center;
-            Rectangle {
-                height: 20px;
-                width: badge-text.preferred-width + 14px;
-                border-radius: 9px;
-                background: Theme.accent.with-alpha(root.active ? 0.24 : 0.14);
-                badge-text := Text {
-                    text: root.badge;
-                    font-size: 11px * Theme.zoom;
-                    font-weight: 600;
-                    color: Theme.saving;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-            }
-        }
-    }
-    Rectangle {
-        visible: fs.has-focus;
-        x: 3px;
-        y: 10px;
-        width: max(0px, parent.width - 6px);
-        height: 32px;
-        border-width: 2px;
-        border-color: Theme.focus;
-        border-radius: 8px;
-    }
 }
 
 component PageFade inherits Rectangle {
@@ -424,19 +335,6 @@ component FileItemView inherits Rectangle {
     }
 }
 
-component SkeletonRows inherits VerticalLayout {
-    in property <int> count: 10;
-    spacing: 14px;
-    for i in count: HorizontalLayout {
-        spacing: 12px;
-        height: 12px;
-        Rectangle { width: 12px + mod(i, 3) * 18px; }
-        Shimmer { horizontal-stretch: 1; max-width: 340px - mod(i * 37, 160) * 1px; radius: 6px; }
-        Shimmer { width: 70px; radius: 6px; }
-        Shimmer { width: 150px; radius: 6px; }
-    }
-}
-
 // Split handle: a small grip that lights up in the accent color while hovered or dragged.
 // `moved-by` reports the pointer delta from the handle's current grab point.
 component SplitHandle inherits Rectangle {
@@ -481,7 +379,7 @@ component ListPanel inherits Rectangle {
     in property <bool> multi;
     in property <[FileItem]> biggest;
     callback close();
-    property <int> tab;
+    in-out property <int> tab;
     background: Theme.c.panel;
     border-radius: 6px;
     clip: true;
@@ -604,7 +502,8 @@ export component AppWindow inherits Window {
     callback page-changed(int);
     changed page => {
         ListSel.keys-list = -1;
-        if (root.new-ui && root.page == 0) { root.keys-to-tree(); }
+        // Ctrl+F on another page comes here with the search open: it keeps the keyboard.
+        if (root.page == 0 && !root.searching) { root.keys-to-tree(); }
         root.page-changed(root.page);
     }
     // Something that has the keyboard covers the page.
@@ -620,10 +519,8 @@ export component AppWindow inherits Window {
     in property <bool> scanning;
     in property <string> status: "Pick a folder or drive and press Scan.";
     in property <string> volume-text;
-    in property <string> scanned-text;
     // Too narrow for everything in Analyze's top bar.
     property <bool> tight: root.width < 1280px;
-    in property <[CapSeg]> capacity;
 
     in property <[TreeRow]> rows;
     // More than one tree row is selected.
@@ -638,19 +535,8 @@ export component AppWindow inherits Window {
     in property <Frac> zoom-from: { l: 0, t: 0, w: 1, h: 1 };
     in property <Frac> hover-block;
     in property <bool> has-hover-block;
-    in property <string> focus-path;
-    in property <bool> can-go-up;
-    // Tooltip of the block under the mouse: name, size and kind (empty name hides it).
-    in property <string> hover-name;
-    in property <string> hover-size;
-    in property <string> hover-kind;
-    in property <color> hover-swatch;
-    in property <[TmLabel]> treemap-labels;
-    in property <string> treemap-info;
     // Size of what Windows marks hidden in this scan, for the Show hidden files switch.
     in property <string> hidden-text;
-    // The two-mode interface, shown instead of the Analyze page while it is being built.
-    in property <bool> new-ui;
     // The Clean up mode in place of the Map.
     in property <bool> clean;
     // The first open asks which mode, over everything else.
@@ -671,9 +557,8 @@ export component AppWindow inherits Window {
     in property <[Crumb]> crumbs;
     in property <string> here;
     in property <string> here-size;
-    out property <length> treemap-width: new-ui ? map.width : tm-area.width;
-    out property <length> treemap-height: new-ui ? map.height : tm-area.height;
-    out property <length> frame-header: Metrics.frame-header;
+    out property <length> treemap-width: map.width;
+    out property <length> treemap-height: map.height;
 
     in property <[TypeRow]> types;
     in property <[TypeRow]> kinds;
@@ -689,8 +574,6 @@ export component AppWindow inherits Window {
     // Size of what the scan found, next to its name.
     in property <string> place-size;
     property <length> places-x;
-    in property <string> selection-text;
-    in property <bool> selection-is-root;
     // Deep scan: what the selected item is, what uses it, and the right way to remove it.
     in property <string> selection-tag;
     in property <int> selection-tag-kind;
@@ -705,10 +588,6 @@ export component AppWindow inherits Window {
     callback export-csv();
     callback row-clicked(int);
     callback treemap-resized();
-    callback treemap-hover(float, float);
-    callback treemap-left();
-    callback treemap-clicked(float, float);
-    callback go-up();
     callback map-hover(float, float);
     callback map-left();
     callback map-picked(float, float, bool);
@@ -724,13 +603,13 @@ export component AppWindow inherits Window {
     callback lens-chosen(int);
     callback kind-chosen(string);
     callback pick-act(string, float, float);
-    property <bool> list-open;
+    in-out property <bool> list-open;
+    // The list shows the folders (0) or the biggest files (1).
+    in-out property <int> list-tab;
     callback scan-finished();
     callback place-chosen(int);
     callback place-forget(int);
     callback places-opened();
-    callback selection-open();
-    callback selection-copy();
     callback selection-recycle();
     callback selection-uninstall();
     callback selection-fix();
@@ -741,12 +620,23 @@ export component AppWindow inherits Window {
     callback search-accepted(string);
     callback search-closed();
     property <bool> searching: search-popup.is-open;
-    changed searching => { if (!root.searching) { root.search-closed(); } }
+    changed searching => {
+        if (!root.searching) {
+            root.search-closed();
+            if (root.page == 0 && ListSel.keys-list < 0) { root.keys-to-tree(); }
+        }
+    }
     callback search-opened();
 
     // The tree or the map (9) gets the keyboard, once what has it now has closed.
     public function keys-to-tree() {
-        ListSel.keys-list = root.on-list ? 10 : root.new-ui ? 9 : 0;
+        ListSel.keys-list = root.on-list ? 10 : 9;
+        ListSel.keys-back += 1;
+    }
+
+    // After a search the keys go on in the list when it is open.
+    function keys-to-found() {
+        ListSel.keys-list = root.list-open ? 0 : 9;
         ListSel.keys-back += 1;
     }
 
@@ -773,17 +663,16 @@ export component AppWindow inherits Window {
     }
 
     public function scroll-to-row(row: int) {
-        let top = row * Metrics.row-height;
-        if (top < -tree-list.content-y || top + Metrics.row-height > -tree-list.content-y + tree-list.visible-height) {
-            tree-list.content-y = min(0px, -(top - tree-list.visible-height / 2));
-        }
+        ListSel.reveal-list = 0;
+        ListSel.reveal-row = row;
+        ListSel.reveal-count += 1;
     }
 
     // ------------------------------------------------------------ popups
 
     places-popup := PopupWindow {
-        x: root.new-ui ? root.places-x : 30px + 12px;
-        y: root.new-ui ? 54px : 52px + 16px + 58px + 6px;
+        x: root.places-x;
+        y: 54px;
         width: 460px;
         height: place-list.preferred-height + 12px;
         close-policy: close-on-click-outside;
@@ -857,8 +746,8 @@ export component AppWindow inherits Window {
     }
 
     search-popup := PopupWindow {
-        x: max(10px, root.width - (root.new-ui ? 204px : 220px) - 520px);
-        y: root.new-ui ? 54px : 52px + 16px + 58px + 6px;
+        x: max(10px, root.width - 204px - 520px);
+        y: 54px;
         width: 520px;
         height: search-body.preferred-height + 2px;
         close-policy: close-on-click-outside;
@@ -873,7 +762,7 @@ export component AppWindow inherits Window {
                         root.search-accepted(t);
                         if (root.search-results.length > 0) {
                             search-popup.close();
-                            root.keys-to-tree();
+                            root.keys-to-found();
                         }
                     }
                     // The text box keeps the keyboard, so typing goes on after moving.
@@ -921,7 +810,7 @@ export component AppWindow inherits Window {
                             clicked => {
                                 root.search-chosen(i);
                                 search-popup.close();
-                                root.keys-to-tree();
+                                root.keys-to-found();
                             }
                         }
                     }
@@ -930,75 +819,6 @@ export component AppWindow inherits Window {
         }
     }
 
-    more-popup := PopupWindow {
-        x: root.width - 168px - 280px;
-        y: 52px + 16px + 58px + 6px;
-        width: 280px;
-        height: more-body.preferred-height + 2px;
-        close-policy: close-on-click-outside;
-        PopBody {
-            more-body := VerticalLayout {
-                padding: 8px;
-                spacing: 2px;
-                Rectangle {
-                    height: 44px;
-                    border-radius: 8px;
-                    background: hid-ta.has-hover ? Theme.hover : transparent;
-                    hid-ta := TouchArea {
-                        mouse-cursor: pointer;
-                        clicked => {
-                            Prefs.show-hidden = !Prefs.show-hidden;
-                            Prefs.changed();
-                        }
-                    }
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        padding-right: 10px;
-                        spacing: 10px;
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            alignment: center;
-                            Text { text: "Show hidden files"; color: Theme.text; }
-                            if root.hidden-text != "": Text { text: root.hidden-text + " hidden in this scan"; color: Theme.text-muted; font-size: Theme.font-small; }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Toggle {
-                                accessible-name: "Show hidden files";
-                                checked: Prefs.show-hidden;
-                                toggled(v) => {
-                                    Prefs.show-hidden = v;
-                                    Prefs.changed();
-                                }
-                            }
-                        }
-                    }
-                }
-                Rectangle {
-                    height: 40px;
-                    border-radius: 8px;
-                    background: csv-ta.has-hover && root.has-tree ? Theme.hover : transparent;
-                    accessible-role: button;
-                    accessible-label: "Export the scan as CSV files to Documents";
-                    accessible-enabled: root.has-tree && !root.scanning;
-                    accessible-action-default => { root.export-csv(); more-popup.close(); }
-                    csv-ta := TouchArea {
-                        enabled: root.has-tree && !root.scanning;
-                        mouse-cursor: self.enabled ? pointer : default;
-                        clicked => { root.export-csv(); more-popup.close(); }
-                    }
-                    HorizontalLayout {
-                        padding-left: 10px;
-                        Text {
-                            text: "Export CSV to Documents";
-                            vertical-alignment: center;
-                            color: root.has-tree && !root.scanning ? Theme.text : Theme.text-faint;
-                        }
-                    }
-                }
-            }
-        }
-    }
 
     menu-popup := PopupWindow {
         x: root.width - 152px - self.width;
@@ -1068,7 +888,7 @@ export component AppWindow inherits Window {
     }
     activity-popup := PopupWindow {
         x: root.width - 380px - 20px;
-        y: root.new-ui ? root.height - self.height - 34px : 58px;
+        y: root.height - self.height - 34px;
         width: 380px;
         height: act-body.preferred-height + 2px;
         close-policy: close-on-click-outside;
@@ -1230,7 +1050,7 @@ export component AppWindow inherits Window {
         }
 
     VerticalLayout {
-        if root.new-ui: TopBar {
+        TopBar {
             tight: root.tight;
             page: root.page;
             place: root.place-title != "" ? root.place-title : root.path;
@@ -1260,171 +1080,6 @@ export component AppWindow inherits Window {
             minimize => { root.window-minimize(); }
             toggle-maximize => { root.window-toggle-maximize(); }
             close => { root.window-close(); }
-        }
-        // ---------------- integrated frameless title bar + centered navigation (52px)
-        if !root.new-ui: Rectangle {
-            height: 52px;
-            background: Theme.window;
-            // Full-bar background drag area behind brand and empty space.
-            TouchArea {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: parent.height;
-                pointer-event(ev) => {
-                    if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) {
-                        root.window-drag();
-                    }
-                }
-            }
-            // Left: compact brand mark
-            HorizontalLayout {
-                x: 14px;
-                y: 0;
-                height: parent.height;
-                spacing: 10px;
-                VerticalLayout {
-                    alignment: center;
-                    Image {
-                        width: 36px;
-                        height: 36px;
-                        source: Theme.app-icon;
-                        image-fit: contain;
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    Image {
-                        height: 30px * Theme.zoom;
-                        width: self.height * Theme.wordmark-aspect;
-                        source: Theme.wordmark;
-                        image-fit: contain;
-                        accessible-role: text;
-                        accessible-label: "LostByte";
-                    }
-                }
-            }
-            // Center: borderless navigation strip with gliding 2px bottom accent indicator
-            tabs := Rectangle {
-                width: tab-row.preferred-width;
-                height: parent.height;
-                y: 0;
-                x: max(204px * Theme.zoom, min((parent.width - self.width) / 2, parent.width - self.width - (ShrinkState.show-strip && ShrinkState.running ? 330px : 158px)));
-                property <length> pill-x: root.page == 0 ? t0.x : root.page == 1 ? t1.x : root.page == 2 ? t2.x : root.page == 3 ? t3.x : t4.x;
-                property <length> pill-w: root.page == 0 ? t0.width : root.page == 1 ? t1.width : root.page == 2 ? t2.width : root.page == 3 ? t3.width : t4.width;
-                tab-row := HorizontalLayout {
-                    x: 0;
-                    y: 0;
-                    height: parent.height;
-                    spacing: 2px;
-                    accessible-role: tab-list;
-                    t0 := TabButton {
-                        text: "Analyze";
-                        active: root.page == 0;
-                        clicked => { root.page = 0; }
-                    }
-                    t1 := TabButton {
-                        text: "Shrink";
-                        badge: ShrinkState.badge;
-                        active: root.page == 1;
-                        clicked => { root.page = 1; }
-                    }
-                    t2 := TabButton {
-                        text: "Temporary files";
-                        active: root.page == 2;
-                        clicked => { root.page = 2; }
-                    }
-                    t3 := TabButton {
-                        text: "History";
-                        badge: HistoryState.badge;
-                        active: root.page == 3;
-                        clicked => { root.page = 3; }
-                    }
-                    t4 := TabButton {
-                        text: "Settings";
-                        active: root.page == 4;
-                        clicked => { root.page = 4; }
-                    }
-                }
-                Rectangle {
-                    x: tabs.pill-x + 10px;
-                    y: parent.height - 2px;
-                    width: max(12px, tabs.pill-w - 20px);
-                    height: 2px;
-                    border-radius: 1px;
-                    background: Theme.accent;
-                    animate x, width { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-                }
-            }
-            // Right: optional running shrink chip + native-style caption buttons pinned flush right
-            HorizontalLayout {
-                x: 0;
-                y: 0;
-                width: parent.width;
-                height: parent.height;
-                spacing: 8px;
-                Rectangle { horizontal-stretch: 1; }
-                if ShrinkState.show-strip && ShrinkState.running: VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 0;
-                    Enter {
-                        lift: -4px;
-                        min-width: chip-row.preferred-width;
-                        max-width: chip-row.preferred-width;
-                        height: 32px;
-                        Rectangle {
-                            border-radius: 6px;
-                            background: chip-ta.has-hover ? Theme.hover : Theme.c.surface;
-                            border-width: 1px;
-                            border-color: chip-ta.has-hover ? Theme.line-strong.mix(Theme.text, 0.8) : Theme.card-border;
-                            animate background, border-color { duration: Theme.anim-fast; }
-                            accessible-role: button;
-                            accessible-label: ShrinkState.run-title + ". Show run progress and CPU limit";
-                            accessible-action-default => { activity-popup.show(); }
-                            chip-ta := TouchArea {
-                                mouse-cursor: pointer;
-                                clicked => { activity-popup.show(); }
-                            }
-                            chip-row := HorizontalLayout {
-                                padding-left: 10px;
-                                padding-right: 10px;
-                                spacing: 7px;
-                                VerticalLayout {
-                                    alignment: center;
-                                    Rectangle {
-                                        width: 7px;
-                                        height: 7px;
-                                        border-radius: 4px;
-                                        background: ShrinkState.paused || ShrinkState.cpu-percent == 0 ? Theme.warn : Theme.ok;
-                                    }
-                                }
-                                Text {
-                                    text: ShrinkState.chip-text;
-                                    color: Theme.text;
-                                    font-size: Theme.font-small;
-                                    vertical-alignment: center;
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    RunBar { width: 44px; height: 4px; }
-                                }
-                                VerticalLayout {
-                                    alignment: center;
-                                    Chevron { turn: 0; tone: Theme.text-muted; }
-                                }
-                            }
-                        }
-                    }
-                }
-                CaptionButtons {
-                    horizontal-stretch: 0;
-                    maximized: root.window-maximized;
-                    minimize => { root.window-minimize(); }
-                    toggle-maximize => { root.window-toggle-maximize(); }
-                    close => { root.window-close(); }
-                }
-            }
-            Rectangle { y: parent.height - 1px; height: 1px; background: Theme.line; }
         }
 
         // ---------------- non-disruptive update banner
@@ -1553,7 +1208,7 @@ export component AppWindow inherits Window {
                 open-page(i) => { root.page = i; }
             }
             Rectangle {
-                visible: root.page == 0 && root.new-ui && !root.on-list;
+                visible: root.page == 0 && !root.on-list;
                 background: Theme.canvas;
                 map := MapView {
                     property <length> list-w: root.list-open && root.has-tree ? clamp(parent.width * Prefs.split-list, 300px, max(300px, parent.width - 420px)) : 0px;
@@ -1569,15 +1224,15 @@ export component AppWindow inherits Window {
                     zoom-from: root.zoom-from;
                     hover: root.hover-block;
                     has-hover: root.has-hover-block;
-                    changed width => { if (root.new-ui) { root.treemap-resized(); } }
-                    changed height => { if (root.new-ui) { root.treemap-resized(); } }
+                    changed width => { root.treemap-resized(); }
+                    changed height => { root.treemap-resized(); }
                     picks: root.map-picks;
                     tip: root.map-tip;
                     tip-on: root.tip-on;
                     tip-x: root.tip-x;
                     tip-y: root.tip-y;
                     take-keys: ListSel.keys-back;
-                    active: root.new-ui && !root.on-list && root.page == 0 && ListSel.keys-list == 9;
+                    active: !root.on-list && root.page == 0 && ListSel.keys-list == 9;
                     label: "Map of " + (root.crumbs.length > 0 ? root.here : root.path) + ". Arrow keys select, Enter goes in, Backspace goes out.";
                     moved(x, y) => { root.map-hover(x, y); }
                     left => { root.map-left(); }
@@ -1596,6 +1251,7 @@ export component AppWindow inherits Window {
                     selected-row: root.selected-row;
                     multi: root.tree-multi;
                     biggest: root.biggest;
+                    tab <=> root.list-tab;
                     close => { root.list-open = false; root.keys-to-tree(); }
                 }
                 if root.list-open && root.has-tree: SplitHandle {
@@ -1684,751 +1340,6 @@ export component AppWindow inherits Window {
                     recycle => { root.selection-recycle(); }
                 }
             }
-            analyze := Rectangle {
-                visible: root.page == 0 && !root.new-ui;
-                VerticalLayout {
-                    padding-left: 30px;
-                    padding-right: 30px;
-                    padding-top: 16px;
-                    padding-bottom: 8px;
-                    spacing: 14px;
-
-                    // ---------------- toolbar
-                    Card {
-                        height: 58px;
-                        HorizontalLayout {
-                            // Placed by hand, so that `tight` does not depend on itself.
-                            x: 0px;
-                            y: 0px;
-                            width: parent.width;
-                            height: parent.height;
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            padding-top: 11px;
-                            padding-bottom: 11px;
-                            spacing: 16px;
-                            picker-bar := Rectangle {
-                                width: min(260px, max(150px, picker-text.preferred-width + 72px));
-                                border-radius: 9px;
-                                border-width: 1px;
-                                border-color: pk.has-hover && !root.scanning ? Theme.line-strong.mix(Theme.text, 0.8) : Theme.control-border;
-                                background: pk.pressed ? Theme.track : pk.has-hover && !root.scanning ? Theme.hover : Theme.control;
-                                animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
-                                accessible-role: combobox;
-                                accessible-label: "What to scan";
-                                accessible-value: root.path;
-                                accessible-enabled: !root.scanning;
-                                accessible-action-default => { if (!root.scanning) { root.open-places(); } }
-                                forward-focus: pk-fs;
-                                pk-fs := FocusScope {
-                                    enabled: !root.scanning;
-                                    key-pressed(e) => {
-                                        if (e.text == " " || e.text == "\n" || e.text == Key.DownArrow) {
-                                            root.open-places();
-                                            return accept;
-                                        }
-                                        reject
-                                    }
-                                }
-                                pk := TouchArea {
-                                    enabled: !root.scanning;
-                                    mouse-cursor: root.scanning ? default : pointer;
-                                    clicked => { pk-fs.focus(); root.open-places(); }
-                                }
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 10px;
-                                    spacing: 10px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Glyph {
-                                            commands: "M3 8 L21 8 L21 18 L3 18 Z M7 13 L7.5 13";
-                                            tone: Theme.text-muted;
-                                            stroke-width: 1.7px;
-                                        }
-                                    }
-                                    picker-text := Text {
-                                        horizontal-stretch: 1;
-                                        text: root.place-title != "" ? root.place-title : root.path == "" ? "Choose what to scan" : root.path;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                        color: root.scanning || root.path == "" ? Theme.text-muted : Theme.text;
-                                        font-weight: 600;
-                                        font-size: Theme.font-body;
-                                    }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Chevron { turn: 1; tone: root.scanning ? Theme.text-faint : Theme.text-muted; }
-                                    }
-                                }
-                                FocusRing { visible: pk-fs.has-focus; radius: 12px; }
-                            }
-                            VerticalLayout {
-                                horizontal-stretch: 1;
-                                spacing: 7px;
-                                alignment: center;
-                                HorizontalLayout {
-                                    spacing: 10px;
-                                    Text {
-                                        text: root.volume-text != "" ? root.volume-text : root.scanning ? "Scanning…" : "Not scanned yet";
-                                        font-size: Theme.font-body - 1px;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                    }
-                                    if !root.tight: Text {
-                                        text: root.scanned-text;
-                                        font-size: Theme.font-body - 1px;
-                                        color: Theme.text-muted;
-                                        vertical-alignment: center;
-                                        overflow: elide;
-                                        horizontal-stretch: 1;
-                                    }
-                                    if ShrinkState.badge != "": LinkButton {
-                                        text: "Review " + ShrinkState.badge + " you can free →";
-                                        font-size: Theme.font-body - 1px;
-                                        accessible-name: "Review what can be shrunk, about " + ShrinkState.badge;
-                                        clicked => { root.page = 1; }
-                                    }
-                                }
-                                Rectangle {
-                                    height: 6px;
-                                    border-radius: 3px;
-                                    background: Theme.track;
-                                    clip: true;
-                                    accessible-role: text;
-                                    accessible-label: "Used space by file type";
-                                    if root.scanning && root.capacity.length == 0: Shimmer {
-                                        width: parent.width;
-                                        height: parent.height;
-                                        radius: 3px;
-                                    }
-                                    for seg in root.capacity: Rectangle {
-                                        x: seg.start * parent.width;
-                                        width: max(0px, seg.share * parent.width - 2px);
-                                        background: seg.color;
-                                        border-radius: 2px;
-                                    }
-                                }
-                            }
-                            search-btn := Rectangle {
-                                width: root.tight ? 130px : 230px;
-                                border-radius: 9px;
-                                border-width: 1px;
-                                border-color: sb.has-hover && root.has-tree ? Theme.line-strong.mix(Theme.text, 0.8) : Theme.control-border;
-                                background: sb.has-hover && root.has-tree ? Theme.hover : Theme.control;
-                                animate background, border-color { duration: Theme.anim-fast; }
-                                accessible-role: button;
-                                accessible-label: "Search this scan (Control K)";
-                                accessible-enabled: root.has-tree;
-                                accessible-action-default => { root.open-search(); }
-                                sb := TouchArea {
-                                    enabled: root.has-tree;
-                                    mouse-cursor: self.enabled ? pointer : default;
-                                    clicked => { root.open-search(); }
-                                }
-                                HorizontalLayout {
-                                    padding-left: 12px;
-                                    padding-right: 7px;
-                                    spacing: 9px;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Glyph { commands: "M16 10.5 A5.5 5.5 0 1 1 5 10.5 A5.5 5.5 0 1 1 16 10.5 Z M14.6 14.6 L20 20"; }
-                                    }
-                                    Text { text: "Search"; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; horizontal-stretch: 1; }
-                                    if !root.tight: VerticalLayout {
-                                        alignment: center;
-                                        Rectangle {
-                                            width: kbd.preferred-width + 12px;
-                                            height: 22px;
-                                            border-radius: 6px;
-                                            border-width: 1px;
-                                            border-color: Theme.control-border;
-                                            kbd := Text { text: "Ctrl K"; font-size: Theme.font-small - 1px; color: Theme.text-muted; }
-                                        }
-                                    }
-                                }
-                            }
-                            more-btn := Rectangle {
-                                width: 36px;
-                                border-radius: 9px;
-                                border-width: 1px;
-                                border-color: mb.has-hover ? Theme.line-strong.mix(Theme.text, 0.8) : Theme.control-border;
-                                background: mb.has-hover ? Theme.hover : Theme.control;
-                                animate background, border-color { duration: Theme.anim-fast; }
-                                accessible-role: button;
-                                accessible-label: "More: show hidden files, export CSV";
-                                accessible-action-default => { more-popup.show(); }
-                                mb := TouchArea {
-                                    mouse-cursor: pointer;
-                                    clicked => { more-popup.show(); }
-                                }
-                                HorizontalLayout {
-                                    alignment: center;
-                                    spacing: 3px;
-                                    for i in 3: VerticalLayout {
-                                        alignment: center;
-                                        Rectangle { width: 3px; height: 3px; border-radius: 1.5px; background: Theme.text-muted; }
-                                    }
-                                }
-                            }
-                            ThemedButton {
-                                text: root.scanning ? "Scanning…" : root.has-tree ? "Rescan" : "Scan";
-                                width: 110px;
-                                height: 36px;
-                                primary: true;
-                                enabled: !root.scanning;
-                                clicked => { root.scan(root.path); }
-                            }
-                        }
-                    }
-
-                    // ---------------- body: three draggable splits
-                    body := Rectangle {
-                        vertical-stretch: 1;
-                        property <length> gap: 14px;
-                        property <length> top-h: clamp((self.height - gap) * Prefs.split-top, 180px, max(180px, self.height - gap - 120px));
-                        property <length> tree-w: clamp((self.width - gap) * Prefs.split-tree, 420px, max(420px, self.width - gap - 280px));
-                        property <length> side-w: self.width - tree-w - gap;
-                        property <length> kind-h: clamp((top-h - gap) * Prefs.split-side, 96px, max(96px, top-h - gap - 96px));
-                        property <bool> narrow: tree-w < 720px;
-
-                        // Tree card
-                        Card {
-                            x: 0;
-                            y: 0;
-                            width: body.tree-w;
-                            height: body.top-h;
-                            clip: true;
-                            VerticalLayout {
-                                padding: 6px;
-                                padding-top: 4px;
-                                Rectangle {
-                                    height: 36px;
-                                    HorizontalLayout {
-                                        padding-left: 36px;
-                                        padding-right: 12px;
-                                        spacing: 12px;
-                                        ColumnHeader { horizontal-stretch: 1; text: "NAME"; }
-                                        ColumnHeader { width: Metrics.col-size; text: "SIZE"; horizontal-alignment: right; }
-                                        ColumnHeader { width: Metrics.col-pct; text: "% OF PARENT"; horizontal-alignment: right; }
-                                        if !body.narrow: ColumnHeader { width: Metrics.col-files; text: "FILES"; horizontal-alignment: right; }
-                                        if !body.narrow: ColumnHeader { width: Metrics.col-mod; text: "MODIFIED"; horizontal-alignment: right; }
-                                    }
-                                }
-                                Rectangle {
-                                    vertical-stretch: 1;
-                                    clip: true;
-                                    // The selection: one rectangle that glides to the selected row.
-                                    property <length> sel-y: max(0, root.selected-row) * Metrics.row-height;
-                                    animate sel-y { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
-                                    tree-keys := ListKeys {
-                                        enabled: !root.new-ui;
-                                        list: 0;
-                                        view-height: tree-list.visible-height;
-                                        row-height: Metrics.row-height;
-                                    }
-                                    if root.selected-row >= 0 && !root.tree-multi: Rectangle {
-                                        x: 0;
-                                        y: parent.sel-y + tree-list.content-y;
-                                        width: parent.width - 12px;
-                                        height: Metrics.row-height;
-                                        border-radius: 8px;
-                                        background: Theme.accent-fill;
-                                        border-width: 1px;
-                                        border-color: Theme.accent-ring;
-                                        Rectangle {
-                                            x: 0;
-                                            y: 8px;
-                                            width: 3px;
-                                            height: parent.height - 16px;
-                                            border-radius: 1.5px;
-                                            background: Theme.accent;
-                                        }
-                                    }
-                                    ListScroll {
-                                        on: !root.new-ui;
-                                        list: 0;
-                                        row-height: Metrics.row-height;
-                                        rows-y: tree-list.absolute-position.y + tree-list.content-y;
-                                        view-y: tree-list.absolute-position.y;
-                                        view-height: tree-list.visible-height;
-                                        content-height: tree-list.content-height;
-                                        content-y <=> tree-list.content-y;
-                                    }
-                                    tree-list := ListView {
-                                        width: parent.width;
-                                        height: parent.height;
-                                        for row[i] in root.rows: TreeRowView {
-                                            item: row;
-                                            index: i;
-                                            multi: root.tree-multi;
-                                            show-files: !body.narrow;
-                                            show-modified: !body.narrow;
-                                            focus-list => { tree-keys.focus(); }
-                                        }
-                                    }
-                                    if root.scanning && root.rows.length == 0: SkeletonRows {
-                                        x: 18px;
-                                        y: 14px;
-                                        width: parent.width - 36px;
-                                        count: 12;
-                                    }
-                                    if !root.scanning && root.rows.length == 0: VerticalLayout {
-                                        alignment: center;
-                                        spacing: 6px;
-                                        Text {
-                                            text: "Nothing scanned yet";
-                                            horizontal-alignment: center;
-                                            font-size: Theme.font-title;
-                                            font-weight: 600;
-                                            color: Theme.text;
-                                        }
-                                        Text {
-                                            text: "Pick All drives, a drive or a folder above and press Scan.";
-                                            horizontal-alignment: center;
-                                            color: Theme.text-muted;
-                                        }
-                                    }
-                                }
-                                if root.selection-what != "": Rectangle {
-                                    Rectangle { x: 6px; width: parent.width - 12px; y: 0; height: 1px; background: Theme.line; }
-                                    VerticalLayout {
-                                        padding-left: 12px;
-                                        padding-right: 12px;
-                                        padding-top: 8px;
-                                        padding-bottom: 2px;
-                                        spacing: 4px;
-                                        HorizontalLayout {
-                                            spacing: 8px;
-                                            if root.selection-tag != "": VerticalLayout {
-                                                alignment: start;
-                                                Tag {
-                                                    text: root.selection-tag;
-                                                    kind: root.selection-tag-kind == 1 ? 3 : root.selection-tag-kind == 2 ? 0 : root.selection-tag-kind == 4 ? 1 : 2;
-                                                }
-                                            }
-                                            Text {
-                                                horizontal-stretch: 1;
-                                                text: root.selection-what;
-                                                wrap: word-wrap;
-                                                vertical-alignment: center;
-                                                color: root.selection-tag-kind == 1 ? Theme.danger : Theme.text-soft;
-                                            }
-                                        }
-                                        if root.selection-breaks != "": Text {
-                                            text: root.selection-breaks;
-                                            wrap: word-wrap;
-                                            color: Theme.text-muted;
-                                            font-size: Theme.font-small + 1px;
-                                        }
-                                    }
-                                }
-                                if root.selection-text != "": Rectangle {
-                                    height: 46px;
-                                    Rectangle { x: 6px; width: parent.width - 12px; y: 0; height: 1px; background: Theme.line; }
-                                    HorizontalLayout {
-                                        padding-left: 12px;
-                                        padding-right: 6px;
-                                        padding-top: 8px;
-                                        padding-bottom: 2px;
-                                        spacing: 8px;
-                                        Text {
-                                            horizontal-stretch: 1;
-                                            text: root.selection-text;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                            color: Theme.text-muted;
-                                        }
-                                        ThemedButton {
-                                            width: self.min-width;
-                                            height: 32px;
-                                            text: "Open in Explorer";
-                                            clicked => { root.selection-open(); }
-                                        }
-                                        ThemedButton {
-                                            width: self.min-width;
-                                            height: 32px;
-                                            text: "Copy path";
-                                            clicked => { root.selection-copy(); }
-                                        }
-                                        if root.selection-fix-text != "": ThemedButton {
-                                            width: self.min-width;
-                                            height: 32px;
-                                            text: root.selection-fix-text;
-                                            clicked => { root.selection-fix(); }
-                                        }
-                                        if root.selection-can-uninstall: ThemedButton {
-                                            width: self.min-width;
-                                            height: 32px;
-                                            text: "Uninstall…";
-                                            accessible-name: "Run the selected program's own uninstaller";
-                                            enabled: !TempFilesState.busy;
-                                            clicked => { root.selection-uninstall(); }
-                                        }
-                                        if !root.selection-is-root: ThemedButton {
-                                            width: self.min-width;
-                                            height: 32px;
-                                            danger: true;
-                                            text: Prefs.confirm-before-delete ? "Recycle Bin…" : "Recycle Bin";
-                                            accessible-name: "Move the selected item to the Recycle Bin";
-                                            enabled: !root.scanning && !TempFilesState.busy;
-                                            clicked => { root.selection-recycle(); }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        SplitHandle {
-                            vertical: true;
-                            x: body.tree-w;
-                            y: 0;
-                            width: body.gap;
-                            height: body.top-h;
-                            moved-by(d) => { Prefs.split-tree = clamp((body.tree-w + d) / max(1px, body.width - body.gap), 0.3, 0.85); }
-                            ended => { Prefs.changed(); }
-                            reset => { Prefs.split-tree = 0.66; Prefs.changed(); }
-                        }
-
-                        // By kind (or top extensions)
-                        Card {
-                            x: body.tree-w + body.gap;
-                            y: 0;
-                            width: body.side-w;
-                            height: body.kind-h;
-                            clip: true;
-                            VerticalLayout {
-                                padding: 14px;
-                                padding-top: 12px;
-                                padding-bottom: 8px;
-                                spacing: 6px;
-                                HorizontalLayout {
-                                    height: 28px;
-                                    CardTitle { title: root.side-tab == 0 ? "By kind" : "Top extensions"; }
-                                    VerticalLayout {
-                                        alignment: center;
-                                        Pills {
-                                            options: ["Kinds", "Extensions"];
-                                            selected: root.side-tab;
-                                            label: "Show";
-                                            seg-width: 84px;
-                                            height: 28px;
-                                            chosen(i) => { root.side-tab = i; }
-                                        }
-                                    }
-                                }
-                                if root.scanning && root.kinds.length == 0: VerticalLayout {
-                                    spacing: 14px;
-                                    padding-top: 8px;
-                                    for i in 6: Shimmer { height: 10px; radius: 5px; }
-                                }
-                                ListView {
-                                    vertical-stretch: 1;
-                                    for k in (root.side-tab == 0 ? root.kinds : root.types): KindRowView { item: k; mono: root.side-tab == 1; }
-                                }
-                            }
-                        }
-
-                        SplitHandle {
-                            vertical: false;
-                            x: body.tree-w + body.gap;
-                            y: body.kind-h;
-                            width: body.side-w;
-                            height: body.gap;
-                            moved-by(d) => { Prefs.split-side = clamp((body.kind-h + d) / max(1px, body.top-h - body.gap), 0.15, 0.85); }
-                            ended => { Prefs.changed(); }
-                            reset => { Prefs.split-side = 0.5; Prefs.changed(); }
-                        }
-
-                        // Biggest files
-                        Card {
-                            x: body.tree-w + body.gap;
-                            y: body.kind-h + body.gap;
-                            width: body.side-w;
-                            height: body.top-h - body.kind-h - body.gap;
-                            clip: true;
-                            VerticalLayout {
-                                padding: 14px;
-                                padding-top: 12px;
-                                padding-bottom: 8px;
-                                spacing: 4px;
-                                HorizontalLayout {
-                                    height: 28px;
-                                    CardTitle { title: "Biggest files"; note: root.biggest.length > 0 ? "click for more" : ""; }
-                                }
-                                if root.scanning && root.biggest.length == 0: VerticalLayout {
-                                    spacing: 16px;
-                                    padding-top: 8px;
-                                    for i in 5: Shimmer { height: 12px; radius: 6px; }
-                                }
-                                big-list := ListView {
-                                    vertical-stretch: 1;
-                                    for f[i] in root.biggest: FileItemView {
-                                        item: f;
-                                        list: 1;
-                                        index: i;
-                                        focus-list => { big-keys.focus(); }
-                                    }
-                                }
-                            }
-                            big-keys := ListKeys {
-                                enabled: !root.new-ui;
-                                list: 1;
-                                view-height: big-list.visible-height;
-                                row-height: Metrics.file-row-height;
-                            }
-                            ListScroll {
-                                on: !root.new-ui;
-                                list: 1;
-                                row-height: Metrics.file-row-height;
-                                rows-y: big-list.absolute-position.y + big-list.content-y;
-                                view-y: big-list.absolute-position.y;
-                                view-height: big-list.visible-height;
-                                content-height: big-list.content-height;
-                                content-y <=> big-list.content-y;
-                            }
-                        }
-
-                        SplitHandle {
-                            vertical: false;
-                            x: 0;
-                            y: body.top-h;
-                            width: body.width;
-                            height: body.gap;
-                            moved-by(d) => { Prefs.split-top = clamp((body.top-h + d) / max(1px, body.height - body.gap), 0.3, 0.92); }
-                            ended => { root.treemap-resized(); Prefs.changed(); }
-                            reset => { Prefs.split-top = 0.8; Prefs.changed(); }
-                        }
-
-                        // Treemap
-                        Card {
-                            x: 0;
-                            y: body.top-h + body.gap;
-                            width: body.width;
-                            height: body.height - body.top-h - body.gap;
-                            clip: true;
-                            VerticalLayout {
-                                padding: 12px;
-                                padding-top: 10px;
-                                spacing: 8px;
-                                HorizontalLayout {
-                                    spacing: 12px;
-                                    height: 28px;
-                                    up-btn := Rectangle {
-                                        width: up-row.preferred-width + 20px;
-                                        border-radius: 8px;
-                                        border-width: 1px;
-                                        border-color: Theme.control-border;
-                                        background: up-ta.has-hover && root.can-go-up ? Theme.hover : Theme.control;
-                                        opacity: root.can-go-up ? 1 : 0.55;
-                                        accessible-role: button;
-                                        accessible-label: "Up one folder";
-                                        accessible-enabled: root.can-go-up;
-                                        accessible-action-default => { root.go-up(); }
-                                        up-ta := TouchArea {
-                                            enabled: root.can-go-up;
-                                            mouse-cursor: self.enabled ? pointer : default;
-                                            clicked => { root.go-up(); }
-                                        }
-                                        up-row := HorizontalLayout {
-                                            alignment: center;
-                                            spacing: 6px;
-                                            VerticalLayout {
-                                                alignment: center;
-                                                Glyph { width: 13px; height: 13px; commands: "M12 19 L12 5 M6 11 L12 5 L18 11"; tone: Theme.text-muted; }
-                                            }
-                                            Text { text: "Up"; color: Theme.text-muted; vertical-alignment: center; font-size: Theme.font-body - 1px; }
-                                        }
-                                    }
-                                    Text {
-                                        horizontal-stretch: 1;
-                                        text: root.focus-path;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                        font-weight: 600;
-                                        color: Theme.text;
-                                    }
-                                    Text {
-                                        text: "Click a block to zoom in · drag the handles to resize";
-                                        vertical-alignment: center;
-                                        color: Theme.text-muted;
-                                        font-size: Theme.font-small;
-                                    }
-                                }
-                                tm-area := Rectangle {
-                                    vertical-stretch: 1;
-                                    background: Theme.canvas;
-                                    border-radius: 8px;
-                                    clip: true;
-                                    changed width => { if (!root.new-ui) { root.treemap-resized(); } }
-                                    changed height => { if (!root.new-ui) { root.treemap-resized(); } }
-                                    // Zoom IN: static previous snapshot underneath, new snapshot expanding on top (both opaque — no full-panel alpha blend).
-                                    if root.zoom-t < 1 && !root.zoom-out: Image {
-                                        x: 0px;
-                                        y: 0px;
-                                        width: parent.width;
-                                        height: parent.height;
-                                        source: root.treemap-prev;
-                                        image-fit: fill;
-                                    }
-                                    Image {
-                                        x: root.zoom-out ? 0px : parent.width * root.zoom-from.l * (1 - root.zoom-t);
-                                        y: root.zoom-out ? 0px : parent.height * root.zoom-from.t * (1 - root.zoom-t);
-                                        width: root.zoom-out ? parent.width : parent.width * (root.zoom-from.w + (1 - root.zoom-from.w) * root.zoom-t);
-                                        height: root.zoom-out ? parent.height : parent.height * (root.zoom-from.h + (1 - root.zoom-from.h) * root.zoom-t);
-                                        source: root.treemap-image;
-                                        image-fit: fill;
-                                    }
-                                    // Zoom OUT: static new snapshot underneath, previous snapshot shrinking down into its block on top.
-                                    if root.zoom-t < 1 && root.zoom-out: Image {
-                                        x: parent.width * root.zoom-from.l * root.zoom-t;
-                                        y: parent.height * root.zoom-from.t * root.zoom-t;
-                                        width: parent.width * (1 - (1 - root.zoom-from.w) * root.zoom-t);
-                                        height: parent.height * (1 - (1 - root.zoom-from.h) * root.zoom-t);
-                                        source: root.treemap-prev;
-                                        image-fit: fill;
-                                    }
-                                    // Names on the first-level folder frames.
-                                    labels := Rectangle {
-                                        visible: root.zoom-t >= 1;
-                                        for lb in root.treemap-labels: Text {
-                                            x: parent.width * lb.l + 7px;
-                                            y: parent.height * lb.t + 1px;
-                                            width: max(0px, parent.width * lb.w - 14px);
-                                            height: Metrics.frame-header;
-                                            text: lb.text;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                            font-size: Theme.font-small - 1px;
-                                            font-weight: 600;
-                                            color: #f2f3f7;
-                                        }
-                                    }
-                                    if root.has-hover-block && root.zoom-t >= 1: Rectangle {
-                                        x: parent.width * root.hover-block.l;
-                                        y: parent.height * root.hover-block.t;
-                                        width: parent.width * root.hover-block.w;
-                                        height: parent.height * root.hover-block.h;
-                                        border-width: 2px;
-                                        border-radius: 3px;
-                                        border-color: #ffffffd0;
-                                        background: #ffffff1c;
-                                        animate x, y, width, height { duration: Theme.anim-fast; easing: ease-out; }
-                                    }
-                                    if root.scanning && root.rows.length == 0: Rectangle {
-                                        Shimmer {
-                                            x: 0;
-                                            y: 0;
-                                            width: parent.width * 0.55 - 3px;
-                                            height: parent.height;
-                                            radius: 6px;
-                                        }
-                                        Shimmer {
-                                            x: parent.width * 0.55;
-                                            y: 0;
-                                            width: parent.width * 0.45;
-                                            height: parent.height * 0.6 - 3px;
-                                            radius: 6px;
-                                        }
-                                        Shimmer {
-                                            x: parent.width * 0.55;
-                                            y: parent.height * 0.6;
-                                            width: parent.width * 0.45;
-                                            height: parent.height * 0.4;
-                                            radius: 6px;
-                                        }
-                                    }
-                                    tm-touch := TouchArea {
-                                        mouse-cursor: pointer;
-                                        pointer-event(ev) => {
-                                            if (ev.kind == PointerEventKind.move) {
-                                                root.treemap-hover(self.mouse-x / 1px, self.mouse-y / 1px);
-                                            }
-                                        }
-                                        changed has-hover => {
-                                            if (!self.has-hover) { root.treemap-left(); }
-                                        }
-                                        clicked => {
-                                            root.treemap-clicked(self.mouse-x / 1px, self.mouse-y / 1px);
-                                        }
-                                    }
-                                    if tm-touch.has-hover && root.hover-name != "" && root.zoom-t >= 1: Rectangle {
-                                        x: min(tm-touch.mouse-x + 14px, parent.width - self.width - 4px);
-                                        y: tm-touch.mouse-y + 18px + self.height > parent.height ? max(4px, tm-touch.mouse-y - self.height - 8px) : tm-touch.mouse-y + 18px;
-                                        width: min(max(tip-name.preferred-width, tip-meta.preferred-width) + 40px, 360px, parent.width - 8px);
-                                        height: tip.preferred-height;
-                                        background: Theme.c.panel.with-alpha(0.97);
-                                        border-radius: 10px;
-                                        border-width: 1px;
-                                        border-color: Theme.popover-border;
-                                        tip := HorizontalLayout {
-                                            padding: 10px;
-                                            padding-left: 12px;
-                                            spacing: 9px;
-                                            VerticalLayout {
-                                                alignment: start;
-                                                padding-top: 4px;
-                                                Rectangle { width: 9px; height: 9px; border-radius: 2.5px; background: root.hover-swatch; }
-                                            }
-                                            VerticalLayout {
-                                                spacing: 2px;
-                                                tip-name := Text {
-                                                    text: root.hover-name;
-                                                    color: Theme.text;
-                                                    font-weight: 600;
-                                                    font-size: Theme.font-body - 1px;
-                                                    overflow: elide;
-                                                }
-                                                tip-meta := Text {
-                                                    text: root.hover-size + " · " + root.hover-kind;
-                                                    color: Theme.text-muted;
-                                                    font-size: Theme.font-small;
-                                                    overflow: elide;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // ---------------- a delete or a compression that takes a while
-                    if TempFilesState.op-visible && TempFilesState.op-lasting: OpStrip { }
-
-                    // ---------------- status line
-                    HorizontalLayout {
-                        height: 22px;
-                        spacing: 12px;
-                        if root.scanning: VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 8px;
-                                height: 8px;
-                                border-radius: 4px;
-                                background: Theme.accent;
-                                opacity: Theme.animate ? 0.45 + 0.55 * abs(sin(animation-tick() / 900ms * 180deg)) : 1;
-                            }
-                        }
-                        Text {
-                            horizontal-stretch: 1;
-                            text: root.status;
-                            overflow: elide;
-                            vertical-alignment: center;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-small;
-                        }
-                        Text {
-                            text: root.treemap-info;
-                            vertical-alignment: center;
-                            color: Theme.text-muted;
-                            font-size: Theme.font-small;
-                        }
-                    }
-                }
-            }
             if PreviewState.open: PreviewOverlay {
                 width: parent.width;
                 height: parent.height;
@@ -2439,7 +1350,7 @@ export component AppWindow inherits Window {
                 height: parent.height;
             }
         }
-        if root.new-ui: StatusLine {
+        StatusLine {
             text: root.status;
             drive: root.page == 0 ? root.volume-text : "";
             busy: root.scanning;
