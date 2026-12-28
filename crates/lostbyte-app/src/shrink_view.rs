@@ -1253,6 +1253,10 @@ fn resume_saved() {
 
 fn after_launch(started: Option<bool>) {
     with_ui(|ui| {
+        // Clean up's question is answered; what refused to start says why in it.
+        if started.is_some() {
+            ui.global::<ShrinkState>().set_ask(false);
+        }
         refresh(&ui);
         if started == Some(true) {
             crate::history_view::refresh(&ui);

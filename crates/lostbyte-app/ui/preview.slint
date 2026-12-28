@@ -121,6 +121,8 @@ export component PreviewOverlay inherits Rectangle {
         clicked => { PreviewState.close(); }
     }
     keys := FocusScope {
+        // A click next to the card closes; it must not only move the keyboard here.
+        focus-on-click: false;
         key-pressed(e) => {
             // The delete question is about the file on show: nothing may change it meanwhile.
             if (root.asking) { return reject; }

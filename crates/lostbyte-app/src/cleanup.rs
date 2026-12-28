@@ -208,7 +208,8 @@ fn explore(ui: &AppWindow, id: Option<NodeId>) {
 fn act(ui: &AppWindow) {
     match ui.global::<CleanState>().get_slab() {
         SHRINK if sheet(SHRINK).run => ui.set_page(1),
-        SHRINK => ui.global::<ShrinkState>().invoke_start(),
+        // Asks how first; its own button starts.
+        SHRINK => ui.global::<ShrinkState>().set_ask(true),
         BUILDS => temp_files_view::request_clean(temp_files_view::Scope::Builds),
         TEMP => temp_files_view::request_clean(temp_files_view::Scope::Temp),
         BIN => temp_files_view::request_empty_bin(),
@@ -376,7 +377,7 @@ fn button(slab: i32, n: usize, gives: u64, run: bool) -> String {
         BIN => "Empty Recycle Bin…".into(),
         GAMES => String::new(),
         _ if n == 0 => "Nothing ticked".into(),
-        SHRINK => format!("Shrink {}, get {size}", things(n, "item", "items")),
+        SHRINK => format!("Shrink {}, get {size}…", things(n, "item", "items")),
         BUILDS => format!("Delete {}, get {size}…", things(n, "build folder", "build folders")),
         OLD => format!("Move {} to the Recycle Bin…", things(n, "file", "files")),
         _ => format!("Clean {}, get {size}…", things(n, "place", "places")),
@@ -517,7 +518,7 @@ mod tests {
 
     #[test]
     fn the_button_says_what_it_does() {
-        assert_eq!(button(SHRINK, 1, 2048, false), "Shrink 1 item, get 2.0 KB");
+        assert_eq!(button(SHRINK, 1, 2048, false), "Shrink 1 item, get 2.0 KB…");
         assert_eq!(button(BUILDS, 2, 2048, false), "Delete 2 build folders, get 2.0 KB…");
         assert_eq!(button(TEMP, 0, 0, false), "Nothing ticked");
         assert_eq!(button(SHRINK, 0, 0, true), "Open the shrink run");

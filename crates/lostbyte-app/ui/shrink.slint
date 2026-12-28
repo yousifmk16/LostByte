@@ -267,6 +267,8 @@ export global ShrinkState {
     callback expand-toggled(int);
     callback file-toggled(int);
     callback more-files-clicked();
+    // Clean up asks how to shrink before it starts.
+    in-out property <bool> ask;
     callback start();
     callback pause();
     callback cpu-edited(int);
@@ -1044,6 +1046,179 @@ component Switch inherits HorizontalLayout {
     }
 }
 
+// How to shrink: the same settings on the Shrink page and in the question before a run.
+component ShrinkOptions inherits VerticalLayout {
+    // Something about videos is of use.
+    in property <bool> video: true;
+    // Which folders to leave out changes what is on the list, not how it is shrunk.
+    in property <bool> folders: true;
+    spacing: 16px;
+
+    if Prefs.shrink-expert && root.video: VerticalLayout {
+        spacing: 12px;
+
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                Text { text: "Quality (CRF) · lower = sharper"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
+                Text { text: "CRF " + ShrinkState.expert-crf; font-size: Theme.font-small + 1px; font-weight: 700; color: Theme.text; }
+            }
+            Slider {
+                minimum: 18;
+                maximum: 40;
+                step: 1;
+                enabled: !ShrinkState.options-locked;
+                accessible-name: "Expert video quality CRF";
+                value: ShrinkState.expert-crf;
+                edited(v) => { ShrinkState.expert-crf-edited(round(v)); }
+            }
+            HorizontalLayout {
+                Text { text: "18 (Near lossless)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; horizontal-stretch: 1; }
+                Text { text: "40 (Tiny)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                Text { text: "Encoding speed preset"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
+                Text { text: "Preset " + ShrinkState.expert-speed + " / 10"; font-size: Theme.font-small + 1px; font-weight: 700; color: Theme.text; }
+            }
+            Slider {
+                minimum: 1;
+                maximum: 10;
+                step: 1;
+                enabled: !ShrinkState.options-locked;
+                accessible-name: "Expert encoding speed preset";
+                value: ShrinkState.expert-speed;
+                edited(v) => { ShrinkState.expert-speed-edited(round(v)); }
+            }
+            HorizontalLayout {
+                Text { text: "1 (Slowest)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; horizontal-stretch: 1; }
+                Text { text: "10 (Fastest)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; }
+            }
+        }
+
+        VerticalLayout {
+            spacing: 6px;
+            Text { text: "Audio bitrate (Opus / AAC)"; font-size: Theme.font-small + 1px; color: Theme.text; }
+            Pills {
+                stretch: true;
+                options: ShrinkState.audio-choices;
+                selected: ShrinkState.expert-audio;
+                label: "Audio bitrate";
+                seg-width: 72px;
+                enabled: !ShrinkState.options-locked;
+                chosen(i) => { ShrinkState.expert-audio-chosen(i); }
+            }
+        }
+
+        Divider { }
+    }
+
+    if !Prefs.shrink-expert && root.video: Choice {
+        title: "Video quality";
+        options: ["Near lossless", "Smaller"];
+        selected: ShrinkState.video-quality;
+        enabled: !ShrinkState.options-locked;
+        chosen(i) => { ShrinkState.option-chosen(2, i); }
+    }
+
+    if root.video: Switch {
+        title: "Lower high frame rates";
+        note: "60 fps becomes 30: smaller, but motion is less smooth";
+        checked: ShrinkState.lower-fps;
+        toggled => { ShrinkState.lower-fps-toggled(); }
+    }
+
+    VerticalLayout {
+        spacing: 6px;
+        Text { text: "Minimum saving"; font-size: Theme.font-small; color: Theme.text; }
+        Pills {
+            stretch: true;
+            options: ShrinkState.min-saving-choices;
+            selected: ShrinkState.min-saving-index;
+            label: "Minimum saving";
+            seg-width: 52px;
+            enabled: !ShrinkState.options-locked;
+            chosen(i) => { ShrinkState.option-chosen(0, i); }
+        }
+        Text {
+            text: "Applies to lossy videos & photos · lossless always kept";
+            font-size: Theme.font-small - 1px;
+            color: Theme.text-muted;
+            wrap: word-wrap;
+        }
+    }
+
+    if root.video: VerticalLayout {
+        spacing: 6px;
+        Text { text: "Video quality check (VMAF)"; font-size: Theme.font-small; color: Theme.text; }
+        Pills {
+            stretch: true;
+            options: ShrinkState.vmaf-choices;
+            selected: ShrinkState.vmaf-index;
+            label: "Video quality check";
+            seg-width: 60px;
+            enabled: !ShrinkState.options-locked;
+            chosen(i) => { ShrinkState.option-chosen(1, i); }
+        }
+    }
+
+    VerticalLayout {
+        spacing: 4px;
+        HorizontalLayout {
+            Text { text: "CPU limit"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
+            Text {
+                text: Prefs.cpu-percent >= 100 ? "No limit" : Prefs.cpu-percent + "%";
+                font-size: Theme.font-small + 1px;
+                font-weight: 700;
+                color: Theme.text;
+            }
+        }
+        Slider {
+            minimum: 1;
+            maximum: 100;
+            step: 5;
+            accessible-name: "CPU limit for shrinking, percent";
+            value: Prefs.cpu-percent;
+            edited(v) => {
+                Prefs.cpu-percent = clamp(round(v), 1, 100);
+                Prefs.changed();
+            }
+        }
+    }
+
+    Switch {
+        title: "Tight-disk mode";
+        note: "Skip Recycle Bin for lossless originals";
+        checked: ShrinkState.tight-disk;
+        toggled => { ShrinkState.tight-toggled(); }
+    }
+
+    if root.folders: VerticalLayout {
+        spacing: 6px;
+        Text { text: "Excluded folders"; font-size: Theme.font-small + 1px; color: Theme.text; }
+        HorizontalLayout {
+            spacing: 8px;
+            ex := LineEdit {
+                horizontal-stretch: 1;
+                text: ShrinkState.exclude-text;
+                placeholder-text: "D:\\Work; C:\\Raw";
+                enabled: !ShrinkState.options-locked;
+                accepted(t) => { ShrinkState.exclude-edited(t); }
+            }
+            ThemedButton {
+                text: "Apply";
+                width: self.min-width;
+                horizontal-stretch: 0;
+                enabled: !ShrinkState.options-locked;
+                clicked => { ShrinkState.exclude-edited(ex.text); }
+            }
+        }
+    }
+}
+
 // Bottom-right card: Options + optional Expert Mode tuning section.
 component RightOptionsCard inherits Card {
     clip: true;
@@ -1067,169 +1242,148 @@ component RightOptionsCard inherits Card {
             }
         }
 
-        if Prefs.shrink-expert: VerticalLayout {
-            spacing: 12px;
+        ShrinkOptions { }
+    }
+}
 
-            VerticalLayout {
+// Asked before a run is started from Clean up: how to shrink, already filled in.
+export component ShrinkAsk inherits Rectangle {
+    // Open "All options", the Shrink page.
+    callback more();
+    property <bool> video: ShrinkState.video-available && ShrinkState.video-checked;
+    // From 0 to 1. Set, not bound: a binding first read after `init` would start at its end.
+    property <float> here: 0;
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    // Dim at once: fading the whole window would cost a full picture every time.
+    background: Theme.c.canvas.with-alpha(0.72);
+    TouchArea {
+        clicked => { ShrinkState.ask = false; }
+        scroll-event(e) => { accept }
+    }
+    keys := FocusScope {
+        // A click next to the card closes; it must not only move the keyboard here.
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { ShrinkState.ask = false; return accept; }
+            reject
+        }
+        card := Rectangle {
+            width: min(root.video ? 760px : 560px, root.width - 48px);
+            height: min(root.height - 32px, head.preferred-height + lines.preferred-height + foot.preferred-height);
+            x: (root.width - self.width) / 2;
+            // It only moves: fading something this large would take too long for every picture.
+            y: (root.height - self.height) / 2 + (1 - root.here) * 24px;
+            background: Theme.c.panel;
+            border-radius: Theme.radius-card + 2px;
+            border-width: 1px;
+            border-color: Theme.popover-border;
+            clip: true;
+            accessible-role: groupbox;
+            accessible-label: "How to shrink";
+            // Clicks on the card stay on the card.
+            TouchArea {
+                scroll-event(e) => { accept }
+            }
+            head := VerticalLayout {
+                y: 0px;
+                width: parent.width;
+                height: self.preferred-height;
+                padding: 24px;
+                padding-bottom: 14px;
                 spacing: 4px;
                 HorizontalLayout {
-                    Text { text: "Quality (CRF) · lower = sharper"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
-                    Text { text: "CRF " + ShrinkState.expert-crf; font-size: Theme.font-small + 1px; font-weight: 700; color: Theme.text; }
+                    spacing: 12px;
+                    Text { horizontal-stretch: 1; text: "How to shrink"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                    if ShrinkState.can-start: Text { text: "Takes " + ShrinkState.est-time; color: Theme.text-muted; vertical-alignment: center; }
                 }
-                Slider {
-                    minimum: 18;
-                    maximum: 40;
-                    step: 1;
-                    enabled: !ShrinkState.options-locked;
-                    accessible-name: "Expert video quality CRF";
-                    value: ShrinkState.expert-crf;
-                    edited(v) => { ShrinkState.expert-crf-edited(round(v)); }
-                }
-                HorizontalLayout {
-                    Text { text: "18 (Near lossless)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; horizontal-stretch: 1; }
-                    Text { text: "40 (Tiny)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; }
-                }
-            }
-
-            VerticalLayout {
-                spacing: 4px;
-                HorizontalLayout {
-                    Text { text: "Encoding speed preset"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
-                    Text { text: "Preset " + ShrinkState.expert-speed + " / 10"; font-size: Theme.font-small + 1px; font-weight: 700; color: Theme.text; }
-                }
-                Slider {
-                    minimum: 1;
-                    maximum: 10;
-                    step: 1;
-                    enabled: !ShrinkState.options-locked;
-                    accessible-name: "Expert encoding speed preset";
-                    value: ShrinkState.expert-speed;
-                    edited(v) => { ShrinkState.expert-speed-edited(round(v)); }
-                }
-                HorizontalLayout {
-                    Text { text: "1 (Slowest)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; horizontal-stretch: 1; }
-                    Text { text: "10 (Fastest)"; font-size: Theme.font-small - 1px; color: Theme.text-faint; }
-                }
-            }
-
-            VerticalLayout {
-                spacing: 6px;
-                Text { text: "Audio bitrate (Opus / AAC)"; font-size: Theme.font-small + 1px; color: Theme.text; }
-                Pills {
-                    stretch: true;
-                    options: ShrinkState.audio-choices;
-                    selected: ShrinkState.expert-audio;
-                    label: "Audio bitrate";
-                    seg-width: 72px;
-                    enabled: !ShrinkState.options-locked;
-                    chosen(i) => { ShrinkState.expert-audio-chosen(i); }
-                }
-            }
-
-            Divider { }
-        }
-
-        if !Prefs.shrink-expert: Choice {
-            title: "Video quality";
-            options: ["Near lossless", "Smaller"];
-            selected: ShrinkState.video-quality;
-            enabled: !ShrinkState.options-locked;
-            chosen(i) => { ShrinkState.option-chosen(2, i); }
-        }
-
-        Switch {
-            title: "Lower high frame rates";
-            note: "60 fps becomes 30: smaller, but motion is less smooth";
-            checked: ShrinkState.lower-fps;
-            toggled => { ShrinkState.lower-fps-toggled(); }
-        }
-
-        VerticalLayout {
-            spacing: 6px;
-            Text { text: "Minimum saving"; font-size: Theme.font-small; color: Theme.text; }
-            Pills {
-                stretch: true;
-                options: ShrinkState.min-saving-choices;
-                selected: ShrinkState.min-saving-index;
-                label: "Minimum saving";
-                seg-width: 52px;
-                enabled: !ShrinkState.options-locked;
-                chosen(i) => { ShrinkState.option-chosen(0, i); }
-            }
-            Text {
-                text: "Applies to lossy videos & photos · lossless always kept";
-                font-size: Theme.font-small - 1px;
-                color: Theme.text-muted;
-                wrap: word-wrap;
-            }
-        }
-
-        VerticalLayout {
-            spacing: 6px;
-            Text { text: "Video quality check (VMAF)"; font-size: Theme.font-small; color: Theme.text; }
-            Pills {
-                stretch: true;
-                options: ShrinkState.vmaf-choices;
-                selected: ShrinkState.vmaf-index;
-                label: "Video quality check";
-                seg-width: 60px;
-                enabled: !ShrinkState.options-locked;
-                chosen(i) => { ShrinkState.option-chosen(1, i); }
-            }
-        }
-
-        VerticalLayout {
-            spacing: 4px;
-            HorizontalLayout {
-                Text { text: "CPU limit"; font-size: Theme.font-small + 1px; color: Theme.text; horizontal-stretch: 1; }
                 Text {
-                    text: Prefs.cpu-percent >= 100 ? "No limit" : Prefs.cpu-percent + "%";
-                    font-size: Theme.font-small + 1px;
-                    font-weight: 700;
-                    color: Theme.text;
+                    text: "Everything is already chosen for you. Press Shrink, or change it first.";
+                    color: Theme.text-soft;
+                    wrap: word-wrap;
                 }
             }
-            Slider {
-                minimum: 1;
-                maximum: 100;
-                step: 5;
-                accessible-name: "CPU limit for shrinking, percent";
-                value: Prefs.cpu-percent;
-                edited(v) => {
-                    Prefs.cpu-percent = clamp(round(v), 1, 100);
-                    Prefs.changed();
+            ScrollView {
+                y: head.height;
+                width: parent.width;
+                height: max(0px, parent.height - head.height - foot.height);
+                content-width: self.visible-width;
+                content-height: lines.preferred-height;
+                lines := VerticalLayout {
+                    width: parent.visible-width;
+                    height: self.preferred-height;
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    padding-bottom: 14px;
+                    spacing: 16px;
+                    if root.video: VerticalLayout {
+                        spacing: 8px;
+                        Text { text: "Videos"; font-weight: 600; color: Theme.text; }
+                        HorizontalLayout {
+                            spacing: 10px;
+                            for codec in ShrinkState.video-cards: CodecOptionCard {
+                                // All three as wide.
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
+                                card: codec;
+                                group-live: true;
+                            }
+                        }
+                    }
+                    // A kind without files here takes no room.
+                    VerticalLayout {
+                        for g[i] in ShrinkState.media-groups: VerticalLayout {
+                            if g.available && g.checked && g.presets.length > 0: Choice {
+                                padding-bottom: 16px;
+                                title: g.title;
+                                note: g.save;
+                                options: g.presets;
+                                selected: g.preset-index;
+                                enabled: !ShrinkState.options-locked;
+                                chosen(p) => { ShrinkState.preset-chosen(i + 1, p); }
+                            }
+                        }
+                        Divider { }
+                    }
+                    ShrinkOptions { video: root.video; folders: false; }
+                }
+            }
+            foot := VerticalLayout {
+                y: parent.height - self.height;
+                width: parent.width;
+                height: self.preferred-height;
+                Rectangle { height: 1px; background: Theme.line; }
+                VerticalLayout {
+                    padding: 24px;
+                    padding-top: 14px;
+                    padding-bottom: 18px;
+                    spacing: 12px;
+                    if ShrinkState.start-error != "": Text {
+                        text: ShrinkState.start-error;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 10px;
+                        VerticalLayout {
+                            alignment: center;
+                            LinkButton { text: "All options"; clicked => { ShrinkState.ask = false; root.more(); } }
+                        }
+                        Rectangle { horizontal-stretch: 1; min-width: 0px; }
+                        ThemedButton { text: "Cancel"; clicked => { ShrinkState.ask = false; } }
+                        go := ThemedButton {
+                            text: ShrinkState.start-text;
+                            primary: true;
+                            enabled: ShrinkState.can-start;
+                            clicked => { ShrinkState.start(); }
+                        }
+                    }
                 }
             }
         }
-
-        Switch {
-            title: "Tight-disk mode";
-            note: "Skip Recycle Bin for lossless originals";
-            checked: ShrinkState.tight-disk;
-            toggled => { ShrinkState.tight-toggled(); }
-        }
-
-        VerticalLayout {
-            spacing: 6px;
-            Text { text: "Excluded folders"; font-size: Theme.font-small + 1px; color: Theme.text; }
-            HorizontalLayout {
-                spacing: 8px;
-                ex := LineEdit {
-                    horizontal-stretch: 1;
-                    text: ShrinkState.exclude-text;
-                    placeholder-text: "D:\\Work; C:\\Raw";
-                    enabled: !ShrinkState.options-locked;
-                    accepted(t) => { ShrinkState.exclude-edited(t); }
-                }
-                ThemedButton {
-                    text: "Apply";
-                    width: self.min-width;
-                    horizontal-stretch: 0;
-                    enabled: !ShrinkState.options-locked;
-                    clicked => { ShrinkState.exclude-edited(ex.text); }
-                }
-            }
-        }
+    }
+    init => {
+        here = 1;
+        go.focus();
     }
 }
 
