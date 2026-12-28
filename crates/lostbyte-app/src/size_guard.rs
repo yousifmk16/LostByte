@@ -44,6 +44,10 @@ pub fn install(window: &slint::Window, mut on_drop: impl FnMut(DropEvent) + 'sta
             }
             EventResult::PreventDefault
         }
+        WindowEvent::RedrawRequested => {
+            crate::frames::drawn();
+            EventResult::Propagate
+        }
         WindowEvent::ThemeChanged(_) => {
             on_drop(DropEvent::ThemeChanged);
             EventResult::Propagate

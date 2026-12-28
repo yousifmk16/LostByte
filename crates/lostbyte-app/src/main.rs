@@ -17,6 +17,7 @@ mod choices;
 mod cleanup;
 mod gain;
 mod folder_picker;
+mod frames;
 mod history_view;
 mod lists;
 mod map;
@@ -50,9 +51,10 @@ use lostbyte_core::classify::Labels;
 use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};
 use lostbyte_core::treemap;
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::filetype::{Bucket, bucket_for_ext};
+use crate::map::motion::Way;
 use crate::rows::TreeModel;
 use crate::scan_task::{Derived, Outcome, Running};
 use crate::settings::{Mode, Settings};
@@ -76,7 +78,6 @@ struct App {
     inbox: Arc<Mutex<Option<Outcome>>>,
     show_hidden: bool,
     motion: f32,
-    zoom_timer: Rc<Timer>,
     /// Lets rows shown by opening a folder slide in a moment after they are added.
     fresh_timer: Timer,
     /// Debounces the search box.
@@ -128,7 +129,6 @@ impl App {
             inbox: Arc::new(Mutex::new(None)),
             show_hidden,
             motion,
-            zoom_timer: Rc::new(Timer::default()),
             fresh_timer: Timer::default(),
             search_timer: Timer::default(),
             found: Vec::new(),
@@ -872,7 +872,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         a.tree = None;
         a.kinds = Rc::default();
         a.labels = Arc::default();
-        a.map.forget();
+        map::view::clear(ui, &mut a.map);
         a.biggest.clear();
         a.biggest_visible.clear();
         a.biggest_all.clear();
@@ -893,7 +893,6 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     history_view::on_tree(ui, None);
     temp_files_view::on_tree(ui, None);
     analyze_actions::show_selection(ui, app);
-    ui.set_treemap_image(Image::default());
     ui.set_types(ModelRc::default());
     ui.set_kinds(ModelRc::default());
     ui.set_volume_text(SharedString::default());
@@ -1110,46 +1109,10 @@ fn frac_of(r: &treemap::Rect, w: f32, h: f32) -> Frac {
     }
 }
 
-fn start_zoom(ui: &AppWindow, app: &mut App, from: Frac, out: bool) {
-    let duration = 300.0 * app.motion;
-    if duration < 1.0 {
-        ui.set_treemap_prev(Image::default());
-        return;
-    }
-    ui.set_zoom_from(from);
-    ui.set_zoom_out(out);
-    ui.set_zoom_t(0.0);
-    ui.set_has_hover_block(false);
-    let started = Instant::now();
-    let w = ui.as_weak();
-    let timer = Rc::downgrade(&app.zoom_timer);
-    app.zoom_timer
-        .start(TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(ui) = w.upgrade() else { return };
-            let t = started.elapsed().as_secs_f32() * 1000.0 / duration;
-            if t >= 1.0 {
-                ui.set_zoom_t(1.0);
-                ui.set_treemap_prev(Image::default());
-                if let Some(t) = timer.upgrade() {
-                    t.stop();
-                }
-            } else {
-                ui.set_zoom_t(1.0 - (1.0 - t).powi(4));
-            }
-        });
-}
-
 fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     let mut a = app.borrow_mut();
-    if zoom == Zoom::None && a.zoom_timer.running() {
-        a.zoom_timer.stop();
-        ui.set_zoom_t(1.0);
-        ui.set_treemap_prev(Image::default());
-    }
     let Some(tree) = a.tree.clone() else {
-        a.map.forget();
-        ui.set_treemap_image(Image::default());
-        ui.set_treemap_prev(Image::default());
+        map::view::clear(ui, &mut a.map);
         return;
     };
     let scale = ui.window().scale_factor();
@@ -1166,29 +1129,19 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     let look = map::Look::with(&settings::current(), now_secs());
     let lit = map::Lit { lens: a.map.lens, parts: &parts, found: found.as_deref() };
     let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &look, vis, lit);
-    let image = map::paint(&drawn.blocks, &drawn.coats, w, h, scale, &look, 1.0);
+    let new = map::motion::shown(&drawn);
     ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));
     a.map.blocks = drawn.blocks;
-    a.map.coats = drawn.coats;
     a.last_render = Instant::now();
     a.last_treemap_size = (w, h);
-    if zoom != Zoom::None {
-        ui.set_treemap_prev(ui.get_treemap_image());
-    }
-    ui.set_treemap_image(Image::from_rgba8(image));
-    match zoom {
-        Zoom::None => {}
-        Zoom::In(from) => start_zoom(ui, &mut a, from, false),
-        Zoom::Out(child) => {
-            let to = map::moves::block_near(&tree, &a.map.blocks, child).map(|i| a.map.blocks[i].rect);
-            let to = to.map(|r| frac_of(&r, w as f32, h as f32));
-            match to {
-                Some(to) => start_zoom(ui, &mut a, to, true),
-                None => ui.set_treemap_prev(Image::default()),
-            }
-        }
-    }
+    let place = |f: Frac| treemap::Rect { x: f.l * w as f32, y: f.t * h as f32, w: f.w * w as f32, h: f.h * h as f32 };
+    let way = match zoom {
+        Zoom::None => Way::Glide,
+        Zoom::In(from) => Way::In(place(from)),
+        Zoom::Out(child) => map::moves::block_near(&tree, &a.map.blocks, child).map_or(Way::Glide, |i| Way::Out(a.map.blocks[i].rect)),
+    };
     a.scale = scale;
+    map::view::bring(ui, &mut a, new, (w, h), way, &look);
     drop(a);
     map::view::laid_out(ui, app);
 }
@@ -1426,7 +1379,7 @@ mod tests {
             let t = Instant::now();
             let lit = map::Lit { lens: Default::default(), parts: &parts, found: None };
             let d = map::draw(&tree, &kinds, focus_c, 1060, 640, 1.0, &look, vis, lit);
-            let _ = map::paint(&d.blocks, &d.coats, 1060, 640, 1.0, &look, 1.0);
+            let _ = map::paint(&map::motion::shown(&d), 1060, 640, 1.0, &look, false);
             (d.blocks, t.elapsed().as_secs_f64() * 1000.0)
         };
         let (blocks_off, treemap_hidden_off_ms) = draw(Some(&vis));
