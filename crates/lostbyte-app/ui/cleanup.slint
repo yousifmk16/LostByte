@@ -1,0 +1,683 @@
+// The Clean up mode: how much can come back, as a stack of four parts sized by amount, and the
+// things in the chosen part beside it, with ticks and one button.
+// Rust side: src/cleanup.rs. Yellow means space you can get back, and nothing else.
+
+import { ListView } from "std-widgets.slint";
+import { Theme, ThemedButton, FocusRing, ShareBar } from "theme.slint";
+import { Glyph, BarButton, GainPart, GainState } from "shell.slint";
+import { ListSel } from "lists.slint";
+import { TempFilesState } from "temp_files.slint";
+import { ShrinkState } from "shrink.slint";
+
+export struct CleanRow {
+    name: string,
+    place: string,
+    changed: string,
+    // Size now for shrinking, the number of files for the rest.
+    now: string,
+    after: string,
+    gives: string,
+    note: string,
+    warn: bool,
+    ticked: bool,
+    available: bool,
+    needs-admin: bool,
+    has-swatch: bool,
+    swatch: color,
+}
+
+// Free space of a drive now, and with the ticked things gone.
+export struct CleanDrive {
+    name: string,
+    now: string,
+    after: string,
+}
+
+export global CleanState {
+    // 0 shrink, 1 build folders, 2 temporary files, 3 Recycle Bin.
+    in-out property <int> slab;
+    in property <[CleanRow]> rows;
+    in property <[CleanDrive]> drives;
+    // 0 nothing ticked, 1 some, 2 all that LostByte suggests.
+    in property <int> all;
+    in property <string> note;
+    in property <string> more;
+    in property <bool> looking;
+    in property <string> act-text;
+    in property <bool> can-act;
+    callback slab-chosen(int);
+    callback toggled(int);
+    callback all-toggled();
+    // Preview a file, or show a folder in Explorer.
+    callback look(int);
+    callback act();
+}
+
+// The number the mode's own list has among the lists that can hold the keyboard.
+global CleanKeys {
+    out property <int> list: 10;
+}
+
+component Slab inherits Rectangle {
+    in property <string> title;
+    in property <string> note;
+    in property <GainPart> part;
+    // Nothing is known about this part before a scan.
+    in property <bool> unknown;
+    in property <int> index;
+    in property <length> room;
+    property <bool> on: CleanState.slab == root.index;
+    property <color> ink: !root.part.any ? Theme.text-soft : root.on ? Theme.on-free : Theme.text;
+    x: 0px;
+    // The chosen one reaches the sheet.
+    width: root.room - (root.on ? 0px : 14px);
+    border-top-left-radius: 8px;
+    border-bottom-left-radius: 8px;
+    border-top-right-radius: root.on ? 0px : 8px;
+    border-bottom-right-radius: root.on ? 0px : 8px;
+    border-width: root.part.any || root.on ? 0px : 1px;
+    border-color: Theme.line-strong;
+    background: !root.part.any ? (root.on ? Theme.card : ta.has-hover ? Theme.hover : transparent)
+        : root.on ? Theme.free
+        : ta.has-hover ? Theme.free-soft.mix(Theme.free, 0.6) : Theme.free-soft;
+    clip: true;
+    animate background { duration: Theme.anim-fast; }
+    animate height { duration: 500ms * Theme.motion; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    accessible-role: tab;
+    accessible-label: root.title + ", " + amount.text;
+    accessible-description: root.note;
+    accessible-item-selected: root.on;
+    accessible-action-default => { CleanState.slab-chosen(root.index); }
+    forward-focus: fs;
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { CleanState.slab-chosen(root.index); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { CleanState.slab-chosen(root.index); }
+    }
+    title-text := Text {
+        x: 16px;
+        y: 10px;
+        height: 28px;
+        width: max(0px, parent.width - amount.width - 44px);
+        text: root.title;
+        font-weight: 600;
+        color: root.ink;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    amount := Text {
+        x: parent.width - self.width - 16px;
+        y: 10px;
+        height: 28px;
+        text: root.unknown ? "Scan first" : root.part.size;
+        font-size: root.unknown ? Theme.font-body : root.height > 110px ? 30px : Theme.font-large;
+        font-weight: root.unknown ? 500 : 750;
+        color: root.ink;
+        vertical-alignment: center;
+    }
+    if root.height >= 68px: Text {
+        x: 16px;
+        y: 38px;
+        width: parent.width - 32px;
+        text: root.note;
+        font-size: Theme.font-small;
+        color: root.ink;
+        overflow: elide;
+    }
+    if fs.has-focus: Rectangle {
+        x: 3px;
+        y: 3px;
+        width: parent.width - 6px;
+        height: parent.height - 6px;
+        border-radius: 6px;
+        border-width: 2px;
+        border-color: root.part.any && root.on ? Theme.on-free : Theme.focus;
+    }
+}
+
+component Stack inherits Rectangle {
+    in property <bool> has-tree;
+    // Every part has room for its name and amount; the rest is shared by size.
+    property <length> least: 48px;
+    property <length> gap: 4px;
+    property <length> extra: max(0px, root.height - 4 * root.least - 3 * root.gap);
+    property <length> h0: root.least + root.extra * GainState.shrink.share;
+    property <length> h1: root.least + root.extra * GainState.builds.share;
+    property <length> h2: root.least + root.extra * GainState.temp.share;
+    property <length> h3: root.least + root.extra * GainState.bin.share;
+    accessible-role: tab-list;
+    accessible-label: "What you can get back";
+    Slab {
+        index: 0;
+        room: root.width;
+        y: 0px;
+        height: root.h0;
+        title: "Shrink media";
+        unknown: !root.has-tree;
+        note: "Files get smaller and stay where they are.";
+        part: GainState.shrink;
+    }
+    Slab {
+        index: 1;
+        room: root.width;
+        y: root.h0 + root.gap;
+        height: root.h1;
+        title: "Build folders";
+        unknown: !root.has-tree;
+        note: "Your build tools make them again.";
+        part: GainState.builds;
+    }
+    Slab {
+        index: 2;
+        room: root.width;
+        y: root.h0 + root.h1 + 2 * root.gap;
+        height: root.h2;
+        title: "Temporary files";
+        note: "Programs make them again.";
+        part: GainState.temp;
+    }
+    Slab {
+        index: 3;
+        room: root.width;
+        y: root.h0 + root.h1 + root.h2 + 3 * root.gap;
+        height: root.h3;
+        title: "Recycle Bin";
+        note: "Already deleted, but still taking up space.";
+        part: GainState.bin;
+    }
+}
+
+// The look of a tick box; the row around it does the work. `state`: 0 off, 1 some, 2 on.
+component Tick inherits Rectangle {
+    in property <int> state;
+    in property <bool> enabled: true;
+    width: 18px;
+    height: 18px;
+    border-radius: 4px;
+    border-width: root.state > 0 ? 0px : 1px;
+    border-color: Theme.check-border;
+    background: root.state == 0 ? Theme.control : root.enabled ? Theme.accent : Theme.track;
+    if root.state == 2: Path {
+        width: 18px;
+        height: 18px;
+        viewbox-width: 16;
+        viewbox-height: 16;
+        commands: "M4 8.3 L6.8 11 L12 5.2";
+        stroke: root.enabled ? Theme.on-accent : Theme.text-faint;
+        stroke-width: 2px;
+        fill: transparent;
+    }
+    if root.state == 1: Rectangle {
+        width: 8px;
+        height: 2px;
+        background: root.enabled ? Theme.on-accent : Theme.text-faint;
+    }
+}
+
+global Cols {
+    out property <length> changed: 116px;
+    out property <length> now: 96px;
+    out property <length> after: 92px;
+    out property <length> gives: 104px;
+}
+
+component HeadText inherits Text {
+    color: Theme.text-muted;
+    font-size: Theme.font-small;
+    vertical-alignment: center;
+    horizontal-alignment: right;
+}
+
+component RowView inherits Rectangle {
+    in property <CleanRow> item;
+    in property <bool> files;
+    // The place says more than the note.
+    in property <bool> path-first;
+    in property <bool> wide;
+    in property <bool> at;
+    callback pressed();
+    callback toggled();
+    callback look();
+    height: 52px;
+    border-radius: 8px;
+    background: ta.has-hover ? Theme.hover : transparent;
+    accessible-role: checkbox;
+    accessible-label: root.item.name + (root.item.gives == "" ? "" : ", gives " + root.item.gives);
+    accessible-description: root.item.place + (root.item.note == "" ? "" : ". " + root.item.note);
+    accessible-checkable: true;
+    accessible-checked: root.item.ticked;
+    accessible-enabled: root.item.available;
+    accessible-action-default => { root.toggled(); }
+    ta := TouchArea {
+        mouse-cursor: root.item.available ? pointer : default;
+        clicked => { root.pressed(); root.toggled(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        VerticalLayout {
+            alignment: center;
+            Tick { state: root.item.ticked ? 2 : 0; enabled: root.item.available; }
+        }
+        if root.item.has-swatch: VerticalLayout {
+            alignment: center;
+            Rectangle { width: 12px; height: 12px; border-radius: 3px; background: root.item.swatch; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            alignment: center;
+            spacing: 1px;
+            Text {
+                text: root.item.name;
+                font-weight: 600;
+                color: root.item.available || root.files ? Theme.text : Theme.text-soft;
+                overflow: elide;
+            }
+            Text {
+                text: root.item.note == "" || root.path-first ? root.item.place : root.files ? root.item.note + " · " + root.item.place : root.item.note;
+                font-size: Theme.font-small;
+                color: root.item.warn ? Theme.warn : Theme.text-muted;
+                overflow: elide;
+            }
+        }
+        if ta.has-hover || look-button.has-hover: Rectangle { width: 84px; }
+        if root.item.needs-admin: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ThemedButton {
+                horizontal-stretch: 0;
+                text: "Restart as administrator";
+                accessible-name: "Restart LostByte as administrator to clean " + root.item.name;
+                clicked => { TempFilesState.temp-restart-admin(); }
+            }
+        }
+        if root.wide && !root.item.needs-admin: HeadText { width: Cols.changed; text: root.item.changed; color: Theme.text-soft; overflow: elide; }
+        if !root.item.needs-admin: HeadText { width: Cols.now; text: root.item.now; font-size: root.files ? Theme.font-body : Theme.font-small; color: root.files ? Theme.text : Theme.text-soft; }
+        if root.files: HeadText { width: Cols.after; text: root.item.after; font-size: Theme.font-body; color: Theme.text; }
+        VerticalLayout {
+            width: root.item.needs-admin ? 0px : Cols.gives;
+            alignment: center;
+            if root.item.gives != "": HorizontalLayout {
+                alignment: end;
+                Rectangle {
+                    border-radius: 4px;
+                    background: root.item.ticked ? Theme.free : Theme.track;
+                    HorizontalLayout {
+                        padding-left: 7px;
+                        padding-right: 7px;
+                        padding-top: 2px;
+                        padding-bottom: 2px;
+                        Text { text: root.item.gives; font-weight: 700; color: root.item.ticked ? Theme.on-free : Theme.text-soft; }
+                    }
+                }
+            }
+        }
+    }
+    look-button := TouchArea {
+        property <length> beside: (root.item.needs-admin ? 0px : Cols.now + 12px + Cols.gives + 12px) + (root.files ? Cols.after + 12px : 0px)
+            + (root.wide && !root.item.needs-admin ? Cols.changed + 12px : 0px);
+        x: parent.width - self.beside - 12px - self.width;
+        y: 8px;
+        width: root.item.needs-admin ? 0px : 84px;
+        height: 36px;
+        mouse-cursor: pointer;
+        clicked => { root.look(); }
+        if (ta.has-hover || look-button.has-hover) && !root.item.needs-admin: Text {
+            width: parent.width;
+            height: parent.height;
+            text: root.files ? "Preview" : "Show";
+            color: Theme.link;
+            font-weight: 600;
+            font-size: Theme.font-small + 1px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
+    }
+    if root.at: Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 8px;
+        border-width: 2px;
+        border-color: Theme.focus;
+    }
+}
+
+component Fact inherits HorizontalLayout {
+    in property <string> head;
+    in property <string> text;
+    spacing: 6px;
+    Text { text: root.head; font-weight: 700; color: Theme.text; font-size: Theme.font-small + 1px; horizontal-stretch: 0; }
+    Text { text: root.text; color: Theme.text-soft; font-size: Theme.font-small + 1px; wrap: word-wrap; horizontal-stretch: 1; min-width: 60px; preferred-width: 60px; }
+}
+
+// How the shrink run goes, or how it went.
+component RunStrip inherits Rectangle {
+    callback details();
+    border-radius: 8px;
+    background: Theme.hover;
+    HorizontalLayout {
+        padding: 10px;
+        padding-left: 14px;
+        spacing: 10px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 5px;
+            Text {
+                text: ShrinkState.run-title;
+                font-weight: 700;
+                color: Theme.text;
+                overflow: elide;
+                accessible-role: AccessibleRole.text;
+            }
+            if ShrinkState.running: ShareBar { share: ShrinkState.run-progress; }
+            Text {
+                text: (ShrinkState.running ? ShrinkState.run-done + " files · " + ShrinkState.run-freed + " saved · time left: " + ShrinkState.run-left : ShrinkState.run-done + " files looked at")
+                    + (ShrinkState.run-issues == "" ? "" : " · " + ShrinkState.run-issues);
+                font-size: Theme.font-small;
+                color: Theme.text-soft;
+                overflow: elide;
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            HorizontalLayout {
+                spacing: 8px;
+                if ShrinkState.running: ThemedButton {
+                    text: ShrinkState.paused ? "Resume" : "Pause";
+                    accessible-name: ShrinkState.paused ? "Resume the shrink run" : "Pause the shrink run";
+                    clicked => { ShrinkState.pause(); }
+                }
+                ThemedButton { text: "Details"; accessible-name: "Open the shrink run"; clicked => { root.details(); } }
+                if !ShrinkState.running: ThemedButton { text: "Close"; accessible-name: "Close the shrink result"; clicked => { ShrinkState.dismiss(); } }
+            }
+        }
+    }
+}
+
+component Sheet inherits Rectangle {
+    in property <bool> has-tree;
+    in property <bool> scanning;
+    callback scan();
+    callback open-page(int);
+    property <int> slab: CleanState.slab;
+    property <int> at: 0;
+    property <bool> wide: root.width >= 760px;
+    property <bool> has-part: root.slab == 0 ? GainState.shrink.any : root.slab == 1 ? GainState.builds.any : root.slab == 2 ? GainState.temp.any : GainState.bin.any;
+    changed slab => {
+        root.at = 0;
+        rows.content-y = 0px;
+    }
+    background: Theme.card;
+    border-radius: 12px;
+    // The lowest part ends where the sheet ends.
+    border-bottom-left-radius: root.slab == 3 ? 0px : 12px;
+    clip: true;
+    accessible-role: tab-panel;
+
+    function go(to: int) {
+        root.at = clamp(to, 0, max(0, CleanState.rows.length - 1));
+        if (root.at * 52px < -rows.content-y) {
+            rows.content-y = -root.at * 52px;
+        } else if ((root.at + 1) * 52px > -rows.content-y + rows.visible-height) {
+            rows.content-y = rows.visible-height - (root.at + 1) * 52px;
+        }
+    }
+
+    // The yellow edge that joins the chosen part to its sheet.
+    Rectangle { x: 0px; width: 6px; background: root.has-part ? Theme.free : Theme.line; }
+
+    VerticalLayout {
+        padding-left: 6px;
+        VerticalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            padding-top: 16px;
+            padding-bottom: 10px;
+            spacing: 8px;
+            Text {
+                text: root.slab == 0 ? "Shrink videos, photos and scans" : root.slab == 1 ? "Delete build folders" : root.slab == 2 ? "Clean temporary files" : "Empty the Recycle Bin";
+                font-size: Theme.font-heading;
+                font-weight: 750;
+                color: Theme.text;
+                accessible-role: AccessibleRole.text;
+            }
+            HorizontalLayout {
+                spacing: 28px;
+                Fact {
+                    horizontal-stretch: 1;
+                    head: "What happens:";
+                    text: root.slab == 0 ? "Files get smaller. Name and folder stay the same."
+                        : root.slab == 1 ? "Ticked folders are deleted for good, not moved to the Recycle Bin."
+                        : root.slab == 2 ? "The files inside are deleted for good. The folders stay."
+                        : "Everything in the bin of every drive is deleted for good.";
+                }
+                Fact {
+                    horizontal-stretch: 1;
+                    head: "Good to know:";
+                    text: root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
+                        : root.slab == 1 ? "Files of your own inside them go too. Projects build again the next time."
+                        : root.slab == 2 ? "Files in use are skipped."
+                        : "Undo for files you shrank stops working when their originals are gone.";
+                }
+            }
+            if root.slab == 0 && ShrinkState.show-strip: RunStrip { details => { root.open-page(1); } }
+            if CleanState.note != "": Text { text: CleanState.note; color: Theme.warn; wrap: word-wrap; font-size: Theme.font-small + 1px; }
+        }
+        if root.slab != 3 && CleanState.rows.length > 0: HorizontalLayout {
+            height: 30px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 12px;
+            all := Rectangle {
+                width: 180px;
+                accessible-role: checkbox;
+                accessible-label: "Tick everything LostByte suggests";
+                accessible-checkable: true;
+                accessible-checked: CleanState.all == 2;
+                accessible-action-default => { CleanState.all-toggled(); }
+                forward-focus: all-keys;
+                all-keys := FocusScope {
+                    key-pressed(e) => {
+                        if (e.text == " ") { CleanState.all-toggled(); return accept; }
+                        reject
+                    }
+                }
+                TouchArea { mouse-cursor: pointer; clicked => { CleanState.all-toggled(); } }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    VerticalLayout { alignment: center; Tick { state: CleanState.all; } }
+                    HeadText { text: "Name"; horizontal-alignment: left; }
+                }
+                FocusRing { visible: all-keys.has-focus; radius: 8px; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.wide: HeadText { width: Cols.changed; text: root.slab == 2 ? "" : "Last changed"; }
+            HeadText { width: Cols.now; text: root.slab == 0 ? "Now" : "Holds"; }
+            if root.slab == 0: HeadText { width: Cols.after; text: "After"; }
+            HeadText { width: Cols.gives; text: "You get"; }
+        }
+        Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            keys := FocusScope {
+                enabled: CleanState.rows.length > 0 && root.slab != 3;
+                property <int> back: ListSel.keys-back;
+                changed back => { if (ListSel.keys-list == CleanKeys.list) { self.focus(); } }
+                init => { if (ListSel.keys-list == CleanKeys.list) { self.focus(); } }
+                focus-gained(_) => { ListSel.keys-list = CleanKeys.list; }
+                key-pressed(e) => {
+                    if (e.text == Key.UpArrow) { root.go(root.at - 1); return accept; }
+                    if (e.text == Key.DownArrow) { root.go(root.at + 1); return accept; }
+                    if (e.text == Key.PageUp) { root.go(root.at - floor(rows.visible-height / 52px)); return accept; }
+                    if (e.text == Key.PageDown) { root.go(root.at + floor(rows.visible-height / 52px)); return accept; }
+                    if (e.text == Key.Home) { root.go(0); return accept; }
+                    if (e.text == Key.End) { root.go(CleanState.rows.length - 1); return accept; }
+                    if (e.text == " ") { CleanState.toggled(root.at); return accept; }
+                    if (e.text == "\n") { CleanState.look(root.at); return accept; }
+                    if (e.modifiers.control && e.text == "a") { CleanState.all-toggled(); return accept; }
+                    reject
+                }
+            }
+            rows := ListView {
+                x: 8px;
+                width: parent.width - 16px;
+                height: parent.height;
+                visible: root.slab != 3;
+                for row[i] in CleanState.rows: RowView {
+                    item: row;
+                    files: root.slab == 0;
+                    path-first: root.slab == 1;
+                    wide: root.wide;
+                    at: keys.has-focus && root.at == i;
+                    pressed => { root.at = i; keys.focus(); }
+                    toggled => { CleanState.toggled(i); }
+                    look => { CleanState.look(i); }
+                }
+            }
+            if root.slab == 3 || CleanState.rows.length == 0: VerticalLayout {
+                alignment: center;
+                spacing: 10px;
+                padding: 24px;
+                Text {
+                    horizontal-alignment: center;
+                    font-size: Theme.font-large;
+                    font-weight: 700;
+                    color: Theme.text;
+                    wrap: word-wrap;
+                    text: root.slab == 3 ? (TempFilesState.bin-any ? TempFilesState.bin-detail + ", " + TempFilesState.bin-size : "The Recycle Bin is empty")
+                        : root.scanning ? "Scanning…"
+                        : CleanState.looking ? "Looking through the scan…"
+                        : !root.has-tree && root.slab != 2 ? "Scan first to see what is here"
+                        : root.slab == 0 ? "Nothing here is worth shrinking"
+                        : root.slab == 1 ? "No build folders in this scan"
+                        : "Nothing to clean";
+                }
+                Text {
+                    horizontal-alignment: center;
+                    color: Theme.text-soft;
+                    wrap: word-wrap;
+                    text: root.slab == 3 ? (TempFilesState.bin-any ? "These files still take up space until the bin is emptied. LostByte asks once more before it does." : "What you delete goes there first.")
+                        : root.scanning || CleanState.looking ? "This list fills when it is done."
+                        : !root.has-tree && root.slab != 2 ? "A scan only reads. It changes nothing."
+                        : "";
+                }
+                if !root.has-tree && !root.scanning && root.slab < 2: HorizontalLayout {
+                    alignment: center;
+                    padding-top: 6px;
+                    ThemedButton { text: "Scan all drives"; primary: true; clicked => { root.scan(); } }
+                }
+            }
+        }
+        if CleanState.more != "" && root.slab == 0: Text {
+            height: 28px;
+            text: "   " + CleanState.more;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+        Rectangle { height: 1px; background: Theme.line; }
+        HorizontalLayout {
+            height: 68px;
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 28px;
+            for d in CleanState.drives: VerticalLayout {
+                horizontal-stretch: 0;
+                alignment: center;
+                Text { text: d.name; font-size: Theme.font-small; color: Theme.text-soft; }
+                HorizontalLayout {
+                    spacing: 6px;
+                    alignment: start;
+                    Text { text: d.now; color: Theme.text-soft; }
+                    Glyph { size: 16px; y: 3px; commands: "M5 12 L19 12 M13 6 L19 12 L13 18"; tone: Theme.text-muted; }
+                    Text { text: d.after; font-weight: 700; color: Theme.text; }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; min-width: 0px; }
+            if root.slab == 0: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ThemedButton { text: "Options"; accessible-name: "Open the Shrink page with quality and all other options"; clicked => { root.open-page(1); } }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                ThemedButton {
+                    text: CleanState.act-text;
+                    primary: true;
+                    enabled: CleanState.can-act;
+                    clicked => { CleanState.act(); }
+                }
+            }
+        }
+    }
+}
+
+export component CleanUp inherits Rectangle {
+    in property <bool> has-tree;
+    in property <bool> scanning;
+    in property <bool> tight;
+    callback scan();
+    callback open-page(int);
+    property <length> left: root.tight ? 320px : 392px;
+    background: Theme.canvas;
+
+    big := Text {
+        x: 16px;
+        y: 0px;
+        height: root.tight ? 58px : 72px;
+        text: GainState.any ? GainState.number : GainState.measuring ? "…" : "0";
+        font-size: root.tight ? 52px : 64px;
+        font-weight: 750;
+        color: Theme.text;
+        vertical-alignment: center;
+        accessible-role: AccessibleRole.text;
+        accessible-label: GainState.total + " you can get back";
+    }
+    Text {
+        x: big.x + big.width + 8px;
+        y: big.y + big.height - self.height - (root.tight ? 8px : 11px);
+        text: GainState.any ? GainState.unit : "";
+        font-size: root.tight ? 26px : 32px;
+        font-weight: 700;
+        color: Theme.text;
+    }
+    Text {
+        x: 16px;
+        y: big.height;
+        width: root.left - 20px;
+        text: GainState.measuring ? "you can get back so far. Still looking…" : root.has-tree ? "you can get back on your drives" : "you can get back without a scan";
+        color: Theme.text-soft;
+        overflow: elide;
+    }
+    stack := Stack {
+        has-tree: root.has-tree;
+        x: 16px;
+        y: big.height + 36px;
+        width: root.left - 16px;
+        height: parent.height - self.y - 8px;
+    }
+    Sheet {
+        x: root.left;
+        y: 0px;
+        width: parent.width - self.x - 8px;
+        height: parent.height - 8px;
+        has-tree: root.has-tree;
+        scanning: root.scanning;
+        scan => { root.scan(); }
+        open-page(i) => { root.open-page(i); }
+    }
+}

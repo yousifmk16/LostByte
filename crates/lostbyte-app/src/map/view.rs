@@ -65,6 +65,13 @@ thread_local! {
     static APP: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<crate::App>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
 }
 
+/// Does something with the scan on show, if there is one.
+pub fn with_tree<R>(f: impl FnOnce(&Tree) -> R) -> Option<R> {
+    let app = APP.with(|a| a.borrow().upgrade())?;
+    let tree = app.try_borrow().ok()?.tree.clone()?;
+    Some(f(&tree))
+}
+
 pub fn connect(ui: &AppWindow, app: &Shared) {
     APP.with(|a| *a.borrow_mut() = std::rc::Rc::downgrade(app));
     ui.invoke_keys_to_tree();

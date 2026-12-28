@@ -185,13 +185,18 @@ fn show(ui: &AppWindow) {
         ticked_count: i32::try_from(p.ticked_count).unwrap_or(i32::MAX),
     };
     let s = ui.global::<GainState>();
-    s.set_total(format::bytes(total).into());
+    let text = format::bytes(total);
+    let (number, unit) = text.split_once(' ').unwrap_or((&text, ""));
+    s.set_number(number.into());
+    s.set_unit(unit.into());
+    s.set_total(text.as_str().into());
     s.set_any(total > 0);
     s.set_measuring(measuring);
     s.set_shrink(row(g.shrink));
     s.set_builds(row(g.builds));
     s.set_temp(row(g.temp));
     s.set_bin(row(g.bin));
+    crate::cleanup::refresh(ui);
 }
 
 /// A folder or file that counts in the total.

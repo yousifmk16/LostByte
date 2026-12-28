@@ -13,6 +13,7 @@ mod crash;
 mod filetype;
 mod drop_files;
 mod finder;
+mod cleanup;
 mod gain;
 mod folder_picker;
 mod history_view;
@@ -323,8 +324,11 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     // The two-mode interface is not finished: only test programs ask for it.
-    let new_ui = std::env::var("LOSTBYTE_NEW_UI").as_deref() == Ok("1");
+    // 1 opens the Map, 2 opens Clean up.
+    let mode = std::env::var("LOSTBYTE_NEW_UI").unwrap_or_default();
+    let new_ui = matches!(mode.as_str(), "1" | "2");
     ui.set_new_ui(new_ui);
+    ui.set_clean(mode == "2");
     ui.global::<Theme>().set_modern(new_ui);
     let model = Rc::new(TreeModel::default());
     model.set_show_hidden(prefs.show_hidden);
@@ -385,6 +389,7 @@ fn main() -> Result<(), slint::PlatformError> {
     if new_ui {
         map::view::connect(&ui, &app);
         gain::connect(&ui);
+        cleanup::connect(&ui);
     }
     analyze_actions::connect(&ui, &app, &view);
     shell_menu::connect(&ui);

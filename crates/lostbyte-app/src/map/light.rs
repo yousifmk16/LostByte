@@ -99,6 +99,15 @@ impl Light {
     }
 }
 
+/// When each of `paths` last changed, from the scan; 0 when it is not in there.
+pub fn changed(tree: &Tree, paths: &[&Path]) -> Vec<i64> {
+    if tree.is_empty() {
+        return vec![0; paths.len()];
+    }
+    let mut finder = Finder::new(tree);
+    paths.iter().map(|p| finder.find(&norm_path(p)).map_or(0, |id| tree.node(id).modified)).collect()
+}
+
 /// Finds paths in a scan. Every folder on the way is looked up once.
 struct Finder<'a> {
     tree: &'a Tree,
