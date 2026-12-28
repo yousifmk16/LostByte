@@ -242,6 +242,8 @@ struct Run {
     /// What was left of "Stop on its own" when it ended, for the next run in line: the moment,
     /// and how many files.
     carry: (Option<u64>, Option<usize>),
+    /// It deletes some originals instead of moving them to the Recycle Bin.
+    deletes: bool,
 }
 
 /// UI-thread state of the page.
@@ -430,15 +432,21 @@ pub fn connect(ui: &AppWindow) {
     s.on_close_ask(|| with_ui(|ui| close_ask(&ui)));
     s.on_line_remove(|row| {
         update(|c| {
-            let row = row.max(0) as usize;
-            if row < c.line.len() {
-                let run = c.line.remove(row);
-                if let Err(e) = line::save(&journal_path(), &c.line) {
-                    c.line.insert(row, run);
-                    c.line_note = format!("Could not take this out of the line: {e}");
+            let Some(id) = c.line.get(row.max(0) as usize).map(|r| r.id) else { return };
+            // Another window may have added or started runs: this one is looked up again.
+            match c.read_line() {
+                Ok(()) => {
+                    c.line_note.clear();
+                    let before = c.line.clone();
+                    c.line.retain(|r| r.id != id);
+                    if let Err(e) = line::save(&journal_path(), &c.line) {
+                        c.line = before;
+                        c.line_note = format!("Could not take this out of the line: {e}");
+                    }
                 }
-                c.mark_queued();
+                Err(e) => c.line_note = e,
             }
+            c.mark_queued();
         });
     });
     s.on_start_later(start_later);
@@ -1356,7 +1364,7 @@ fn start_jobs(c: &mut Ctl, jobs: Vec<plan::Job>) -> Option<bool> {
     let cpu = CpuLimit::new(prefs.cpu_percent);
     let settings = jobs::run_settings(&opts, c.video_mode, prefs.shrink_expert, c.root.as_deref(), &jobs);
     let handle = Queue::start(jobs::planned(&jobs, &opts), jobs::options(&opts, cpu, Some(settings)));
-    launch(c, jobs, handle)
+    launch(c, jobs, handle, opts.tight_disk)
 }
 
 /// Files picked in a right-click menu, with what to do to them, sent to the same queue as a
@@ -1480,7 +1488,7 @@ fn resume(c: &mut Ctl, mut run: SavedRun) -> Option<bool> {
     let cpu = CpuLimit::new(crate::settings::current().cpu_percent);
     let handle = Queue::resume(run, planned, jobs::options(&opts, cpu, None));
     c.line_note.clear();
-    let out = launch(c, page_jobs, handle);
+    let out = launch(c, page_jobs, handle, opts.tight_disk);
     if out.is_none() {
         c.line_note = std::mem::take(&mut c.start_error);
     }
@@ -1567,11 +1575,24 @@ fn start_timer(at: Option<u64>) -> Timer {
     timer
 }
 
+/// Whether a file of this kind may get smaller without losing quality. Tight-disk mode deletes the
+/// originals of those that do.
+fn may_be_lossless(kind: Kind, mode: Option<modes::Mode>) -> bool {
+    kind != Kind::Video && mode != Some(modes::Mode::Encode)
+}
+
+/// Whether shrinking `files` with `mode` deletes originals instead of moving them to the Recycle Bin.
+pub fn deletes_originals(files: &[(PathBuf, u64)], mode: modes::Mode) -> bool {
+    let lossless = |p: &Path| modes::kind_of(p).is_some_and(|k| mode.applies(k) && may_be_lossless(k, Some(mode)));
+    options::current().tight_disk && files.iter().any(|(p, _)| lossless(p))
+}
+
 /// Shows a run the queue has just started (or refused): `Some(true)` if it already ended.
 fn launch(
     c: &mut Ctl,
     jobs: Vec<plan::Job>,
     handle: Result<QueueHandle, StartError>,
+    tight_disk: bool,
 ) -> Option<bool> {
     let handle = match handle {
         Ok(h) => h,
@@ -1581,6 +1602,7 @@ fn launch(
         }
     };
     c.start_error.clear();
+    let deletes = tight_disk && jobs.iter().any(|j| may_be_lossless(j.kind, j.mode));
     static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let serial = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Subscribe first, then copy the state, so nothing between the two is lost. Events
@@ -1616,6 +1638,7 @@ fn launch(
         deadline: None,
         stop_files: None,
         carry: (None, None),
+        deletes,
     };
     run.build_rows();
     for job in snapshot.jobs {
@@ -2479,6 +2502,8 @@ fn render(ui: &AppWindow, c: &Ctl) {
     s.set_video_quality(i32::from(o.video_smaller));
     s.set_lower_fps(o.lower_fps);
     s.set_tight_disk(o.tight_disk);
+    let taken = |g: &Group| g.runnable() && g.selected_items().any(|i| g.takes(i));
+    s.set_deletes(o.tight_disk && c.groups.iter().any(|g| may_be_lossless(g.kind, None) && taken(g)));
     s.set_expert_crf(o.expert_crf as i32);
     s.set_expert_speed(o.expert_speed as i32);
     s.set_expert_audio(o.expert_audio as i32);
@@ -2864,7 +2889,11 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
             format::count(run.shrunk as u64),
             plural(run.shrunk as u64, "file", "files"),
             format::bytes(run.freed),
-            if run.shrunk > 0 { ". Undo any of them on History" } else { "" }
+            match (run.shrunk, run.deletes) {
+                (0, _) => "",
+                (_, false) => ". Undo any of them on History",
+                (_, true) => ". Tight-disk mode was on: files that lost no quality cannot be undone. History shows which ones can",
+            }
         ),
         None if c.quit_after_run => "Saving the run, then LostByte closes. Close again to quit right now.".into(),
         None if run.stopping && run.running.is_empty() => "Stopping…".into(),

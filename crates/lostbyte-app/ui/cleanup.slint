@@ -520,7 +520,8 @@ component Sheet inherits Rectangle {
                 Fact {
                     horizontal-stretch: 1;
                     head: "Good to know:";
-                    text: root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
+                    text: root.slab == 0 && ShrinkState.deletes ? "Tight-disk mode is on: originals of files that lose no quality are deleted for good. The others go to the Recycle Bin."
+                        : root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
                         : root.slab == 1 ? "Files of your own inside them go too. Close editors and running builds of the project first."
                         : root.slab == 2 ? "Files in use are skipped. The temp folders keep what changed in the last 24 hours."
                         : root.slab == 3 ? "Undo for files you shrank stops working when their originals are gone."

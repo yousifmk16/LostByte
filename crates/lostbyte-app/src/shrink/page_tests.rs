@@ -627,6 +627,76 @@ fn after_a_cancelled_or_stopped_run_the_line_waits_for_a_word() {
     assert_eq!(s.state().get_wait_title(), "");
 }
 
+/// Another LostByte window may change the line on disk at any time.
+#[test]
+fn taking_a_run_out_keeps_what_another_window_added() {
+    let s = pictures(&["a.png", "b.png", "c.png", "d.png"]);
+    s.shrink(&["a.png"]);
+    hold();
+    s.shrink(&["b.png"]);
+    s.shrink(&["c.png"]);
+    // The other window put a run in front and one behind.
+    let mut line = line::load(&journal_path(), &[]).unwrap();
+    let mut other = line[0].clone();
+    other.id += 1000;
+    other.jobs[0].path = s.path("d.png");
+    line.insert(0, other.clone());
+    other.id += 1000;
+    line.push(other);
+    line::save(&journal_path(), &line).unwrap();
+    // The first row on show here is still b.png.
+    s.state().invoke_line_remove(0);
+    assert_eq!(s.on_disk(), [["d.png"], ["c.png"], ["d.png"]]);
+    assert_eq!(s.state().get_line().row_count(), 3, "all of it is on show now");
+    // One that the other window took out already: nothing else goes in its place.
+    let line = line::load(&journal_path(), &[]).unwrap();
+    line::save(&journal_path(), &line[1..]).unwrap();
+    s.state().invoke_line_remove(0);
+    assert_eq!(s.on_disk(), [["c.png"], ["d.png"]]);
+    // A line that cannot be read is left as it is.
+    let file = line::path(&journal_path());
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    s.state().invoke_line_remove(0);
+    assert!(s.state().get_line_note().starts_with("Could not read"), "{}", s.state().get_line_note());
+    assert_eq!(with_ctl(|c| c.line.len()), 2);
+    fs::remove_dir(&file).unwrap();
+    s.state().invoke_cancel();
+    s.until("ends", |c| !c.running());
+}
+
+#[test]
+fn tight_disk_mode_says_that_originals_do_not_come_back() {
+    let s = pictures(&["a.png", "b.png"]);
+    let png = [(s.path("a.png"), 1000)];
+    let video = [(s.path("clip.mp4"), 1000)];
+    tick_all(false);
+    tick_file(&s.path("a.png"));
+    ask(&s.page.ui);
+    assert!(!s.state().get_deletes() && !deletes_originals(&png, modes::Mode::Both));
+    s.state().invoke_tight_toggled();
+    assert!(s.state().get_deletes(), "the pop-up says so");
+    // A video always loses some quality, so its original goes to the Recycle Bin.
+    assert!(deletes_originals(&png, modes::Mode::Compress) && !deletes_originals(&video, modes::Mode::Both));
+    tick_file(&s.path("a.png"));
+    assert!(!s.state().get_deletes(), "nothing is ticked");
+    s.state().invoke_close_ask();
+
+    s.shrink(&["a.png"]);
+    s.until("done", |c| !c.running());
+    let note = s.state().get_current_note();
+    assert!(note.contains("cannot be undone") && !note.contains("Undo any"), "{note}");
+    let log = journal_path();
+    let entries = lostbyte_shrink::queue::open_journal(&log).unwrap().entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(lostbyte_shrink::queue::undo(&log, entries[0].id, &*recycler()).is_err(), "and it is true");
+
+    s.state().invoke_tight_toggled();
+    s.shrink(&["b.png"]);
+    s.until("done", |c| !c.running());
+    assert!(s.state().get_current_note().ends_with("Undo any of them on History."), "{}", s.state().get_current_note());
+}
+
 /// Holds the run that goes. One that is over already leaves nothing to test, so that is an error.
 fn hold() {
     with_ctl(|c| {

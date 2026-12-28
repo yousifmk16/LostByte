@@ -243,6 +243,8 @@ export global ShrinkState {
     in property <int> expert-speed: 6;
     in property <int> expert-audio: 0;
     in property <bool> tight-disk;
+    // It is on, and something ticked may have its original deleted because of it.
+    in property <bool> deletes;
     in property <string> exclude-text;
     // 0 near lossless, 1 smaller
     in property <int> video-quality;
@@ -923,7 +925,7 @@ component ShrinkOptions inherits VerticalLayout {
 
     Switch {
         title: "Tight-disk mode";
-        note: "Skip Recycle Bin for lossless originals";
+        note: "Deletes originals of files that lose no quality. They cannot be brought back";
         checked: ShrinkState.tight-disk;
         toggled => { ShrinkState.tight-toggled(); }
     }
@@ -1160,6 +1162,11 @@ export component ShrinkAsk inherits Rectangle {
                     spacing: 12px;
                     if ShrinkState.start-error != "": Text {
                         text: ShrinkState.start-error;
+                        color: Theme.warn;
+                        wrap: word-wrap;
+                    }
+                    if ShrinkState.can-start && ShrinkState.deletes: Text {
+                        text: "Tight-disk mode is on: the originals of files that lose no quality are deleted for good, not moved to the Recycle Bin. You cannot bring them back.";
                         color: Theme.warn;
                         wrap: word-wrap;
                     }
