@@ -158,7 +158,8 @@ export component Dock inherits Rectangle {
     callback scan-all();
     callback lens-chosen(int);
     callback open-kinds();
-    callback open-page(int);
+    // Free up, at the part that has the map.
+    callback review();
     // What, and where in the window the menu goes.
     callback act(string, length, length);
     callback uninstall();
@@ -291,7 +292,7 @@ export component Dock inherits Rectangle {
                 primary: true;
                 enabled: root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
                 clicked => {
-                    if (root.lens == 4) { TempFilesState.bin-empty(); } else if (root.lens == 1) { ShrinkState.open-ask(); } else { root.open-page(2); }
+                    if (root.lens == 4) { TempFilesState.bin-empty(); } else if (root.lens == 1) { ShrinkState.open-ask(); } else { root.review(); }
                 }
             }
             if root.lens > 0: DockIcon {

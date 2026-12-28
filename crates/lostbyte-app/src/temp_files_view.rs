@@ -1,7 +1,7 @@
-//! Temporary files page: the temp folders, Recent, Prefetch and the graphics shader caches,
-//! measured on a thread and emptied on a worker thread. Talks to ui/temp_files.slint through
-//! the `TempFilesState` global. The page's confirmation dialog and operation strip also serve
-//! Analyze's "Recycle Bin…" and "Uninstall…" buttons.
+//! Temporary files, build folders and the Recycle Bin on the Free up page: measured on a
+//! thread and emptied on a worker thread. The question before something is deleted and the
+//! progress strip also serve Explore. Talks to ui/temp_files.slint through the
+//! `TempFilesState` global; the lists are in `cleanup.rs`.
 //! Locations and the delete rules live in `temp_files/temp.rs`, long operations in
 //! `temp_files/worker.rs`.
 
@@ -24,16 +24,13 @@ use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
 use rayon::prelude::*;
-use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{ComponentHandle, SharedString, Timer, TimerMode, Weak};
 
 use self::temp::{Place, Stats};
 use self::worker::{Control, Done, Op};
 use crate::cleanup::{Row, Sheet};
 use crate::recycle_bin::{self, Bin};
-use crate::{AppWindow, Prefs, TempFilesState, TempPlace};
-
-/// Index of this page in the window's tabs.
-pub const PAGE: i32 = 2;
+use crate::{AppWindow, Prefs, TempFilesState};
 
 /// An item the Analyze page asked to move to the Recycle Bin.
 #[derive(Debug, Clone)]
@@ -53,7 +50,6 @@ impl TrashItem {
 /// What a clean-up covers. The Free up page does one part at a time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
-    All,
     Temp,
     Builds,
 }
@@ -66,7 +62,7 @@ enum Pending {
     TrashMany(Vec<TrashItem>, Option<Warning>),
     /// Items to delete for good.
     Erase(Vec<TrashItem>, Option<Warning>),
-    /// `builds`: build folders are among the ticked ones.
+    /// What is ticked in one part.
     CleanTemp(Scope),
     /// Run a program's own uninstaller (name, command line).
     Uninstall(String, String),
@@ -101,7 +97,7 @@ impl Pending {
     }
 }
 
-/// One row of the page.
+/// A location with temporary files.
 struct TempRow {
     place: Place,
     path: Option<PathBuf>,
@@ -154,7 +150,7 @@ struct OpRun {
 }
 
 impl OpRun {
-    /// Long enough to show on the Analyze page, which a quick delete leaves as it is.
+    /// Long enough to show; a quick delete leaves the page as it is.
     fn lasting(&self) -> bool {
         self.started.elapsed() >= Duration::from_millis(600)
     }
@@ -239,33 +235,9 @@ pub fn connect(ui: &AppWindow) {
             .collect();
     });
     let s = ui.global::<TempFilesState>();
-    s.on_temp_toggled(|i| {
-        update(|c| {
-            let elevated = c.elevated;
-            if let Some(r) = c.temp.get_mut(i as usize)
-                && !r.blocked(elevated)
-            {
-                r.ticked = !r.ticked;
-            }
-        })
-    });
     s.on_temp_refresh(|| {
         measure_temp();
         measure_bin();
-    });
-    s.on_temp_clean(|| {
-        update(|c| {
-            if !c.busy() && c.anything_ticked(Scope::All) {
-                c.pending = Some(Pending::CleanTemp(Scope::All));
-            }
-        })
-    });
-    s.on_build_toggled(|i| {
-        update(|c| {
-            if let Some(r) = c.builds.get_mut(i as usize) {
-                r.ticked = !r.ticked;
-            }
-        })
     });
     s.on_bin_empty(request_empty_bin);
     s.on_temp_restart_admin(|| {
@@ -284,7 +256,7 @@ pub fn connect(ui: &AppWindow) {
             }
         })
     });
-    s.on_dismiss_notice(|| update(|c| c.notice = None));
+    s.on_dismiss_notice(dismiss_notice);
     s.on_op_cancel(|| {
         with_ctl(|c| {
             if let Some(op) = &c.op {
@@ -292,41 +264,38 @@ pub fn connect(ui: &AppWindow) {
             }
         })
     });
-    s.on_op_close(|| update(|c| c.op = None));
     s.on_confirm_cancel(|| update(|c| c.pending = None));
     s.on_confirm_accept(accept);
 
-    // Screenshot hooks: open the page, then the confirmation dialog.
-    if std::env::var("LOSTBYTE_PAGE").ok().and_then(|v| v.parse::<i32>().ok()) == Some(PAGE) {
-        ui.set_page(PAGE);
-    }
+    // Screenshot hook: the question about the temporary files, once they are measured.
     with_ctl(|c| {
         c.auto_confirm = std::env::var("LOSTBYTE_TEMP_CONFIRM").as_deref() == Ok("1");
         c.auto_open = c.auto_confirm;
     });
-    if ui.get_page() == PAGE {
-        measure_temp();
-    }
     refresh(ui);
 }
 
-/// The window switched to this page: measure the first time.
-pub fn page_opened() {
-    if with_ctl(|c| !c.temp_measuring && c.temp.iter().all(|r| r.stats.is_none())) {
-        measure_temp();
+/// The message has been read, or no longer belongs to what is on show.
+pub fn dismiss_notice() {
+    if with_ctl(|c| c.notice.is_some()) {
+        update(|c| c.notice = None);
     }
 }
 
-/// Opens this page and measures (the `--temp-files` argument after a restart as
-/// administrator).
+/// Opens Free up at the temporary files and measures them (the `--temp-files` argument after a
+/// restart as administrator).
 pub fn open_temp(ui: &AppWindow) {
-    ui.set_page(PAGE);
+    ui.set_page(0);
+    ui.set_explore(false);
+    crate::cleanup::show_part(ui, crate::cleanup::TEMP);
     measure_temp();
 }
 
 /// Measures what the total needs and is not known yet.
 pub fn measure_for_total() {
-    page_opened();
+    if with_ctl(|c| !c.temp_measuring && c.temp.iter().all(|r| r.stats.is_none())) {
+        measure_temp();
+    }
     measure_bin();
 }
 
@@ -431,7 +400,7 @@ pub fn builds_sheet() -> Sheet {
     })
 }
 
-/// The locations with temporary files for the Free up page, in the page's order.
+/// The locations with temporary files for the Free up page, in a fixed order.
 pub fn temp_sheet() -> Sheet {
     with_ctl(|c| {
         let rows: Vec<Row> = c
@@ -449,7 +418,13 @@ pub fn temp_sheet() -> Sheet {
                     files: r.stats.as_ref().and_then(|s| s.as_ref().ok()).map_or(0, |s| s.files.saturating_sub(s.recent_files)),
                     ticked: r.ticked && !blocked && error.is_none(),
                     available: !blocked && error.is_none() && !c.busy(),
-                    note: error.map_or_else(|| r.place.note().to_string(), |e| format!("Could not read it: {e}")),
+                    note: match &r.stats {
+                        Some(Err(e)) => format!("Could not read it: {e}"),
+                        Some(Ok(s)) if s.recent_bytes > 0 => {
+                            format!("{} from the last 24 hours stays. {}", format::bytes(s.recent_bytes), r.place.note())
+                        }
+                        _ => r.place.note().to_string(),
+                    },
                     warn: error.is_some() || !r.place.suggested(),
                     needs_admin: blocked,
                     measuring: !blocked && r.stats.is_none(),
@@ -537,7 +512,7 @@ fn measure_temp() {
                     }
                 }
                 if std::mem::take(&mut c.auto_open) && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
-                    c.pending = Some(Pending::CleanTemp(Scope::All));
+                    c.pending = Some(Pending::CleanTemp(Scope::Temp));
                 }
             })
         });
@@ -558,8 +533,8 @@ impl Ctl {
 
     /// The ticked locations and build folders in `scope`.
     fn chosen(&self, scope: Scope) -> (Vec<&TempRow>, Vec<&builds::Found>) {
-        let temp = self.temp.iter().filter(|r| scope != Scope::Builds && r.will_clean(self.elevated)).collect();
-        (temp, self.ticked_builds().filter(|_| scope != Scope::Temp).collect())
+        let temp = self.temp.iter().filter(|r| scope == Scope::Temp && r.will_clean(self.elevated)).collect();
+        (temp, self.ticked_builds().filter(|_| scope == Scope::Builds).collect())
     }
 
     fn anything_ticked(&self, scope: Scope) -> bool {
@@ -760,10 +735,13 @@ fn op_done(done: Done) {
             ui.set_status(message.into());
         }
     });
+    // Explore says it in the line at the bottom only.
+    let mut exploring = false;
+    with_ui(|ui| exploring = ui.get_page() == 0 && ui.get_explore());
     update(|c| {
         c.op = None;
         c.builds.retain(|b| !done.gone.contains(&b.found.path));
-        c.notice = Some((done.message, !done.ok));
+        c.notice = (!exploring).then_some((done.message, !done.ok));
         if was_temp {
             c.temp_measuring = true;
         }
@@ -825,101 +803,16 @@ fn refresh(ui: &AppWindow) {
     refresh_status(ui);
 }
 
-/// The locations, the summary and the clean button.
+/// What is being measured and what the bin holds. The lists follow through the total.
 fn refresh_places(ui: &AppWindow) {
     let s = ui.global::<TempFilesState>();
     with_ctl(|c| {
-        let elevated = c.elevated;
-        let places: Vec<TempPlace> = c
-            .temp
-            .iter()
-            .map(|r| {
-                let blocked = r.blocked(elevated);
-                let (size, detail) = match (&r.path, &r.stats) {
-                    (None, _) => (String::new(), "Not found on this PC".to_string()),
-                    _ if blocked => (String::new(), "Needs administrator".to_string()),
-                    (_, None) => ("…".to_string(), "Measuring…".to_string()),
-                    (_, Some(Err(e))) => (String::new(), format!("Could not read it: {e}")),
-                    (_, Some(Ok(st))) => (
-                        format::bytes(st.removable_bytes()),
-                        if st.recent_files > 0 {
-                            let removable_files = st.files.saturating_sub(st.recent_files);
-                            format!(
-                                "{} · {} (<24 h) kept",
-                                plural(removable_files as usize, "file", "files"),
-                                format::bytes(st.recent_bytes)
-                            )
-                        } else {
-                            plural(st.files as usize, "file", "files")
-                        },
-                    ),
-                };
-                TempPlace {
-                    name: r.place.label().into(),
-                    path: r.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default().into(),
-                    note: r.place.note().into(),
-                    size: size.into(),
-                    detail: detail.into(),
-                    checked: r.ticked && !blocked && r.path.is_some(),
-                    blocked,
-                    available: r.path.is_some() && !blocked,
-                    warn: !r.place.ticked_by_default(),
-                }
-            })
-            .collect();
-        s.set_temp_places(ModelRc::new(VecModel::from(places)));
-        let builds: Vec<TempPlace> = c
-            .builds
-            .iter()
-            .map(|b| TempPlace {
-                name: build_name(&b.found).into(),
-                path: b.found.path.display().to_string().into(),
-                note: b.found.kind.note().into(),
-                size: format::bytes(b.found.size).into(),
-                detail: plural(b.found.files as usize, "file", "files").into(),
-                checked: b.ticked,
-                blocked: false,
-                available: true,
-                warn: false,
-            })
-            .collect();
-        s.set_builds_note(
-            match c.builds_from {
-                BuildsFrom::NoScan => "Scan a drive or folder on Analyze to list them here.",
-                BuildsFrom::Looking => "Looking through the last scan…",
-                BuildsFrom::Scan if builds.is_empty() => "None found in the last scan.",
-                BuildsFrom::Scan => "Sizes are from the last scan. A ticked folder is deleted for good; its tool makes it again when you next need it. Close editors and running builds of the project first.",
-            }
-            .into(),
-        );
-        s.set_build_places(ModelRc::new(VecModel::from(builds)));
         s.set_temp_measuring(c.temp_measuring);
-        let chosen: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(elevated)).collect();
-        let bytes: u64 = chosen.iter().map(|r| r.removable()).sum::<u64>() + c.ticked_builds().map(|b| b.size).sum::<u64>();
-        let count = chosen.len() + c.ticked_builds().count();
-        let (enabled, summary, text) = clean_button(count, bytes);
-        s.set_can_clean_temp(enabled && !c.temp_measuring);
-        s.set_temp_summary(summary.into());
-        s.set_temp_clean_text(text.into());
-        s.set_bin_known(c.bin.is_some());
         s.set_bin_any(c.bin.is_some_and(|b| b.items > 0));
         s.set_bin_size(c.bin.map(|b| format::bytes(b.bytes)).unwrap_or_default().into());
         s.set_bin_detail(c.bin.map(|b| plural(b.items as usize, "item", "items")).unwrap_or_default().into());
     });
     crate::gain::changed();
-}
-
-/// The clean button for `count` ticked locations holding `bytes` to delete: whether it is on,
-/// the summary next to the title, and its text.
-fn clean_button(count: usize, bytes: u64) -> (bool, String, String) {
-    if count == 0 {
-        return (false, String::new(), "Delete temporary files".into());
-    }
-    let text = format!("Delete from {}", plural(count, "location", "locations"));
-    if bytes == 0 {
-        return (false, "Nothing to delete".into(), text);
-    }
-    (true, format!("Up to {} can be freed", format::bytes(bytes)), text)
 }
 
 /// The operation strip, the dialog and the notice.
@@ -931,9 +824,7 @@ fn refresh_status(ui: &AppWindow) {
             Some(run) => {
                 let done = run.control.done.load(Ordering::Relaxed);
                 let total = run.control.total.load(Ordering::Relaxed);
-                s.set_op_visible(true);
                 s.set_op_lasting(run.lasting());
-                s.set_op_running(true);
                 s.set_op_label(run.op.label().into());
                 s.set_op_item(run.op.item().into());
                 let step = match &run.op {
@@ -950,10 +841,7 @@ fn refresh_status(ui: &AppWindow) {
                 s.set_op_can_cancel(run.op.cancel_text().is_some() && !run.control.cancel.load(Ordering::Relaxed));
                 s.set_op_cancel_text(run.op.cancel_text().unwrap_or("Cancel").into());
             }
-            None => {
-                s.set_op_visible(false);
-                s.set_op_running(false);
-            }
+            None => s.set_op_lasting(false),
         }
 
         match &c.notice {
@@ -1043,37 +931,26 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
                 "Delete permanently".into(),
             )
         }
-        Pending::CleanTemp(scope) if !c.chosen(*scope).1.is_empty() => {
-            let (rows, builds) = c.chosen(*scope);
-            let bytes: u64 = rows.iter().map(|r| r.removable()).chain(builds.iter().map(|b| b.size)).sum();
+        Pending::CleanTemp(Scope::Builds) => {
+            let builds = c.chosen(Scope::Builds).1;
+            let bytes: u64 = builds.iter().map(|b| b.size).sum();
             const LISTED: usize = 12;
-            let mut detail: Vec<String> = builds
-                .iter()
-                .map(|b| b.path.as_path())
-                .chain(rows.iter().filter_map(|r| r.path.as_deref()))
-                .map(|p| p.display().to_string())
-                .collect();
-            let more = detail.len().saturating_sub(LISTED);
-            detail.truncate(LISTED);
-            if more > 0 {
-                detail.push(format!("and {more} more"));
+            let mut detail: Vec<String> = builds.iter().take(LISTED).map(|b| b.path.display().to_string()).collect();
+            if builds.len() > LISTED {
+                detail.push(format!("and {} more", builds.len() - LISTED));
             }
-            let title = if rows.is_empty() {
-                format!("Delete {}?", plural(builds.len(), "build folder", "build folders"))
-            } else {
-                format!("Delete {} and temporary files?", plural(builds.len(), "build folder", "build folders"))
-            };
-            let mut body = format!(
-                "LostByte deletes up to {} for good. Nothing goes to the Recycle Bin and this cannot be undone. That includes files of your own inside packages or Cargo's folders, like deps and doc; files your programs left next to them are kept. The projects need to build or install again before they run; files in use are skipped.",
-                format::bytes(bytes)
-            );
-            if !rows.is_empty() {
-                body.push_str(" The temporary-file folders themselves stay, and in the temp folders anything changed in the last 24 hours is kept.");
-            }
-            (title, body, detail.join("\n"), "Delete for good".into())
+            (
+                format!("Delete {}?", plural(builds.len(), "build folder", "build folders")),
+                format!(
+                    "LostByte deletes up to {} for good. Nothing goes to the Recycle Bin and this cannot be undone. That includes files of your own inside packages or Cargo's folders, like deps and doc; files your programs left next to them are kept. The projects need to build or install again before they run; files in use are skipped.",
+                    format::bytes(bytes)
+                ),
+                detail.join("\n"),
+                "Delete for good".into(),
+            )
         }
-        Pending::CleanTemp(scope) => {
-            let rows = c.chosen(*scope).0;
+        Pending::CleanTemp(Scope::Temp) => {
+            let rows = c.chosen(Scope::Temp).0;
             let bytes: u64 = rows.iter().map(|r| r.removable()).sum();
             (
                 format!("Delete temporary files from {}?", plural(rows.len(), "location", "locations")),
@@ -1116,7 +993,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_work_that_takes_a_while_shows_on_analyze() {
+    fn only_work_that_takes_a_while_shows() {
         let run = |ago| OpRun {
             op: Op::Pack { items: Vec::new(), undo: false },
             control: Arc::default(),
@@ -1139,7 +1016,7 @@ mod tests {
             (Pending::Uninstall("App".into(), "app.exe".into()), false),
             (Pending::Erase(vec![item()], None), true),
             (Pending::CleanTemp(Scope::Temp), true),
-            (Pending::CleanTemp(Scope::All), true),
+            (Pending::CleanTemp(Scope::Builds), true),
             (Pending::EmptyBin { bin: Bin::default(), originals: 0 }, true),
         ] {
             assert!(p.forced(), "{p:?}");
@@ -1174,7 +1051,6 @@ mod tests {
         assert_eq!((title.as_str(), detail.as_str()), ("Delete 1 build folder?", "/code/one/target"));
         let (title, detail) = asked(Scope::Temp);
         assert_eq!((title.as_str(), detail.as_str()), ("Delete temporary files from 1 location?", "/tmp/a"));
-        assert!(asked(Scope::All).1.contains("/code/one/target\n/tmp/a"));
 
         // What costs something is only ticked by hand, and "all" does not need it.
         let (temp, builds) = (temp_sheet(), builds_sheet());
@@ -1192,6 +1068,52 @@ mod tests {
         assert_eq!((builds_sheet().gives, builds_sheet().all), (10000, 2));
         with_ctl(|c| c.temp_measuring = true);
         assert!(builds_sheet().can_act && !temp_sheet().can_act, "only what is measured can go");
+    }
+
+    /// Free up shows where each location is, what stays,
+    /// how the work goes with a way to stop it, and what came of it.
+    #[test]
+    fn free_up_shows_the_work_and_what_came_of_it() {
+        let page = crate::list_scroll_tests::Page::empty();
+        let ui = &page.ui;
+        connect(ui);
+        crate::cleanup::connect(ui);
+        let s = ui.global::<TempFilesState>();
+        let clean = ui.global::<crate::CleanState>();
+        let stats = Stats { files: 5, bytes: 5000, recent_files: 1, recent_bytes: 2048 };
+        with_ctl(|c| {
+            c.temp = vec![TempRow { place: Place::UserTemp, path: Some("/tmp/a".into()), ticked: true, stats: Some(Ok(stats)), kept: Arc::default() }];
+        });
+        ui.set_page(3);
+        ui.set_explore(true);
+        open_temp(ui);
+        assert_eq!((ui.get_page(), ui.get_explore(), clean.get_slab()), (0, false, crate::cleanup::TEMP));
+        let row = slint::Model::row_data(&clean.get_rows(), 0).unwrap();
+        assert_eq!(row.place, "/tmp/a");
+        assert!(row.note.starts_with("2.0 KB from the last 24 hours stays. "), "{}", row.note);
+
+        let clean_up = || {
+            let op = Op::CleanTemp { places: Vec::new(), builds: Vec::new(), size: 10, log: PathBuf::new() };
+            let control = Arc::new(Control::default());
+            let started = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+            update(|c| c.op = Some(OpRun { op, control: control.clone(), started }));
+            control
+        };
+        let done = || Done { ok: true, message: "Freed 3.0 KB".into(), gone: Vec::new() };
+        let control = clean_up();
+        assert!(s.get_op_lasting() && s.get_op_can_cancel());
+        s.invoke_op_cancel();
+        assert!(control.cancel.load(Ordering::Relaxed));
+        op_done(done());
+        assert!(!s.get_op_lasting());
+        assert_eq!(s.get_notice(), "Freed 3.0 KB");
+        clean.invoke_slab_chosen(crate::cleanup::BIN);
+        assert_eq!(s.get_notice(), "", "it is about the part before");
+        // Explore says it in the line at the bottom.
+        clean_up();
+        ui.set_explore(true);
+        op_done(done());
+        assert_eq!((s.get_notice().as_str(), ui.get_status().as_str()), ("", "Freed 3.0 KB"));
     }
 
     #[test]
@@ -1222,17 +1144,6 @@ mod tests {
         assert!(!skip_dialog(true, true, false));
         assert!(!skip_dialog(false, false, false));
         assert!(!skip_dialog(true, false, true));
-    }
-
-    #[test]
-    fn nothing_to_delete_turns_the_button_off() {
-        assert!(!clean_button(0, 0).0, "nothing ticked");
-        let (on, summary, text) = clean_button(1, 0);
-        assert!(!on, "a ticked location with 0 bytes to delete");
-        assert_eq!((summary.as_str(), text.as_str()), ("Nothing to delete", "Delete from 1 location"));
-        let (on, summary, text) = clean_button(2, 2048);
-        assert!(on);
-        assert_eq!((summary.as_str(), text.as_str()), ("Up to 2.0 KB can be freed", "Delete from 2 locations"));
     }
 
     #[test]

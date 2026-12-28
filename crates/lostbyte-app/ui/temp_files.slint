@@ -1,63 +1,28 @@
-// Temporary files page: the temp folders, Recent, Prefetch and the graphics shader caches
-// found on this PC, a progress strip while they are emptied and a confirmation dialog. Works
-// without a scan. The dialog and the strip also serve Analyze's "Recycle Bin…" and
-// "Uninstall…" buttons.
+// What the clean-ups of Free up and the actions of Explore share: the progress strip and the
+// question before something is deleted.
 // Rust side: src/temp_files_view.rs. Talks to Rust only through the TempFilesState global.
 
-import { ScrollView } from "std-widgets.slint";
-import { Theme, ThemedButton, ShareBar, Card, Enter, Shimmer } from "theme.slint";
-import { Prefs } from "settings.slint";
-import { Check, RowButton, InfoLine, Divider, PageHeader, CardTitle, Banner } from "widgets.slint";
-
-// One location in "Temporary files".
-export struct TempPlace {
-    name: string,
-    path: string,
-    // One line about what clearing it does.
-    note: string,
-    size: string,
-    // "1,234 files · 12 newer than 24 h kept", "Needs administrator", "Measuring…".
-    detail: string,
-    checked: bool,
-    // Needs administrator rights LostByte does not have.
-    blocked: bool,
-    // Found and readable (the check box works).
-    available: bool,
-    // Unticked by default because clearing it has a side effect.
-    warn: bool,
-}
+import { Theme, ThemedButton, ShareBar, Shimmer } from "theme.slint";
+import { Check } from "widgets.slint";
 
 export global TempFilesState {
     // One-line message after an action; empty hides it.
     in property <string> notice;
     in property <bool> notice-error;
 
-    // ---- Locations ----
-    in property <[TempPlace]> temp-places;
+    // The locations are being measured.
     in property <bool> temp-measuring;
-    in property <bool> can-clean-temp;
-    in property <string> temp-summary;
-    in property <string> temp-clean-text: "Delete temporary files";
-    callback temp-toggled(int);
-    // Build folders of the last scan (target, node_modules), and what to know about them.
-    in property <[TempPlace]> build-places;
-    in property <string> builds-note;
-    callback build-toggled(int);
     callback temp-refresh();
     // The Recycle Bin of every drive.
-    in property <bool> bin-known;
     in property <bool> bin-any;
     in property <string> bin-size;
     in property <string> bin-detail;
     callback bin-empty();
-    callback temp-clean();
     callback temp-restart-admin();
 
     // ---- Operation strip ----
-    in property <bool> op-visible;
-    // It has run for a moment: worth showing on the Analyze page too.
+    // It has run for a moment: worth showing.
     in property <bool> op-lasting;
-    in property <bool> op-running;
     in property <bool> op-can-cancel;
     in property <string> op-cancel-text: "Cancel";
     in property <string> op-label;
@@ -85,221 +50,15 @@ export global TempFilesState {
 
     callback dismiss-notice();
     callback op-cancel();
-    callback op-close();
     callback confirm-accept();
     callback confirm-cancel();
 }
 
-// Bold total on the right of a toolbar ("4.2 GB in 31 items").
-component Summary inherits Text {
-    horizontal-stretch: 1;
-    color: Theme.saving;
-    font-weight: 700;
-    font-size: Theme.font-title - 1px;
-    horizontal-alignment: right;
-    vertical-alignment: center;
-    overflow: elide;
-}
-
-component Toolbar inherits VerticalLayout {
-    padding-left: 18px;
-    padding-right: 18px;
-    padding-top: 12px;
-    padding-bottom: 12px;
-    spacing: 10px;
-}
-
-// ---------------------------------------------------------------- Locations
-
-component TempRowView inherits Rectangle {
-    in property <TempPlace> item;
-    in property <int> index;
-    callback toggled();
-    height: max(76px, row-body.preferred-height);
-    background: hover.has-hover && root.item.available ? Theme.hover.with-alpha(0.7) : transparent;
-    animate background { duration: Theme.anim-fast; }
-    hover := TouchArea {
-        enabled: root.item.available && !TempFilesState.busy;
-        mouse-cursor: self.enabled ? pointer : default;
-        clicked => { root.toggled(); }
-    }
-    Divider { x: 0; y: 0; width: parent.width; show: root.index > 0; }
-    row-body := HorizontalLayout {
-        padding-left: 18px;
-        padding-right: 18px;
-        padding-top: 12px;
-        padding-bottom: 12px;
-        spacing: 14px;
-        VerticalLayout {
-            alignment: center;
-            Check {
-                checked: root.item.checked;
-                enabled: root.item.available && !TempFilesState.busy;
-                label: root.item.name;
-                toggled => { root.toggled(); }
-            }
-        }
-        VerticalLayout {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            alignment: center;
-            spacing: 2px;
-            Text {
-                text: root.item.name;
-                color: root.item.available ? Theme.text : Theme.text-soft;
-                font-weight: 600;
-                overflow: elide;
-            }
-            Text {
-                text: root.item.path;
-                color: Theme.text-muted;
-                font-size: Theme.font-small;
-                overflow: elide;
-            }
-            Text {
-                text: root.item.note;
-                color: root.item.warn ? Theme.warn : Theme.text-faint;
-                font-size: Theme.font-small;
-                wrap: word-wrap;
-            }
-        }
-        VerticalLayout {
-            width: 260px;
-            alignment: center;
-            spacing: 2px;
-            if !root.item.blocked: Text {
-                text: root.item.size;
-                color: Theme.text;
-                font-weight: 700;
-                horizontal-alignment: right;
-            }
-            Text {
-                text: root.item.detail;
-                color: root.item.blocked ? Theme.warn : Theme.text-muted;
-                font-size: Theme.font-small;
-                horizontal-alignment: right;
-                overflow: elide;
-            }
-            if root.item.blocked: HorizontalLayout {
-                alignment: end;
-                padding-top: 4px;
-                RowButton {
-                    text: "Restart as administrator";
-                    accessible-name: "Restart LostByte as administrator to clean " + root.item.name;
-                    clicked => { TempFilesState.temp-restart-admin(); }
-                }
-            }
-        }
-    }
-}
-
-// How much is in the Recycle Bin, and the button that empties it after a question.
-component BinSection inherits VerticalLayout {
-    Divider { }
-    HorizontalLayout {
-        padding: 18px;
-        spacing: 14px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            min-width: 0px;
-            alignment: center;
-            spacing: 4px;
-            CardTitle { title: "Recycle Bin"; note: "all drives"; }
-            Text {
-                text: TempFilesState.bin-any ? "Files here still take up space until the bin is emptied." : "The Recycle Bin is empty.";
-                color: Theme.text-muted;
-                font-size: Theme.font-small;
-                wrap: word-wrap;
-            }
-        }
-        if TempFilesState.bin-any: VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            spacing: 2px;
-            Text { text: TempFilesState.bin-size; color: Theme.text; font-weight: 700; horizontal-alignment: right; }
-            Text { text: TempFilesState.bin-detail; color: Theme.text-muted; font-size: Theme.font-small; horizontal-alignment: right; }
-        }
-        if TempFilesState.bin-any: VerticalLayout {
-            horizontal-stretch: 0;
-            alignment: center;
-            ThemedButton {
-                horizontal-stretch: 0;
-                text: "Empty Recycle Bin…";
-                enabled: !TempFilesState.busy;
-                clicked => { TempFilesState.bin-empty(); }
-            }
-        }
-    }
-}
-
-component TempSection inherits Card {
-    clip: true;
-    VerticalLayout {
-        Toolbar {
-            HorizontalLayout {
-                spacing: 16px;
-                CardTitle {
-                    horizontal-stretch: 0;
-                    title: "Locations on this PC";
-                    note: TempFilesState.temp-measuring ? "Measuring…" : "";
-                }
-                Summary { text: TempFilesState.temp-summary; }
-            }
-            InfoLine {
-                text: "These locations stay: only the files inside are deleted, with any subfolders that end up empty. A ticked build folder, further down, is deleted too; its line says what is kept. Files in use are skipped and links are not followed. Everything is deleted for good, not moved to the Recycle Bin.";
-            }
-        }
-        Divider { }
-        ScrollView {
-            vertical-stretch: 1;
-            content-width: self.visible-width;
-            VerticalLayout {
-                alignment: start;
-                for p[i] in TempFilesState.temp-places: TempRowView {
-                    item: p;
-                    index: i;
-                    toggled => { TempFilesState.temp-toggled(i); }
-                }
-                Divider { }
-                Toolbar {
-                    CardTitle { title: "Build folders"; note: "target, node_modules"; }
-                    InfoLine { text: TempFilesState.builds-note; }
-                }
-                for b[i] in TempFilesState.build-places: TempRowView {
-                    item: b;
-                    index: i + 1;
-                    toggled => { TempFilesState.build-toggled(i); }
-                }
-                if TempFilesState.bin-known: BinSection { }
-            }
-        }
-        Divider { }
-        HorizontalLayout {
-            padding: 14px;
-            padding-left: 18px;
-            padding-right: 18px;
-            spacing: 10px;
-            alignment: end;
-            ThemedButton {
-                text: "Measure again";
-                enabled: !TempFilesState.temp-measuring && !TempFilesState.busy;
-                clicked => { TempFilesState.temp-refresh(); }
-            }
-            ThemedButton {
-                text: TempFilesState.temp-clean-text + "…";
-                primary: true;
-                enabled: TempFilesState.can-clean-temp && !TempFilesState.busy;
-                clicked => { TempFilesState.temp-clean(); }
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- Shared pieces
-
-export component OpStrip inherits Card {
+export component OpStrip inherits Rectangle {
     clip: true;
     vertical-stretch: 0;
+    accessible-role: groupbox;
+    accessible-label: TempFilesState.op-step;
     HorizontalLayout {
         padding-left: 18px;
         padding-right: 16px;
@@ -313,7 +72,7 @@ export component OpStrip inherits Card {
                 font-size: Theme.font-small;
                 font-weight: 700;
                 letter-spacing: 0.6px;
-                color: TempFilesState.op-running ? Theme.accent : Theme.text-muted;
+                color: Theme.accent;
                 min-width: 96px;
             }
         }
@@ -343,24 +102,15 @@ export component OpStrip inherits Card {
                     accessible-label: "Progress of " + TempFilesState.op-item;
                     accessible-value: round(TempFilesState.op-progress * 100) + "%";
                 }
-                if TempFilesState.op-running: Shimmer { width: parent.width; height: parent.height; radius: 3px; background: transparent; }
+                Shimmer { width: parent.width; height: parent.height; radius: 3px; background: transparent; }
             }
         }
-        if TempFilesState.op-running && TempFilesState.op-can-cancel: VerticalLayout {
+        if TempFilesState.op-can-cancel: VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
             ThemedButton {
                 text: TempFilesState.op-cancel-text;
                 clicked => { TempFilesState.op-cancel(); }
-            }
-        }
-        if !TempFilesState.op-running: VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            ThemedButton {
-                text: "Close";
-                accessible-name: "Close the summary";
-                clicked => { TempFilesState.op-close(); }
             }
         }
     }
@@ -480,36 +230,5 @@ export component ConfirmDialog inherits Rectangle {
     init => {
         here = 1;
         cancel-btn.focus();
-    }
-}
-
-export component TempFilesPage inherits Rectangle {
-    VerticalLayout {
-        padding-top: 18px;
-        padding-bottom: 14px;
-        padding-left: max(16px, (root.width - 1080px) / 2);
-        padding-right: max(16px, (root.width - 1080px) / 2);
-        spacing: 12px;
-
-        Enter { delay: 0ms; height: head-card.preferred-height;
-            head-card := Card {
-                vertical-stretch: 0;
-                PageHeader {
-                    title: "Temporary files";
-                    subtitle: "Files programs and Windows leave behind. They are deleted for good, not moved to the Recycle Bin.";
-                }
-            }
-        }
-        if TempFilesState.notice != "": Banner {
-            text: TempFilesState.notice;
-            tone: TempFilesState.notice-error ? Theme.danger : Theme.ok;
-            closed => { TempFilesState.dismiss-notice(); }
-        }
-        Enter { delay: 70ms; vertical-stretch: 1;
-            places-card := TempSection { vertical-stretch: 1; }
-        }
-        if TempFilesState.op-visible: Enter { delay: 0ms; height: op-card.preferred-height;
-            op-card := OpStrip { }
-        }
     }
 }

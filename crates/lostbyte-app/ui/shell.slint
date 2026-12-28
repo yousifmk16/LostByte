@@ -266,7 +266,7 @@ export component TopBar inherits Rectangle {
 
     // Too narrow for everything.
     in property <bool> tight;
-    property <string> page-title: page == 1 ? "Schedule" : page == 2 ? "Temporary files" : page == 3 ? "History" : "Settings";
+    property <string> page-title: page == 1 ? "Schedule" : page == 3 ? "History" : "Settings";
 
     height: 60px;
     background: Theme.window;
@@ -593,11 +593,11 @@ export component AppMenu inherits VerticalLayout {
     callback export-csv();
     callback done();
     property <int> current: -1;
-    property <int> last: root.can-export ? 4 : 3;
+    property <int> last: root.can-export ? 3 : 2;
     function choose(i: int) {
-        if (i >= 0 && i <= 2) { root.open-page(i + 2); root.done(); }
-        if (i == 3) { Prefs.show-hidden = !Prefs.show-hidden; Prefs.changed(); }
-        if (i == 4 && root.can-export) { root.export-csv(); root.done(); }
+        if (i == 0 || i == 1) { root.open-page(i + 3); root.done(); }
+        if (i == 2) { Prefs.show-hidden = !Prefs.show-hidden; Prefs.changed(); }
+        if (i == 3 && root.can-export) { root.export-csv(); root.done(); }
     }
     padding: 6px;
     FocusScope {
@@ -611,20 +611,19 @@ export component AppMenu inherits VerticalLayout {
             reject
         }
     }
-    AppMenuRow { text: "Temporary files"; current: root.current == 0; entered => { root.current = 0; } chosen => { root.choose(0); } }
-    AppMenuRow { text: "History"; detail: HistoryState.badge; current: root.current == 1; entered => { root.current = 1; } chosen => { root.choose(1); } }
-    AppMenuRow { text: "Settings"; current: root.current == 2; entered => { root.current = 2; } chosen => { root.choose(2); } }
+    AppMenuRow { text: "History"; detail: HistoryState.badge; current: root.current == 0; entered => { root.current = 0; } chosen => { root.choose(0); } }
+    AppMenuRow { text: "Settings"; current: root.current == 1; entered => { root.current = 1; } chosen => { root.choose(1); } }
     Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.line; } }
     AppMenuRow {
         text: "Show hidden and Windows files";
         detail: root.hidden-text;
         has-switch: true;
         on: Prefs.show-hidden;
-        current: root.current == 3;
-        entered => { root.current = 3; }
-        chosen => { root.choose(3); }
+        current: root.current == 2;
+        entered => { root.current = 2; }
+        chosen => { root.choose(2); }
     }
-    AppMenuRow { text: "Export CSV to Documents"; enabled: root.can-export; current: root.current == 4; entered => { root.current = 4; } chosen => { root.choose(4); } }
+    AppMenuRow { text: "Export CSV to Documents"; enabled: root.can-export; current: root.current == 3; entered => { root.current = 3; } chosen => { root.choose(3); } }
 }
 
 // The line at the bottom of every page: what happened last, the drive, and a run that goes on.
