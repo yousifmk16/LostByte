@@ -1,9 +1,10 @@
 //! Scan cache: a scanned volume or folder saved as a compact binary file, so the app can show
 //! the last result at startup and the USN journal can bring it up to date without a full scan.
 //!
-//! What is stored is the [`RecordTable`] (file records by NTFS record number; for a folder walk,
-//! by node id) plus a header: the scanned path, the volume serial, the scan method, when it was
-//! saved, and for an MFT scan the USN journal id and the next USN to read.
+//! What is stored is the [`RecordTable`] (file records by NTFS record number; for a walk of a
+//! folder, by their place in the walk) plus a header: the scanned path, the volume serial, the
+//! scan method, when it was saved, and for a scan of a whole NTFS drive the USN journal id and the
+//! next USN to read.
 //!
 //! Files live in `%LOCALAPPDATA%\LostByte\cache\` on Windows (`$XDG_CACHE_HOME/lostbyte` or
 //! `~/.cache/lostbyte` elsewhere), one per path: `vol-C.lbcache` for a drive root,
@@ -14,7 +15,9 @@
 //! `i64 next_usn`, `u64 volume_serial`, `i64 saved_at`, `u64 skipped`, `u64 root`,
 //! `u32 path_len`, path bytes, `u64 count`, then `count` records sorted by number, each
 //! `varint number_delta`, `varint parent`, `varint size`, `zigzag varint modified`, `u8 flags` (1 folder, 2 hidden),
-//! `varint name_len`, name bytes (UTF-8); then a `u64` checksum of everything before it.
+//! `varint name_len`, name bytes (UTF-8); then the other names of files with several (hard links
+//! found by a folder walk): `varint count`, each `varint number`, `varint parent`,
+//! `varint name_len`, name bytes; then a `u64` checksum of everything before it.
 //! Any mismatch (magic, version, checksum, truncation) makes the file unreadable, and a scan
 //! starts over.
 
@@ -24,12 +27,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::scan::records::{FileRecord, MAX_RECORD_NUMBER, RecordTable};
+use crate::scan::records::{FileRecord, MAX_RECORD_NUMBER, RECORD_NUMBER_MASK, RecordTable};
+use crate::scan::relist::Link;
+use crate::scan::walk::Walked;
 use crate::scan::{Method, ScanResult};
 use crate::tree::{NO_PARENT, NodeId, Tree};
 
 pub const MAGIC: [u8; 8] = *b"LSTBCACH";
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 const EXTENSION: &str = "lbcache";
 
 /// Where to resume reading the USN journal.
@@ -48,7 +53,7 @@ pub struct CacheHeader {
     pub method: Method,
     /// Seconds since the Unix epoch.
     pub saved_at: i64,
-    /// Set for MFT scans: where the journal stood when the records were read.
+    /// Set for scans of a whole NTFS drive: where the journal stood when the scan began.
     pub journal: Option<JournalState>,
     /// The scan's `skipped` count when it was saved.
     pub skipped: u64,
@@ -59,6 +64,8 @@ pub struct CacheHeader {
 pub struct VolumeCache {
     pub header: CacheHeader,
     pub table: RecordTable,
+    /// The other names of files with several (only a folder walk finds them).
+    pub links: Vec<Link>,
 }
 
 #[derive(Debug)]
@@ -121,18 +128,42 @@ pub fn now() -> i64 {
 }
 
 impl VolumeCache {
-    /// A cache of a scan that has no record numbers (a folder walk, or any finished tree).
-    pub fn from_scan(path: &Path, result: &ScanResult) -> Self {
+    /// A cache of a folder walk. `volume` is the serial number and journal position (taken before
+    /// the walk) when `path` is a whole NTFS drive: its items are then kept by their record
+    /// numbers, and [`crate::scan::journal::rescan`] can bring them up to date.
+    pub fn from_walk(path: &Path, walked: Walked, volume: Option<(u64, JournalState)>) -> Self {
+        let count = walked.entries.len();
+        let numbers = volume.as_ref().and_then(|_| record_numbers(&walked.ids, max_dense_number(count)));
+        let volume = volume.filter(|_| numbers.is_some());
+        let numbers = numbers.unwrap_or_else(|| (0..count as u64).collect());
+        let last = numbers.iter().copied().max().unwrap_or(0);
+        let mut slots: Vec<Option<FileRecord>> = Vec::new();
+        slots.resize_with(last as usize + 1, || None);
+        let number = |entry: NodeId| numbers.get(entry as usize).copied().unwrap_or(u64::MAX);
+        let mut root_name: Box<str> = Box::default();
+        for (i, e) in walked.entries.into_iter().enumerate() {
+            if i == 0 {
+                root_name = e.name;
+                continue;
+            }
+            let record = FileRecord { name: e.name, parent: number(e.parent), size: e.size, is_dir: e.is_dir, hidden: e.hidden, modified: e.modified };
+            slots[numbers[i] as usize] = Some(record);
+        }
+        let links = match volume {
+            Some(_) => walked.links.into_iter().map(|(file, parent, name)| Link { number: number(file), parent: number(parent), name }).collect(),
+            None => Vec::new(),
+        };
         VolumeCache {
             header: CacheHeader {
                 path: cache_key(path),
-                volume_serial: 0,
-                method: result.method,
+                volume_serial: volume.map_or(0, |v| v.0),
+                method: Method::Walk,
                 saved_at: now(),
-                journal: None,
-                skipped: result.skipped,
+                journal: volume.map(|v| v.1),
+                skipped: walked.skipped,
             },
-            table: RecordTable::from_tree(&result.tree),
+            table: RecordTable::from_slots(slots, number(0), &root_name),
+            links,
         }
     }
 
@@ -218,6 +249,13 @@ impl VolumeCache {
             put_varint(&mut out, r.name.len() as u64);
             out.extend_from_slice(r.name.as_bytes());
         }
+        put_varint(&mut out, self.links.len() as u64);
+        for l in &self.links {
+            put_varint(&mut out, l.number);
+            put_varint(&mut out, l.parent);
+            put_varint(&mut out, l.name.len() as u64);
+            out.extend_from_slice(l.name.as_bytes());
+        }
         let sum = checksum(&out);
         out.extend_from_slice(&sum.to_le_bytes());
         out
@@ -233,6 +271,8 @@ impl VolumeCache {
             Ok(())
         })?;
 
+        let links = r.links()?;
+
         let last = records.last().map_or(0, |(n, _)| *n);
         if last > max_dense_number(records.len()) {
             return Err(bad("record numbers too sparse"));
@@ -243,7 +283,7 @@ impl VolumeCache {
         for (n, rec) in records {
             table.insert(n, rec).map_err(|_| bad("record number out of range"))?;
         }
-        Ok(VolumeCache { header, table })
+        Ok(VolumeCache { header, table, links })
     }
 
     /// Decodes straight to the scan result, as `decode(bytes)?.to_result()` gives it but
@@ -258,6 +298,7 @@ impl VolumeCache {
             raws.push(raw);
             Ok(())
         })?;
+        r.links()?;
         let Ok(root_at) = numbers.binary_search(&root) else { return Err(bad("root record missing")) };
 
         // Node 0 is the root, then every other record in number order.
@@ -386,6 +427,23 @@ fn max_dense_number(count: usize) -> u64 {
     (count as u64).saturating_mul(4).saturating_add(1 << 20).min(32_000_000)
 }
 
+/// The NTFS record number of each entry of a walk of a whole drive, from the file ids. `None`
+/// when these are not the numbers of an NTFS drive, or are higher than `highest`.
+fn record_numbers(ids: &[u128], highest: u64) -> Option<Vec<u64>> {
+    /// The root folder of every NTFS drive.
+    const ROOT: u64 = 5;
+    let mut numbers: Vec<u64> = Vec::with_capacity(ids.len());
+    for (i, &id) in ids.iter().enumerate() {
+        let number = if i == 0 { ROOT } else { u64::try_from(id).ok()? & RECORD_NUMBER_MASK };
+        if number == 0 || number > highest || (i > 0 && number == ROOT) {
+            return None;
+        }
+        numbers.push(number);
+    }
+    let mut seen = vec![false; highest as usize + 1];
+    numbers.iter().all(|&n| !std::mem::replace(&mut seen[n as usize], true)).then_some(numbers)
+}
+
 /// One record as stored, its name as `(offset, length)` in the body.
 struct RawRecord {
     parent: u64,
@@ -431,7 +489,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    /// Reads the `count` records that end the file, handing each one with its number to `keep`.
+    /// Reads `count` records, handing each one with its number to `keep`.
     fn records(
         &mut self,
         count: u64,
@@ -450,10 +508,25 @@ impl<'a> Reader<'a> {
             }
             keep(self, number, raw)?;
         }
-        if self.pos != self.b.len() {
-            return bad("trailing bytes");
-        }
         Ok(())
+    }
+
+    /// Reads the other names of files, which end the file.
+    fn links(&mut self) -> Result<Vec<Link>, CacheError> {
+        let count = self.varint()?;
+        // Each takes at least 3 bytes: refuses absurd counts before allocating.
+        if count > (self.b.len() - self.pos) as u64 / 3 {
+            return Err(CacheError::Format("link count larger than the file".into()));
+        }
+        let mut links = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let (number, parent, len) = (self.varint()?, self.varint()?, self.varint()?);
+            links.push(Link { number, parent, name: self.str(len as usize)?.into() });
+        }
+        if self.pos != self.b.len() {
+            return Err(CacheError::Format("trailing bytes".into()));
+        }
+        Ok(links)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], CacheError> {
@@ -557,6 +630,30 @@ mod tests {
                 skipped: 2,
             },
             table: t,
+            links: vec![Link { number: 40, parent: 5, name: "zweiter Name ü".into() }, Link { number: 40, parent: 30, name: "c.bin".into() }],
+        }
+    }
+
+    #[test]
+    fn a_walk_of_a_drive_is_kept_by_record_numbers() {
+        use crate::tree::RawEntry;
+        let e = |name: &str, parent, is_dir| RawEntry { name: name.into(), parent, size: 4, is_dir, hidden: false, modified: 1 };
+        let walked = |ids: Vec<u128>| Walked {
+            entries: vec![e("X:\\", NO_PARENT, true), e("docs", 0, true), e("a.txt", 1, false)],
+            ids,
+            links: vec![(2, 0, "b.txt".into())],
+            skipped: 3,
+        };
+        let position = JournalState { journal_id: 8, next_usn: 9 };
+        let c = VolumeCache::from_walk(Path::new("X:\\"), walked(vec![0, 30 | 7 << 48, 41 | 2 << 48]), Some((77, position)));
+        assert_eq!((c.header.journal, c.header.volume_serial, c.header.skipped), (Some(position), 77, 3));
+        assert_eq!((c.table.root(), c.table.get(41).unwrap().parent, c.table.get(30).unwrap().parent), (5, 30, 5));
+        assert_eq!(c.links, [Link { number: 41, parent: 5, name: "b.txt".into() }]);
+        // Ids that are not record numbers: kept in walk order, and never brought up to date.
+        for ids in [vec![0, 30, 30], vec![0, 30, 0], vec![0, 5, 41], vec![0, 1 << 70, 41], vec![0, 30, 1 << 40]] {
+            let c = VolumeCache::from_walk(Path::new("X:\\"), walked(ids), Some((77, position)));
+            assert_eq!((c.header.journal, c.links.len(), c.table.get(2).unwrap().parent), (None, 0, 1));
+            assert_eq!(c.to_result().tree.node(0).size, 4);
         }
     }
 
@@ -668,6 +765,7 @@ mod tests {
             put_varint(&mut out, name.len() as u64);
             out.extend_from_slice(name);
         }
+        put_varint(&mut out, 0);
         let sum = checksum(&out);
         out.extend_from_slice(&sum.to_le_bytes());
         out
@@ -691,6 +789,14 @@ mod tests {
         both_refuse(&raw_cache(0, 1, &[(1, 0, 0, b"R")]));
         both_refuse(&raw_cache(0, 1 << 40, &[(0, 0, 0, b"R")]));
         both_refuse(&raw_cache(0, 1, &[(0, 0, 0, &[0xff, 0xfe])]));
+
+        // More links than the file can hold.
+        let mut links = raw_cache(0, 1, &[(0, 0, 0, b"R")]);
+        links.truncate(links.len() - 9);
+        put_varint(&mut links, 1 << 60);
+        let sum = checksum(&links);
+        links.extend_from_slice(&sum.to_le_bytes());
+        both_refuse(&links);
     }
 
     #[test]
@@ -703,7 +809,9 @@ mod tests {
 
     #[test]
     fn garbled_caches_with_valid_checksums_never_panic() {
-        let base = odd_table(5, 6..400).encode();
+        let mut base = odd_table(5, 6..400);
+        base.links = sample().links;
+        let base = base.encode();
         let reseal = |mut b: Vec<u8>| {
             if b.len() >= 8 {
                 let n = b.len() - 8;
@@ -745,8 +853,8 @@ mod tests {
         fs::create_dir_all(scanned.join("sub")).unwrap();
         fs::write(scanned.join("sub/f.bin"), [0u8; 123]).unwrap();
         fs::write(scanned.join("g.txt"), [0u8; 4]).unwrap();
-        let result = crate::scan::walk::scan(&scanned, &crate::scan::Progress::default()).unwrap();
-        let c = VolumeCache::from_scan(&scanned, &result);
+        let (result, walked) = crate::scan::walk::scan_records(&scanned, &crate::scan::Progress::default()).unwrap();
+        let c = VolumeCache::from_walk(&scanned, walked, None);
         assert!(c.header.journal.is_none());
         let file = c.save(&dir).unwrap();
         assert!(file.file_name().unwrap().to_str().unwrap().starts_with("dir-"));
@@ -803,6 +911,7 @@ mod tests {
                 skipped: 0,
             },
             table: t,
+            links: Vec::new(),
         };
 
         let s = Instant::now();

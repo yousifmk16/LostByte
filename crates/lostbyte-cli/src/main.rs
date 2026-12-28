@@ -307,6 +307,8 @@ fn run_scan(args: &Args) -> Result<scan::Timed, scan::ScanError> {
     let progress = scan::Progress::default();
     let Some(dir) = &args.cache_dir else { return scan::scan(&args.path, &progress) };
     let cached = scan::scan_with_cache_in(&args.path, &progress, dir)?;
+    // Saved in the background, which ends with the program.
+    scan::flush_cache_saves();
     let from = match &cached.source {
         scan::Source::FullScan => "full scan".to_string(),
         scan::Source::Journal(s) => format!("journal ({} records)", s.records),
