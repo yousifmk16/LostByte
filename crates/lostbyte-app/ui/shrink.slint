@@ -1345,10 +1345,10 @@ export component CpuLimit inherits VerticalLayout {
     HorizontalLayout {
         spacing: 8px;
         if root.show-title: Text {
-            text: "CPU LIMIT";
+            text: Theme.modern ? "CPU limit" : "CPU LIMIT";
             font-size: Theme.font-small;
             font-weight: 700;
-            letter-spacing: 0.9px;
+            letter-spacing: Theme.modern ? 0px : 0.9px;
             color: Theme.text-muted;
             vertical-alignment: center;
         }
