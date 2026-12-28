@@ -8,13 +8,13 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
-use slint::{ComponentHandle, Timer, Weak};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel, Weak};
 
 use crate::analyze_lists::norm_path;
-use crate::{AppWindow, GainPart, GainState};
+use crate::{AppWindow, GainPart, GainShown, GainState, Theme};
 
 /// Something that can go or shrink.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,6 +133,90 @@ thread_local! {
     static COUNTED: RefCell<Counted> = RefCell::default();
 }
 
+/// How long the numbers count to new ones.
+const COUNT_MS: f32 = 420.0;
+
+/// What is on show: bytes and share of the four parts, and the total.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct Shown {
+    parts: [(f64, f32); 4],
+    total: f64,
+}
+
+impl Shown {
+    /// `t`: 0 is `self`, 1 is `to`.
+    fn towards(&self, to: &Shown, t: f32) -> Shown {
+        let bytes = |a: f64, b: f64| a + (b - a) * f64::from(t);
+        let part = |i: usize| (bytes(self.parts[i].0, to.parts[i].0), self.parts[i].1 + (to.parts[i].1 - self.parts[i].1) * t);
+        Shown { parts: std::array::from_fn(part), total: bytes(self.total, to.total) }
+    }
+}
+
+#[derive(Default)]
+struct Counting {
+    from: Shown,
+    now: Shown,
+    to: Shown,
+    began: Option<Instant>,
+    timer: Timer,
+}
+
+thread_local! {
+    static COUNTING: RefCell<Counting> = RefCell::default();
+}
+
+/// Lets the numbers go to `to`, from where they are.
+fn count_to(ui: &AppWindow, to: Shown) {
+    let same = COUNTING.with_borrow(|c| c.to == to && c.began.is_some());
+    if !same {
+        COUNTING.with_borrow_mut(|c| c.to = to);
+        start_counting(ui);
+    }
+}
+
+/// Counts part `i` up from nothing, for a tile that was just pressed.
+pub fn count_again(ui: &AppWindow, i: usize) {
+    COUNTING.with_borrow_mut(|c| c.now.parts[i] = (0.0, 0.0));
+    start_counting(ui);
+}
+
+fn start_counting(ui: &AppWindow) {
+    let time = COUNT_MS * ui.global::<Theme>().get_motion();
+    let weak = ui.as_weak();
+    let step = move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let now = COUNTING.with_borrow_mut(|c| {
+            let t = c.began.map_or(1.0, |b| b.elapsed().as_secs_f32() * 1000.0 / time.max(0.01)).min(1.0);
+            if t >= 1.0 {
+                c.timer.stop();
+            }
+            c.now = if t >= 1.0 { c.to } else { c.from.towards(&c.to, 1.0 - (1.0 - t).powi(4)) };
+            c.now
+        });
+        put(&ui, &now);
+    };
+    COUNTING.with_borrow_mut(|c| {
+        c.from = c.now;
+        c.began = Some(Instant::now());
+    });
+    if time > 0.0 {
+        let every = Duration::from_millis(8);
+        COUNTING.with_borrow(|c| c.timer.start(TimerMode::Repeated, every, step.clone()));
+    }
+    step();
+}
+
+fn put(ui: &AppWindow, now: &Shown) {
+    let s = ui.global::<GainState>();
+    let total = format::bytes(now.total.round() as u64);
+    let (number, unit) = total.split_once(' ').unwrap_or((&total, ""));
+    s.set_shown_number(number.into());
+    s.set_shown_unit(unit.into());
+    s.set_shown_total(total.as_str().into());
+    let parts = now.parts.map(|(bytes, share)| GainShown { size: format::bytes(bytes.round() as u64).into(), share });
+    s.set_shown(ModelRc::new(VecModel::from(parts.to_vec())));
+}
+
 /// Starts keeping the numbers. Without this call nothing is measured or shown.
 pub fn connect(ui: &AppWindow) {
     UI.with(|u| *u.borrow_mut() = Some(ui.as_weak()));
@@ -196,6 +280,8 @@ fn show(ui: &AppWindow) {
     s.set_builds(row(g.builds));
     s.set_temp(row(g.temp));
     s.set_bin(row(g.bin));
+    let part = |p: Part| (p.bytes as f64, if total == 0 { 0.0 } else { (p.bytes as f64 / total as f64) as f32 });
+    count_to(ui, Shown { parts: [part(g.shrink), part(g.builds), part(g.temp), part(g.bin)], total: total as f64 });
     crate::cleanup::refresh(ui);
 }
 
@@ -210,6 +296,15 @@ mod tests {
 
     fn p(path: &str, bytes: u64, ticked: bool, suggested: bool) -> Piece {
         piece(Path::new(path), bytes, ticked, suggested)
+    }
+
+    #[test]
+    fn numbers_count_from_where_they_are() {
+        let a = Shown { parts: [(0.0, 0.0), (10.0, 0.5), (0.0, 0.0), (10.0, 0.5)], total: 20.0 };
+        let b = Shown { parts: [(100.0, 1.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)], total: 100.0 };
+        assert_eq!((a.towards(&b, 0.0), a.towards(&b, 1.0)), (a, b));
+        let half = a.towards(&b, 0.5);
+        assert_eq!((half.parts[0], half.parts[1], half.total), ((50.0, 0.5), (5.0, 0.25), 60.0));
     }
 
     #[test]

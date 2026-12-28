@@ -446,16 +446,16 @@ export component Banner inherits Rectangle {
     in property <color> tone: Theme.accent;
     in property <string> close-label: "Dismiss";
     callback closed();
-    property <bool> shown;
+    property <float> here: 0;
     vertical-stretch: 0;
     background: Theme.card.mix(tone, 0.92);
     border-radius: Theme.radius-large;
     border-width: 1px;
     border-color: tone.with-alpha(0.45);
     clip: true;
-    opacity: shown ? 1 : 0;
-    animate opacity { duration: Theme.anim; easing: ease-out; }
-    init => { shown = true; }
+    opacity: here;
+    animate here { duration: Theme.anim; easing: ease-out; }
+    init => { here = 1; }
     accessible-role: AccessibleRole.text;
     accessible-label: text;
     Rectangle {

@@ -160,7 +160,7 @@ export global Theme {
     out property <duration> anim: 120ms * motion;
     out property <duration> anim-slow: 140ms * motion;
     // Entrances (popups, disclosures, row slides).
-    out property <duration> anim-enter: 140ms * motion;
+    out property <duration> anim-enter: 180ms * motion;
     // Highlights that glide (tabs, segments, the tree selection).
     out property <duration> anim-glide: 140ms * motion;
     // The CPU limit switch stretching into a slider.
@@ -270,15 +270,29 @@ export component Card inherits Rectangle {
 export component Enter inherits Rectangle {
     in property <length> lift: 8px;
     in property <duration> delay: 0ms;
-    property <bool> shown;
-    init => { shown = true; }
+    property <float> here: 0;
+    init => { here = 1; }
+    animate here { duration: Theme.anim-enter; delay: root.delay * Theme.motion / 2; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     Rectangle {
-        y: root.shown || Theme.motion == 0 ? 0px : root.lift;
+        y: Theme.animate ? (1 - root.here) * root.lift : 0px;
         width: parent.width;
         height: parent.height;
-        animate y { duration: Theme.anim-enter; delay: root.delay; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+        opacity: Theme.animate ? root.here : 1;
         @children
     }
+}
+
+// Goes from 0 to 1 whenever `of` changes, for something that stays and shows another thing.
+// Changing again on the way starts anew without a jump back.
+export component Again inherits Rectangle {
+    in property <int> of;
+    property <bool> odd;
+    property <float> side: odd ? 1 : 0;
+    animate side { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    out property <float> here: !Theme.animate ? 1 : odd ? side : 1 - side;
+    changed of => { root.odd = !root.odd; }
+    width: 0px;
+    height: 0px;
 }
 
 // Lightweight moving highlight sweep for progress that is running (clipped by the parent's shape).

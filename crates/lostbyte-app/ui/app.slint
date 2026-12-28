@@ -8,7 +8,7 @@ import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
 import { MapView, MapLine, MapTip, Frac } from "map.slint";
-import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainState } from "shell.slint";
+import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainShown, GainState } from "shell.slint";
 import { Dock, TypeRow, PickFacts } from "dock.slint";
 import { CleanUp, CleanState, CleanRow, CleanDrive, CleanTile } from "cleanup.slint";
 import { ChooseMode } from "choose.slint";
@@ -70,7 +70,8 @@ global Metrics {
     // Height of the folder name strip on first-level treemap frames (Rust reserves it).
 }
 
-component PageFade inherits Rectangle {
+component PageFade inherits Enter {
+    lift: 12px;
     @children
 }
 
@@ -374,6 +375,11 @@ component SplitHandle inherits Rectangle {
 
 // The list beside the map: all folders, or the biggest files.
 component ListPanel inherits Rectangle {
+    // It comes in from the edge it belongs to.
+    out property <float> here: 0;
+    init => { here = 1; }
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    opacity: here;
     in property <[TreeRow]> rows;
     in property <int> selected-row;
     in property <bool> multi;
@@ -848,6 +854,7 @@ export component AppWindow inherits Window {
         height: kinds-body.preferred-height;
         close-policy: close-on-click-outside;
         PopBody {
+            lift: 10px;
             kinds-body := VerticalLayout {
                 padding: 12px;
                 spacing: 4px;
@@ -896,6 +903,7 @@ export component AppWindow inherits Window {
         height: act-body.preferred-height + 2px;
         close-policy: close-on-click-outside;
         PopBody {
+            lift: 10px;
             act-body := VerticalLayout {
                 padding: 18px;
                 spacing: 14px;
@@ -1244,7 +1252,7 @@ export component AppWindow inherits Window {
                     key(name, ctrl, shift) => { return root.map-key(name, ctrl, shift); }
                 }
                 if root.list-open && (root.has-tree || root.scanning): ListPanel {
-                    x: 8px;
+                    x: 8px - (1 - self.here) * 28px;
                     y: 0px;
                     width: map.list-w;
                     height: map.height;
