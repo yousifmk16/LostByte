@@ -3,6 +3,7 @@
 
 pub mod labels;
 pub mod light;
+pub mod motion;
 pub mod moves;
 pub mod view;
 
@@ -11,10 +12,12 @@ use std::collections::HashSet;
 use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};
 use lostbyte_core::treemap::{Nest, Nested, Rect, layout_nested};
-use slint::{Rgba8Pixel, SharedPixelBuffer};
+use rayon::prelude::*;
+use slint::{Rgb8Pixel, SharedPixelBuffer};
 
 use crate::filetype::{Bucket, bucket_for_name};
 use light::Lens;
+use motion::Shown;
 
 /// What the map is drawn with. Colors are RGB.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -117,8 +120,14 @@ pub struct Coat {
     color: [u8; 3],
     /// Share of the block, from the bottom, that can be freed.
     lit: f32,
-    /// Marks a block of which a good part can be freed.
-    corner: bool,
+    /// Marks a block of which a good part can be freed: 1, or less while the mark grows.
+    corner: f32,
+}
+
+impl Coat {
+    pub fn plain(color: [u8; 3]) -> Coat {
+        Coat { color, lit: 0.0, corner: 0.0 }
+    }
 }
 
 /// What the map lights up, with the numbers for it.
@@ -139,6 +148,8 @@ pub struct Drawn {
     pub coats: Vec<Coat>,
     /// In physical pixels.
     pub blocks: Vec<Nested>,
+    /// See [`motion::Shown::key`].
+    pub keys: Vec<u64>,
     pub lines: Vec<Line>,
 }
 
@@ -166,7 +177,7 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
     let mut coats = Vec::with_capacity(blocks.len());
     for b in &blocks {
         if b.head.is_some() {
-            coats.push(Coat { color: look.shells[usize::from(b.depth).min(look.shells.len() - 1)], lit: 0.0, corner: false });
+            coats.push(Coat { color: look.shells[usize::from(b.depth).min(look.shells.len() - 1)], lit: 0.0, corner: 0.0 });
             write_name(tree, b, scale, On::Shell, None, &mut lines);
             continue;
         }
@@ -185,8 +196,8 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
             None => part,
         };
         let coat = match part {
-            Some(0) => Coat { color: look.unlit, lit: 0.0, corner: false },
-            Some(f) => Coat { color: look.free_dull, lit: (f as f64 / b.size.max(1) as f64).min(1.0) as f32, corner: false },
+            Some(0) => Coat { color: look.unlit, lit: 0.0, corner: 0.0 },
+            Some(f) => Coat { color: look.free_dull, lit: (f as f64 / b.size.max(1) as f64).min(1.0) as f32, corner: 0.0 },
             None => {
                 let some = (0..3).map(free).fold(0, u64::saturating_add);
                 let corner = lit.lens == Lens::None && b.rect.w.min(b.rect.h) >= 30.0 * scale && some as f64 >= b.size as f64 * CORNER_SHARE && some > 0;
@@ -194,7 +205,7 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
                     (Some(now), Lens::None) => look.aged(tree.node(b.node).modified, now),
                     _ => look.kinds[kind as usize],
                 };
-                Coat { color, lit: 0.0, corner }
+                Coat { color, lit: 0.0, corner: f32::from(corner) }
             }
         };
         coats.push(coat);
@@ -203,31 +214,67 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
         let of = part.filter(|&f| f > 0 && coat.lit < 0.98);
         write_name(tree, b, scale, on, of, &mut lines);
     }
-    Drawn { coats, blocks, lines }
+    let keys = motion::keys(&blocks, &tree.path(focus), |b| tree.with_name(b.node, |n| motion::hash(0, n.as_bytes())));
+    Drawn { coats, blocks, keys, lines }
 }
 
-/// Paints the blocks. `rise` goes from 0 to 1 while the light comes up.
-pub fn paint(blocks: &[Nested], coats: &[Coat], w: u32, h: u32, scale: f32, look: &Look, rise: f32) -> SharedPixelBuffer<Rgba8Pixel> {
-    let (w, h) = (w.max(1), h.max(1));
-    let mut image = SharedPixelBuffer::<Rgba8Pixel>::new(w, h);
-    let g = look.ground;
-    let px = image.make_mut_slice();
-    px.fill(Rgba8Pixel { r: g[0], g: g[1], b: g[2], a: 255 });
-    let (pw, ph) = (w as usize, h as usize);
-    for (b, c) in blocks.iter().zip(coats) {
-        let radius = 3.0 * scale;
-        fill_block(px, pw, ph, &b.rect, radius, c.color, b.rect.y);
-        if c.lit > 0.0 && rise > 0.0 {
-            fill_block(px, pw, ph, &b.rect, radius, look.free, b.rect.y + b.rect.h * (1.0 - c.lit * rise));
-        }
-        if look.cushion && b.head.is_none() && c.color != look.unlit {
-            shade_block(px, pw, ph, &b.rect);
-        }
-        if c.corner {
-            fill_corner(px, pw, ph, &b.rect, radius, 14.0 * scale, look.free);
-        }
-    }
+/// Rows of the picture that one processor core paints.
+struct Band<'a> {
+    px: &'a mut [Rgb8Pixel],
+    w: usize,
+    /// The first row, and the one after the last.
+    top: usize,
+    end: usize,
+}
+
+/// A picture of `blocks`, `w` by `h` physical pixels.
+#[cfg(test)]
+pub fn paint(blocks: &[Shown], w: u32, h: u32, scale: f32, look: &Look, moving: bool) -> SharedPixelBuffer<Rgb8Pixel> {
+    let mut image = SharedPixelBuffer::<Rgb8Pixel>::new(w.max(1), h.max(1));
+    paint_into(&mut image, blocks, scale, look, moving);
     image
+}
+
+/// Paints `blocks` over what is in `image`. At rest their edges are put on whole pixels; while
+/// they are `moving` the edges are blended, so that slow blocks do not jump from pixel to pixel.
+pub fn paint_into(image: &mut SharedPixelBuffer<Rgb8Pixel>, blocks: &[Shown], scale: f32, look: &Look, moving: bool) {
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let rows = h.div_ceil(rayon::current_num_threads().clamp(1, 6)).max(64);
+    let (ground, radius) = (pixel(look.ground), 3.0 * scale);
+    image.make_mut_slice().par_chunks_mut(rows * w).enumerate().for_each(|(i, px)| {
+        let top = i * rows;
+        let end = top + px.len() / w;
+        let mut band = Band { px, w, top, end };
+        band.px.fill(ground);
+        for b in blocks {
+            let r = if moving { b.rect } else { on_pixels(&b.rect, w, h) };
+            if r.y >= end as f32 || r.y + r.h <= top as f32 || r.x >= w as f32 || r.x + r.w <= 0.0 {
+                continue;
+            }
+            let c = &b.coat;
+            band.fill(&r, radius, c.color, r.y);
+            if c.lit > 0.0 {
+                let from = b.rect.y + b.rect.h * (1.0 - c.lit);
+                band.fill(&r, radius, look.free, if moving { from } else { from.round() });
+            }
+            if look.cushion && !b.frame && c.color != look.unlit {
+                band.shade(&r);
+            }
+            if c.corner > 0.0 {
+                band.corner(&r, radius, 14.0 * scale * c.corner, look.free);
+            }
+        }
+    });
+}
+
+fn pixel(c: [u8; 3]) -> Rgb8Pixel {
+    Rgb8Pixel { r: c[0], g: c[1], b: c[2] }
+}
+
+fn on_pixels(r: &Rect, w: usize, h: usize) -> Rect {
+    let at = |v: f32, max: usize| v.round().clamp(0.0, max as f32);
+    let (x, y) = (at(r.x, w), at(r.y, h));
+    Rect { x, y, w: (at(r.x + r.w, w) - x).max(0.0), h: (at(r.y + r.h, h) - y).max(0.0) }
 }
 
 pub fn kind_of(tree: &Tree, kinds: &[u8], id: NodeId) -> Bucket {
@@ -289,68 +336,97 @@ fn write_name(tree: &Tree, b: &Nested, scale: f32, on: On, freed: Option<u64>, o
     }
 }
 
-/// Fills a rectangle with rounded corners, on whole pixels, from `from` down.
-fn fill_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, c: [u8; 3], from: f32) {
-    let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
-    let (x0, y0) = (at(r.x, w), at(r.y, h));
-    let (x1, y1) = (at(r.x + r.w, w).max(x0), at(r.y + r.h, h).max(y0));
-    let radius = radius.min((x1 - x0) as f32 / 2.0).min((y1 - y0) as f32 / 2.0);
-    let corner = radius.ceil() as usize;
-    for y in y0.max(at(from, h))..y1 {
-        let row = &mut px[y * w..][x0..x1];
-        let edge = (y - y0).min(y1 - 1 - y);
-        let solid = Rgba8Pixel { r: c[0], g: c[1], b: c[2], a: 255 };
-        if edge >= corner {
-            row.fill(solid);
-            continue;
+impl Band<'_> {
+    /// The rows of the band that `r` touches, and its columns.
+    fn span(&self, r: &Rect) -> (std::ops::Range<usize>, usize, usize) {
+        let whole = |v: f32| v.max(0.0) as usize;
+        let rows = whole(r.y.floor()).max(self.top)..whole((r.y + r.h).ceil()).min(self.end);
+        let x0 = whole(r.x.floor()).min(self.w);
+        (rows, x0, whole((r.x + r.w).ceil()).clamp(x0, self.w))
+    }
+
+    fn row(&mut self, y: usize, x0: usize, x1: usize) -> &mut [Rgb8Pixel] {
+        &mut self.px[(y - self.top) * self.w..][x0..x1]
+    }
+
+    /// Fills a rectangle with rounded corners, from `from` down.
+    fn fill(&mut self, r: &Rect, radius: f32, c: [u8; 3], from: f32) {
+        let radius = radius.min(r.w / 2.0).min(r.h / 2.0).max(0.0);
+        let solid = pixel(c);
+        let (rows, x0, x1) = self.span(r);
+        let rows = rows.start.max(from.max(0.0) as usize)..rows.end;
+        // Columns at each side that the edge or a corner may leave partly uncovered.
+        let side = radius.ceil() as usize + 1;
+        for y in rows {
+            let mid = y as f32 + 0.5;
+            let below = (y as f32 + 1.0 - from).clamp(0.0, 1.0);
+            let down = below * cover(mid - r.y).min(cover(r.y + r.h - mid));
+            let edge = (mid - r.y).min(r.y + r.h - mid);
+            let row = self.row(y, x0, x1);
+            let n = row.len();
+            // Rounded rows need the corner; the others at most the outermost pixels.
+            let rounded = edge < radius;
+            let ends = if rounded { side } else { 1 }.min(n);
+            if n > 2 * ends {
+                if down >= 1.0 { row[ends..n - ends].fill(solid) } else { row[ends..n - ends].iter_mut().for_each(|p| blend(p, c, down)) }
+            }
+            let ends = if n > 2 * ends { ends } else { n.div_ceil(2) };
+            for i in 0..ends {
+                for (k, x) in [(i, x0 + i), (n - 1 - i, x0 + n - 1 - i)].into_iter().take(if i == n - 1 - i { 1 } else { 2 }) {
+                    let at = x as f32 + 0.5;
+                    let across = (at - r.x).min(r.x + r.w - at);
+                    let (dx, dy) = (radius - across, radius - edge);
+                    let share = if dx > 0.0 && dy > 0.0 { cover(radius - dx.hypot(dy)) * below } else { down * cover(across) };
+                    blend(&mut row[k], c, share);
+                }
+            }
         }
-        let n = row.len();
-        if n > 2 * corner {
-            row[corner..n - corner].fill(solid);
+    }
+
+    /// Shades a block from the upper left to the lower right. Kept slight: names stand on it.
+    fn shade(&mut self, r: &Rect) {
+        let (rows, x0, x1) = self.span(r);
+        let (bw, bh) = ((x1 - x0).max(1) as f32, r.h.max(1.0));
+        for y in rows {
+            let down = ((y as f32 - r.y).clamp(0.0, bh) * 6144.0 / bh) as u32;
+            for (i, p) in self.row(y, x0, x1).iter_mut().enumerate() {
+                // 65536 is the color itself; 1.04 to 0.85 of it from corner to corner.
+                let f = 68_096 - down - (i as f32 * 6144.0 / bw) as u32;
+                let s = |v: u8| ((u32::from(v) * f + 32_768) >> 16).min(255) as u8;
+                *p = Rgb8Pixel { r: s(p.r), g: s(p.g), b: s(p.b) };
+            }
         }
-        let dy = radius - (edge as f32 + 0.5);
-        for i in 0..corner.min(n) {
-            let dx = radius - (i as f32 + 0.5);
-            let cover = if dx <= 0.0 || dy <= 0.0 { 1.0 } else { (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0) };
-            for p in [i, n - 1 - i] {
-                let old = row[p];
-                let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * cover).round() as u8;
-                row[p] = Rgba8Pixel { r: mix(old.r, c[0]), g: mix(old.g, c[1]), b: mix(old.b, c[2]), a: 255 };
+    }
+
+    /// Fills the lower right corner of a block, `side` along both edges.
+    fn corner(&mut self, r: &Rect, radius: f32, side: f32, c: [u8; 3]) {
+        let (x1, y1) = (r.x + r.w, r.y + r.h);
+        let area = Rect { x: (x1 - side).max(r.x), y: (y1 - side).max(r.y), w: side.min(r.w), h: side.min(r.h) };
+        let (rows, a, b) = self.span(&area);
+        for y in rows {
+            let up = y1 - (y as f32 + 0.5);
+            for (i, p) in self.row(y, a, b).iter_mut().enumerate() {
+                let left = x1 - ((a + i) as f32 + 0.5);
+                let (dx, dy) = (radius - left, radius - up);
+                let round = if dx > 0.0 && dy > 0.0 { cover(radius - dx.hypot(dy)) } else { cover(left).min(cover(up)) };
+                // The slanted edge, half a pixel wide on each side.
+                blend(p, c, round * cover((side - left - up) * std::f32::consts::FRAC_1_SQRT_2));
             }
         }
     }
 }
 
-/// Shades a block from the upper left to the lower right. Kept slight: names stand on it.
-fn shade_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect) {
-    let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
-    let (x0, y0) = (at(r.x, w), at(r.y, h));
-    let (x1, y1) = (at(r.x + r.w, w).max(x0), at(r.y + r.h, h).max(y0));
-    let (bw, bh) = ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32);
-    for y in y0..y1 {
-        let down = (y - y0) as u32 * 6144 / bh;
-        for (i, p) in px[y * w..][x0..x1].iter_mut().enumerate() {
-            // 65536 is the color itself; 1.04 to 0.85 of it from corner to corner.
-            let f = 68_096 - down - i as u32 * 6144 / bw;
-            let s = |v: u8| ((u32::from(v) * f + 32_768) >> 16).min(255) as u8;
-            *p = Rgba8Pixel { r: s(p.r), g: s(p.g), b: s(p.b), a: 255 };
-        }
-    }
+/// How much of a pixel is covered whose middle is `inside` pixels from the edge.
+fn cover(inside: f32) -> f32 {
+    (inside + 0.5).clamp(0.0, 1.0)
 }
 
-/// Fills the lower right corner of a block, `side` along both edges.
-fn fill_corner(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, side: f32, c: [u8; 3]) {
-    let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
-    let (x1, y1) = (at(r.x + r.w, w), at(r.y + r.h, h));
-    let n = (side.round() as usize).min(x1).min(y1);
-    for up in 0..n {
-        for left in 0..n - up {
-            let (dx, dy) = (radius - (left as f32 + 0.5), radius - (up as f32 + 0.5));
-            if dx > 0.0 && dy > 0.0 && dx.hypot(dy) > radius {
-                continue;
-            }
-            px[(y1 - 1 - up) * w + x1 - 1 - left] = Rgba8Pixel { r: c[0], g: c[1], b: c[2], a: 255 };
-        }
+fn blend(p: &mut Rgb8Pixel, c: [u8; 3], share: f32) {
+    if share >= 1.0 {
+        *p = pixel(c);
+    } else if share > 0.0 {
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * share).round() as u8;
+        *p = Rgb8Pixel { r: mix(p.r, c[0]), g: mix(p.g, c[1]), b: mix(p.b, c[2]) };
     }
 }
 
@@ -393,7 +469,7 @@ mod tests {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (w, h) in [(1u32, 1u32), (7, 300), (300, 7), (1060, 500), (2560, 1300)] {
                 let d = draw(&tree, &kinds, tree.root(), w, h, scale, &look(), None, dark());
-                let image = paint(&d.blocks, &d.coats, w, h, scale, &look(), 0.5);
+                let image = paint(&motion::shown(&d), w, h, scale, &look(), false);
                 assert_eq!((image.width(), image.height(), d.coats.len()), (w, h, d.blocks.len()));
                 for l in &d.lines {
                     assert!(l.x >= 0.0 && l.y >= 0.0 && l.w > 0.0, "{l:?}");
@@ -425,7 +501,7 @@ mod tests {
         let color_at = |lens, name: &str, share: f32| {
             let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, None, Lit { lens, parts: &parts, found: None });
             let b = d.blocks.iter().find(|b| b.rest == 0 && tree.name(b.node) == name).unwrap().rect;
-            let image = paint(&d.blocks, &d.coats, 1200, 700, 1.0, &look, 1.0);
+            let image = paint(&motion::shown(&d), 1200, 700, 1.0, &look, false);
             let p = image.as_slice()[(b.y + b.h * share) as usize * 1200 + (b.x + b.w / 2.0) as usize];
             ([p.r, p.g, p.b], d.lines)
         };
@@ -459,7 +535,7 @@ mod tests {
             let mut n = (0, 0);
             for _ in 0..10 {
                 let d = draw(&tree, &kinds, tree.root(), w, h, 1.0, &look(), None, dark());
-                paint(&d.blocks, &d.coats, w, h, 1.0, &look(), 1.0);
+                paint(&motion::shown(&d), w, h, 1.0, &look(), false);
                 n = (d.blocks.len(), d.lines.len());
             }
             println!("{w}x{h}: {:.1} ms, {} blocks, {} lines", t.elapsed().as_secs_f64() * 100.0, n.0, n.1);
@@ -498,7 +574,7 @@ mod tests {
         let show = |s: &Settings| {
             let look = Look::with(s, 1_800_000_000);
             let d = draw(&tree, &kinds, tree.root(), 900, 600, 1.0, &look, None, dark());
-            paint(&d.blocks, &d.coats, 900, 600, 1.0, &look, 1.0).as_bytes().to_vec()
+            paint(&motion::shown(&d), 900, 600, 1.0, &look, false).as_bytes().to_vec()
         };
         let base = show(&flat);
         assert!(base == show(&flat));
@@ -557,5 +633,24 @@ mod tests {
         assert!((ratio - 2.0).abs() < 0.2, "Alpha shows twice as much as Beta: {ratio}");
         assert!(show(find("DeepVis")).iter().any(|b| b.node == find("deep.bin")));
         assert!(show(find("NestedVis")).iter().any(|b| b.node == find("nested.dat")));
+    }
+
+    /// The last moving picture and the one at rest are the same, so nothing jumps when a motion ends.
+    #[test]
+    fn a_moving_block_is_drawn_between_the_pixels() {
+        let show = |x: f32, moving| {
+            let rect = Rect { x, y: 100.0, w: 200.0, h: 250.0 };
+            let coat = Coat { color: [200, 100, 50], lit: 0.4, corner: 1.0 };
+            paint(&[Shown { key: 1, rect, frame: false, coat }], 640, 480, 1.0, &look(), moving)
+        };
+        assert!(show(50.0, true).as_bytes() == show(50.0, false).as_bytes());
+        let red = |image: SharedPixelBuffer<Rgb8Pixel>, x: usize| image.as_slice()[200 * 640 + x].r;
+        let (ground, half, full) = (red(show(50.0, true), 49), red(show(50.5, true), 50), red(show(50.0, true), 50));
+        assert_eq!(full, 200);
+        assert!(half.abs_diff(((u16::from(ground) + 200) / 2) as u8) <= 1, "{ground} {half} {full}");
+        // Far outside, and larger than the picture.
+        for x in [-5000.0, -100.0, 639.5, 9000.0] {
+            show(x, true);
+        }
     }
 }

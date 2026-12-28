@@ -529,10 +529,8 @@ export component AppWindow inherits Window {
     in property <int> selected-row: -1;
 
     in property <image> treemap-image;
-    in property <image> treemap-prev;
-    in property <float> zoom-t: 1;
-    in property <bool> zoom-out;
-    in property <Frac> zoom-from: { l: 0, t: 0, w: 1, h: 1 };
+    // The blocks are in their places; while they move there are no names or outlines.
+    in property <bool> map-still: true;
     in property <Frac> hover-block;
     in property <bool> has-hover-block;
     // Size of what Windows marks hidden in this scan, for the Show hidden files switch.
@@ -1217,11 +1215,8 @@ export component AppWindow inherits Window {
                     width: parent.width - 8px - self.x;
                     height: parent.height - 92px;
                     picture: root.treemap-image;
-                    previous: root.treemap-prev;
                     lines: root.map-lines;
-                    zoom-t: root.zoom-t;
-                    zoom-out: root.zoom-out;
-                    zoom-from: root.zoom-from;
+                    still: root.map-still;
                     hover: root.hover-block;
                     has-hover: root.has-hover-block;
                     changed width => { root.treemap-resized(); }
