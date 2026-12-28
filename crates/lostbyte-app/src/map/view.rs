@@ -288,6 +288,12 @@ pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
     }
 }
 
+/// The blocks are on their way. They go by the real clock, not by that of the tests' window.
+#[cfg(test)]
+pub fn moving(m: &State) -> bool {
+    m.frames.running()
+}
+
 /// Takes the picture off the window. The next one shows without a way to it.
 pub fn clear(ui: &AppWindow, m: &mut State) {
     m.forget();
