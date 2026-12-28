@@ -1,5 +1,5 @@
 // The map's picture and the names on it. Rust draws the blocks and fits the names
-// (src/map); zooming scales pictures only, and the names come back when it ends.
+// (src/map) and every frame of a motion; the names come back when it ends.
 import { Theme } from "theme.slint";
 import { ListSel } from "lists.slint";
 import "fonts/MonaSans.ttf";
@@ -69,11 +69,8 @@ component Tip inherits Rectangle {
 
 export component MapView inherits Rectangle {
     in property <image> picture;
-    in property <image> previous;
     in property <[MapLine]> lines;
-    in property <float> zoom-t: 1;
-    in property <bool> zoom-out;
-    in property <Frac> zoom-from;
+    in property <bool> still: true;
     in property <Frac> hover;
     in property <bool> has-hover;
     // The selected blocks.
@@ -103,29 +100,16 @@ export component MapView inherits Rectangle {
     ];
     clip: true;
 
-    if root.zoom-t < 1 && !root.zoom-out: Image {
+    Image {
         width: parent.width;
         height: parent.height;
-        source: root.previous;
-        image-fit: fill;
-    }
-    Image {
-        x: root.zoom-out ? 0px : parent.width * root.zoom-from.l * (1 - root.zoom-t);
-        y: root.zoom-out ? 0px : parent.height * root.zoom-from.t * (1 - root.zoom-t);
-        width: root.zoom-out ? parent.width : parent.width * (root.zoom-from.w + (1 - root.zoom-from.w) * root.zoom-t);
-        height: root.zoom-out ? parent.height : parent.height * (root.zoom-from.h + (1 - root.zoom-from.h) * root.zoom-t);
         source: root.picture;
         image-fit: fill;
     }
-    if root.zoom-t < 1 && root.zoom-out: Image {
-        x: parent.width * root.zoom-from.l * root.zoom-t;
-        y: parent.height * root.zoom-from.t * root.zoom-t;
-        width: parent.width * (1 - (1 - root.zoom-from.w) * root.zoom-t);
-        height: parent.height * (1 - (1 - root.zoom-from.h) * root.zoom-t);
-        source: root.previous;
-        image-fit: fill;
-    }
-    if root.zoom-t >= 1: Rectangle {
+    if root.still: Rectangle {
+        property <float> seen: 0;
+        init => { self.seen = 1; }
+        animate seen { duration: Theme.anim; easing: ease-out; }
         for l in root.lines: Text {
             x: l.x * 1px;
             y: (l.y - l.size * 0.12) * 1px;
@@ -137,10 +121,10 @@ export component MapView inherits Rectangle {
             font-family: root.faces[l.face];
             font-size: l.size * 1px;
             font-weight: l.weight;
-            color: l.on == 1 ? Theme.text : l.on == 2 ? Theme.text-muted : Theme.ink;
+            color: (l.on == 1 ? Theme.text : l.on == 2 ? Theme.text-muted : Theme.ink).with-alpha(parent.seen);
         }
     }
-    if root.has-hover && root.zoom-t >= 1: Rectangle {
+    if root.has-hover && root.still: Rectangle {
         x: parent.width * root.hover.l;
         y: parent.height * root.hover.t;
         width: parent.width * root.hover.w;
@@ -149,7 +133,7 @@ export component MapView inherits Rectangle {
         border-radius: 3px;
         border-color: Theme.text.with-alpha(0.55);
     }
-    if root.zoom-t >= 1: Rectangle {
+    if root.still: Rectangle {
         for p in root.picks: Rectangle {
             x: parent.width * p.l - 1px;
             y: parent.height * p.t - 1px;
@@ -197,7 +181,7 @@ export component MapView inherits Rectangle {
         changed has-hover => { if (!self.has-hover) { root.left(); } }
         double-clicked => { if (!root.adding) { root.entered(self.mouse-x / 1px, self.mouse-y / 1px); } }
     }
-    if root.tip-on && root.zoom-t >= 1: Tip {
+    if root.tip-on && root.still: Tip {
         tip: root.tip;
         x: root.tip-x * 1px + 18px + self.width > parent.width - 8px ? max(4px, root.tip-x * 1px - self.width - 14px) : root.tip-x * 1px + 18px;
         y: max(4px, min(root.tip-y * 1px + 18px, parent.height - self.height - 8px));

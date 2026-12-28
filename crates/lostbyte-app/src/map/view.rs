@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};
 use lostbyte_core::treemap::{Nested, hit_nested};
-use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 
 use super::light::{Lens, Light};
+use super::motion::{Motion, Shown, Way};
 use super::moves::{self, Dir};
 use crate::filetype::Bucket;
 use crate::lists::{self, BIGGEST, TREE};
@@ -29,13 +30,19 @@ pub struct State {
     details: Option<(std::path::PathBuf, String)>,
     /// The blocks on show, in physical pixels.
     pub blocks: Vec<Nested>,
-    pub coats: Vec<super::Coat>,
     pub lens: Lens,
     /// Shrink, build folders and temporary files in this scan; empty until they are needed.
     lights: Option<std::rc::Rc<[Light; 3]>>,
     /// What the open search found.
     pub found: Option<std::rc::Rc<Light>>,
-    rise: Timer,
+    /// What is painted now, and the size of the picture. A motion starts from here, also when it
+    /// takes the place of another one half way.
+    screen: Vec<Shown>,
+    screen_size: (u32, u32),
+    moving: Option<Moving>,
+    frames: Timer,
+    /// Painted by turns, so that a frame needs no new memory.
+    pictures: Vec<SharedPixelBuffer<Rgb8Pixel>>,
     /// Block under the pointer.
     hover: Option<usize>,
     tip: Timer,
@@ -44,6 +51,24 @@ pub struct State {
     /// Where the arrow keys go on from when nothing is selected.
     at: Option<NodeId>,
 }
+
+struct Moving {
+    motion: Motion,
+    began: Instant,
+    /// Milliseconds.
+    time: f32,
+    /// When the newest picture was painted, and [`crate::frames::count`] then.
+    painted: (Instant, u64),
+}
+
+/// How often the map looks whether the window is ready for the next picture.
+const FRAME: Duration = Duration::from_millis(2);
+/// A window that does not draw, such as a covered one, gets a new picture after this time.
+const UNSEEN: Duration = Duration::from_millis(40);
+/// How long the map takes to go in or out, to rearrange, and to change its light.
+const ZOOM_MS: f32 = 260.0;
+const GLIDE_MS: f32 = 240.0;
+const LIGHT_MS: f32 = 280.0;
 
 impl State {
     pub fn lights(&mut self, tree: &Tree) -> std::rc::Rc<[Light; 3]> {
@@ -57,8 +82,6 @@ impl State {
     pub fn forget(&mut self) {
         self.tip.stop();
         self.blocks = Vec::new();
-        self.coats = Vec::new();
-        self.rise.stop();
         self.lights = None;
         self.found = None;
         self.hover = None;
@@ -191,7 +214,6 @@ pub fn light_found(ui: &AppWindow, app: &Shared, ids: &[NodeId]) {
             return;
         }
         a.map.found = seen.then(|| std::rc::Rc::new(light));
-        a.map.rise.stop();
     }
     render_treemap(ui, app, Zoom::None);
 }
@@ -223,36 +245,104 @@ pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
         Some(root) => show_folder(ui, app, root, Zoom::None),
         None => render_treemap(ui, app, Zoom::None),
     }
-    if matches!(lens, Lens::Shrink | Lens::Builds | Lens::Temp) {
-        rise(ui, app);
+}
+
+/// Takes the picture off the window. The next one shows without a way to it.
+pub fn clear(ui: &AppWindow, m: &mut State) {
+    m.forget();
+    m.frames.stop();
+    m.moving = None;
+    m.screen = Vec::new();
+    m.pictures = Vec::new();
+    ui.set_treemap_image(Image::default());
+    ui.set_map_still(true);
+}
+
+/// Brings `new`, `size` physical pixels large, on the window by `way`.
+pub fn bring(ui: &AppWindow, a: &mut crate::App, new: Vec<Shown>, size: (u32, u32), way: Way, look: &super::Look) {
+    let same_size = a.map.screen_size == size;
+    let speed = a.motion;
+    let m = &mut a.map;
+    let old = std::mem::take(&mut m.screen);
+    m.screen_size = size;
+    if speed > 0.0 && same_size && !old.is_empty() {
+        let full = lostbyte_core::treemap::Rect { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 };
+        // Another folder without a place it came from: it settles from a little smaller.
+        let known: std::collections::HashSet<u64> = old.iter().map(|s| s.key).collect();
+        let strange = way == Way::Glide && !new.is_empty() && !new.iter().any(|s| known.contains(&s.key));
+        let near = lostbyte_core::treemap::Rect { x: full.w * 0.03, y: full.h * 0.03, w: full.w * 0.94, h: full.h * 0.94 };
+        let way = if strange { Way::In(near) } else { way };
+        let motion = Motion::new(old, new.clone(), way, full, super::Coat::plain(look.ground));
+        if !motion.is_still() {
+            let time = speed * if way != Way::Glide { ZOOM_MS } else if motion.moves() { GLIDE_MS } else { LIGHT_MS };
+            if motion.moves() {
+                ui.set_map_still(false);
+                ui.set_has_hover_block(false);
+            }
+            let now = Instant::now();
+            m.moving = Some(Moving { motion, began: now, time, painted: (now, crate::frames::count()) });
+            frame(ui, a);
+            if !a.map.frames.running() {
+                let w = ui.as_weak();
+                a.map.frames.start(TimerMode::Repeated, FRAME, move || {
+                    let (Some(ui), Some(app)) = (w.upgrade(), app()) else { return };
+                    let mut a = app.borrow_mut();
+                    let seen = a.map.moving.as_ref().is_none_or(|m| m.painted.1 != crate::frames::count() || m.painted.0.elapsed() > UNSEEN);
+                    if seen {
+                        frame(&ui, &mut a);
+                    }
+                });
+            }
+            return;
+        }
+    }
+    m.moving = None;
+    m.frames.stop();
+    put(ui, m, new, a.scale, look, false);
+    ui.set_map_still(true);
+}
+
+/// Paints the map where it is on its way now.
+fn frame(ui: &AppWindow, a: &mut crate::App) {
+    let Some(on) = a.map.moving.as_mut() else {
+        a.map.frames.stop();
+        return;
+    };
+    on.painted = (Instant::now(), crate::frames::count());
+    let t = (on.began.elapsed().as_secs_f32() * 1000.0 / on.time).min(1.0);
+    let eased = 1.0 - (1.0 - t).powi(4);
+    let blocks = on.motion.at(if t >= 1.0 { 1.0 } else { eased });
+    let look = super::Look::with(&crate::settings::current(), crate::now_secs());
+    put(ui, &mut a.map, blocks, a.scale, &look, t < 1.0);
+    // The blocks are as good as in their places: the names can come.
+    if eased > 0.97 {
+        ui.set_map_still(true);
+    }
+    if t >= 1.0 {
+        a.map.moving = None;
+        a.map.frames.stop();
     }
 }
 
-/// The light comes up from the bottom of the blocks.
-fn rise(ui: &AppWindow, app: &Shared) {
-    let mut a = app.borrow_mut();
-    let duration = 520.0 * a.motion;
-    if duration < 1.0 {
-        return;
-    }
-    let at = move |ui: &AppWindow, a: &crate::App, t: f32| {
-        let look = super::Look::with(&crate::settings::current(), crate::now_secs());
-        let (w, h) = ((ui.get_treemap_width() * a.scale).round() as u32, (ui.get_treemap_height() * a.scale).round() as u32);
-        let image = super::paint(&a.map.blocks, &a.map.coats, w, h, a.scale, &look, 1.0 - (1.0 - t).powi(4));
-        ui.set_treemap_image(slint::Image::from_rgba8(image));
+fn put(ui: &AppWindow, m: &mut State, blocks: Vec<Shown>, scale: f32, look: &super::Look, moving: bool) {
+    let (w, h) = m.screen_size;
+    let mut picture = match m.pictures.len() {
+        2 => m.pictures.remove(0),
+        _ => SharedPixelBuffer::new(w, h),
     };
-    at(ui, &a, 0.0);
-    let (w, a2, began) = (ui.as_weak(), app.clone(), Instant::now());
-    a.map.rise = Timer::default();
-    a.map.rise.start(TimerMode::Repeated, Duration::from_millis(16), move || {
-        let Some(ui) = w.upgrade() else { return };
-        let a = a2.borrow();
-        let t = (began.elapsed().as_secs_f32() * 1000.0 / duration).min(1.0);
-        at(&ui, &a, t);
-        if t >= 1.0 {
-            a.map.rise.stop();
-        }
-    });
+    if (picture.width(), picture.height()) != (w, h) {
+        picture = SharedPixelBuffer::new(w, h);
+    }
+    let began = Instant::now();
+    super::paint_into(&mut picture, &blocks, scale, look, moving);
+    crate::frames::work(began.elapsed(), false);
+    ui.set_treemap_image(Image::from_rgb8(picture.clone()));
+    m.pictures.push(picture);
+    m.screen = blocks;
+    if !moving {
+        // At rest one picture is enough.
+        m.pictures.clear();
+    }
 }
 
 /// A row of the folder list was clicked: shows it on the map, which moves only when it has to.
