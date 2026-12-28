@@ -10,13 +10,13 @@ import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } fro
 import { MapView, MapLine, MapTip, Frac } from "map.slint";
 import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainState } from "shell.slint";
 import { Dock, TypeRow, PickFacts } from "dock.slint";
-import { CleanUp, CleanState, CleanRow, CleanDrive } from "cleanup.slint";
+import { CleanUp, CleanState, CleanRow, CleanDrive, CleanTile } from "cleanup.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
 import "fonts/IBMPlexSans.ttf";
 import "fonts/Figtree.ttf";
-export { Icons, ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo, GainPart, GainState, CleanState, CleanRow, CleanDrive }
+export { Icons, ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo, GainPart, GainState, CleanState, CleanRow, CleanDrive, CleanTile }
 
 export struct TreeRow {
     depth: int,
@@ -652,6 +652,9 @@ export component AppWindow inherits Window {
     in property <bool> new-ui;
     // The Clean up mode in place of the Map.
     in property <bool> clean;
+    // Clean up shows the map: "Explore all folders".
+    in-out property <bool> explore;
+    property <bool> on-list: root.clean && !root.explore;
     in property <[MapLine]> map-lines;
     in property <[Frac]> map-picks;
     in property <MapTip> map-tip;
@@ -737,7 +740,7 @@ export component AppWindow inherits Window {
 
     // The tree or the map (9) gets the keyboard, once what has it now has closed.
     public function keys-to-tree() {
-        ListSel.keys-list = root.clean ? 10 : root.new-ui ? 9 : 0;
+        ListSel.keys-list = root.on-list ? 10 : root.new-ui ? 9 : 0;
         ListSel.keys-back += 1;
     }
 
@@ -1217,7 +1220,7 @@ export component AppWindow inherits Window {
             scanning: root.scanning;
             has-tree: root.has-tree;
             has-place: root.path != "";
-            crumbs: root.scanning ? [] : root.crumbs;
+            crumbs: root.scanning || root.on-list ? [] : root.crumbs;
             here: root.here;
             here-size: root.here-size;
             crumb-chosen(id) => { root.crumb-chosen(id); root.keys-to-tree(); }
@@ -1228,7 +1231,9 @@ export component AppWindow inherits Window {
             rescan => { root.scan(root.path); }
             open-search => { root.open-search(); }
             list-open: root.list-open;
-            has-list: !root.clean;
+            has-list: !root.on-list;
+            exploring: root.clean && root.explore;
+            leave-explore => { root.explore = false; root.keys-to-tree(); }
             toggle-list => {
                 root.list-open = !root.list-open;
                 if (!root.list-open) { root.keys-to-tree(); }
@@ -1522,7 +1527,7 @@ export component AppWindow inherits Window {
                     about => { about-popup.show(); }
                 }
             }
-            if root.page == 0 && root.clean: CleanUp {
+            if root.page == 0 && root.on-list: CleanUp {
                 has-tree: root.has-tree;
                 scanning: root.scanning;
                 tight: root.tight;
@@ -1530,7 +1535,7 @@ export component AppWindow inherits Window {
                 open-page(i) => { root.page = i; }
             }
             Rectangle {
-                visible: root.page == 0 && root.new-ui && !root.clean;
+                visible: root.page == 0 && root.new-ui && !root.on-list;
                 background: Theme.canvas;
                 map := MapView {
                     property <length> list-w: root.list-open && root.has-tree ? min(500px, parent.width * 0.42) : 0px;
@@ -1554,7 +1559,7 @@ export component AppWindow inherits Window {
                     tip-x: root.tip-x;
                     tip-y: root.tip-y;
                     take-keys: ListSel.keys-back;
-                    active: root.new-ui && !root.clean && root.page == 0 && ListSel.keys-list == 9;
+                    active: root.new-ui && !root.on-list && root.page == 0 && ListSel.keys-list == 9;
                     label: "Map of " + (root.crumbs.length > 0 ? root.here : root.path) + ". Arrow keys select, Enter goes in, Backspace goes out.";
                     moved(x, y) => { root.map-hover(x, y); }
                     left => { root.map-left(); }
@@ -1635,7 +1640,16 @@ export component AppWindow inherits Window {
                     scan-all => { root.place-chosen(0); }
                     lens-chosen(i) => { root.lens-chosen(i); root.keys-to-tree(); }
                     open-kinds => { kinds-popup.show(); }
-                    open-page(i) => { root.page = i; }
+                    open-page(i) => {
+                        if (root.clean) {
+                            // Its own list, with the ticks.
+                            CleanState.slab-chosen(root.lens - 1);
+                            root.explore = false;
+                            root.keys-to-tree();
+                        } else {
+                            root.page = i;
+                        }
+                    }
                     act(what, x, y) => { root.pick-act(what, x / 1px, y / 1px); }
                     uninstall => { root.selection-uninstall(); }
                     fix => { root.selection-fix(); }

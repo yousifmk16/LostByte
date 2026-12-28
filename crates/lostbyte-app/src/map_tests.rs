@@ -389,3 +389,61 @@ fn the_clean_up_list_works_with_mouse_and_keyboard() {
     assert_eq!((ticks(), c.get_all()), (vec![false, false], 0));
     assert!(s.dir().join("one").exists());
 }
+
+#[test]
+fn only_you_can_decide_ticks_nothing_and_asks() {
+    use crate::choices::tests::{NOW, game, labels, tree_of};
+    let s = open();
+    let ui = &s.page.ui;
+    ui.set_clean(true);
+    crate::cleanup::connect(ui);
+    crate::cleanup::set_now(NOW);
+    let gb = 1u64 << 30;
+    let files = [(r"Games\Old One\a.pak", 6 * gb, 400), (r"Games\Other\a.pak", 5 * gb, 300), (r"Videos\wedding.mov", 4 * gb, 900), (r"Videos\phone.zip", 2 * gb, 500), (r"Videos\new.mov", gb, 2)];
+    let tree = std::sync::Arc::new(tree_of("Q:\\", &files));
+    let names = labels(&tree, vec![game("The Old One", r"Q:\Games\Old One", Some("steam://uninstall/1")), game("Other", r"Q:\Games\Other", None)]);
+    {
+        let mut a = s.app.borrow_mut();
+        a.tree = Some(tree.clone());
+        a.labels = std::sync::Arc::new(names);
+        a.focus = tree.root();
+        a.map.forget();
+        a.model.set_tree(Some(tree.clone()), a.kinds.clone(), a.labels.clone());
+    }
+    crate::cleanup::refresh(ui);
+    let c = ui.global::<crate::CleanState>();
+    assert_eq!((c.get_games().as_str(), c.get_old().as_str()), ("11.0 GB", "6.0 GB"));
+    let tiles: Vec<_> = c.get_largest().iter().map(|t| (t.name.to_string(), t.rest)).collect();
+    assert_eq!(tiles, [("Videos".to_string(), false), ("The Old One".into(), false), ("Other".into(), false)]);
+
+    c.invoke_slab_chosen(crate::cleanup::GAMES);
+    s.page.wait(200);
+    let rows: Vec<_> = c.get_rows().iter().map(|r| (r.name.to_string(), r.can_uninstall, r.ticked)).collect();
+    assert_eq!(rows, [("The Old One".to_string(), true, false), ("Other".into(), false, false)]);
+    let q = ui.global::<TempFilesState>();
+    c.invoke_removed(1);
+    assert!(!q.get_confirm_open(), "nothing to start");
+    c.invoke_removed(0);
+    assert!(q.get_confirm_open() && q.get_confirm_title().contains("The Old One"), "{}", q.get_confirm_title());
+    q.invoke_confirm_cancel();
+
+    c.invoke_slab_chosen(crate::cleanup::OLD);
+    s.page.wait(200);
+    let ticks = || c.get_rows().iter().map(|r| r.ticked).collect::<Vec<_>>();
+    assert_eq!((ticks(), c.get_can_act()), (vec![false, false], false));
+    c.invoke_all_toggled();
+    assert_eq!(ticks(), [false, false], "never ticked for the person");
+    c.invoke_toggled(1);
+    assert_eq!((ticks(), c.get_act_text().as_str()), (vec![false, true], "Move 1 file to the Recycle Bin…"));
+    c.invoke_all_toggled();
+    assert_eq!(ticks(), [false, false]);
+
+    // A tile opens the map there, and the way back is one step.
+    assert!(!ui.get_explore());
+    c.invoke_explored(0);
+    assert!(ui.get_explore());
+    let videos = tree.children(tree.root()).find(|&id| tree.name(id) == "Videos").unwrap();
+    assert_eq!(s.app.borrow().model.selected(), Some(videos));
+    c.invoke_explored(-1);
+    assert_eq!(s.app.borrow().focus, tree.root());
+}

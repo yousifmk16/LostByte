@@ -186,6 +186,9 @@ export component TopBar inherits Rectangle {
     in property <bool> list-open;
     // The Map has a list beside it.
     in property <bool> has-list: true;
+    // Exploring in Clean up: the way back, with what can be freed.
+    in property <bool> exploring;
+    callback leave-explore();
     callback toggle-list();
     callback open-menu();
     callback minimize();
@@ -223,6 +226,22 @@ export component TopBar inherits Rectangle {
             }
         }
         Rectangle { width: 4px; }
+        if root.exploring && root.page == 0: VerticalLayout {
+            alignment: center;
+            BarButton {
+                boxed: true;
+                width: leave-row.preferred-width;
+                label: "Back to Clean up";
+                clicked => { root.leave-explore(); }
+                leave-row := HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: root.tight ? 10px : 12px;
+                    spacing: 6px;
+                    VerticalLayout { alignment: center; Glyph { size: 18px; commands: "M19 12 L5.5 12 M11.5 6 L5.5 12 L11.5 18"; tone: Theme.text; } }
+                    if !root.tight: Text { text: "Clean up"; font-weight: 600; color: Theme.text; vertical-alignment: center; }
+                }
+            }
+        }
         VerticalLayout {
             alignment: center;
             place-btn := BarButton {
@@ -236,7 +255,7 @@ export component TopBar inherits Rectangle {
                     padding-right: 8px;
                     spacing: 8px;
                     Text {
-                        max-width: root.tight ? 200px : 420px;
+                        max-width: (root.tight ? 200px : 420px) - (root.exploring ? (root.tight ? 50px : 126px) : 0px);
                         text: root.has-place ? root.place : "Choose what to scan";
                         font-size: Theme.font-title;
                         font-weight: 700;
@@ -290,7 +309,7 @@ export component TopBar inherits Rectangle {
                 if root.last-crumbs > 0 && root.crumbs.length > 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
                 Rectangle { width: 6px; }
                 Text {
-                    max-width: root.tight ? 150px : 300px;
+                    max-width: root.tight ? (root.exploring ? 100px : 150px) : 300px;
                     text: root.here;
                     font-size: Theme.font-title;
                     font-weight: 700;
