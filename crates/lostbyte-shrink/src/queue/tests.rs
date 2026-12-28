@@ -343,8 +343,13 @@ fn cpu_limit_below_one_processor_rests_between_files() {
     let mut opts = env.options();
     // 5% of 4 = 0.2 of a processor: one file at a time, resting 4x its work time after it.
     opts.cpu = CpuLimit::with_cores(5, 4);
-    let start = std::time::Instant::now();
     let q = Queue::start(jobs, opts).unwrap();
+    // A busy PC can take a while to begin: the 300 ms count from the first file.
+    let asked = std::time::Instant::now();
+    while counting.max_active.load(std::sync::atomic::Ordering::SeqCst) == 0 && asked.elapsed() < WAIT {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let start = std::time::Instant::now();
     // Raising the limit mid-run cuts the rest short.
     std::thread::sleep(Duration::from_millis(300));
     let done_slow = q.totals().files_finished;
