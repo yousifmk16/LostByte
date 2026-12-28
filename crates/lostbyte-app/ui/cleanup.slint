@@ -663,10 +663,10 @@ component Sheet inherits Rectangle {
                 }
             }
             Rectangle { horizontal-stretch: 1; min-width: 0px; }
-            if root.slab == 0: VerticalLayout {
+            if root.slab == 0 && !ShrinkState.running && ShrinkState.resume-text == "": VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
-                ThemedButton { text: "Options"; accessible-name: "Open the Shrink page with quality and all other options"; clicked => { root.open-page(1); } }
+                ThemedButton { text: "Options"; accessible-name: "Quality and other shrink options"; clicked => { ShrinkState.ask = true; } }
             }
             if root.slab == 4: Text { text: "A click shows the game in its folder."; color: Theme.text-soft; vertical-alignment: center; }
             if root.slab != 4: VerticalLayout {

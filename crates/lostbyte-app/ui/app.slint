@@ -1,7 +1,7 @@
 import { LineEdit, ListView, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
 import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
-import { ShrinkState, ShrinkPage, CpuLimit, RunBar } from "shrink.slint";
+import { ShrinkState, ShrinkPage, ShrinkAsk, CpuLimit, RunBar } from "shrink.slint";
 import { TempFilesState, TempFilesPage, ConfirmDialog, OpStrip } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
@@ -513,7 +513,7 @@ export component AppWindow inherits Window {
         root.page-changed(root.page);
     }
     // Something that has the keyboard covers the page.
-    property <bool> covered: TempFilesState.confirm-open || PreviewState.open || root.choosing;
+    property <bool> covered: TempFilesState.confirm-open || PreviewState.open || ShrinkState.ask || root.choosing;
     changed covered => {
         if (!root.covered) {
             keys.focus();
@@ -1350,6 +1350,11 @@ export component AppWindow inherits Window {
                     fix => { root.selection-fix(); }
                     recycle => { root.selection-recycle(); }
                 }
+            }
+            if ShrinkState.ask: ShrinkAsk {
+                width: parent.width;
+                height: parent.height;
+                more => { root.page = 1; }
             }
             if PreviewState.open: PreviewOverlay {
                 width: parent.width;

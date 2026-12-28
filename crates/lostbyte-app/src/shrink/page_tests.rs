@@ -467,3 +467,71 @@ fn a_file_the_run_left_alone_is_no_longer_promised() {
     super::tick_file(&photo);
     assert!(super::sheet(10).rows.iter().any(|r| r.path == photo && r.ticked), "but by hand");
 }
+
+#[test]
+fn clean_up_asks_how_to_shrink_and_the_second_press_starts() {
+    let s = shown();
+    let ui = &s.page.ui;
+    ui.show().unwrap();
+    ui.set_clean(true);
+    crate::cleanup::connect(ui);
+    let started = Rc::new(std::cell::Cell::new(0));
+    let n = started.clone();
+    s.state().on_start(move || n.set(n.get() + 1));
+    let clean = ui.global::<crate::CleanState>();
+    assert_eq!((clean.get_slab(), clean.get_can_act()), (crate::cleanup::SHRINK, true));
+
+    // The first press only asks, and changes nothing.
+    clean.invoke_act();
+    s.page.wait(300);
+    assert!(s.state().get_ask());
+    assert_eq!(started.get(), 0);
+    let press = |k: slint::platform::Key| {
+        s.page.hold(k);
+        s.page.let_go(k);
+        s.page.wait(100);
+    };
+    press(slint::platform::Key::Escape);
+    assert!(!s.state().get_ask());
+    assert_eq!(started.get(), 0);
+
+    // The keyboard is on Shrink: pressing again starts with what is chosen.
+    clean.invoke_act();
+    s.page.wait(300);
+    press(slint::platform::Key::Return);
+    assert_eq!(started.get(), 1);
+    // A run that did not start leaves the question open, one that did closes it.
+    after_launch(None);
+    assert!(s.state().get_ask());
+    after_launch(Some(false));
+    assert!(!s.state().get_ask());
+}
+
+#[test]
+fn one_click_is_enough_for_a_switch_and_to_close_the_question() {
+    use slint::platform::{PointerEventButton, WindowEvent};
+    let s = shown();
+    let ui = &s.page.ui;
+    ui.show().unwrap();
+    ui.set_clean(true);
+    crate::cleanup::connect(ui);
+    s.state().set_ask(true);
+    s.page.wait(300);
+    let flips = Rc::new(std::cell::Cell::new(0));
+    let n = flips.clone();
+    s.state().on_lower_fps_toggled(move || n.set(n.get() + 1));
+    let click = |x: f32, y: f32| {
+        let (position, button) = (slint::LogicalPosition::new(x, y), PointerEventButton::Left);
+        for e in [WindowEvent::PointerMoved { position }, WindowEvent::PointerPressed { position, button }, WindowEvent::PointerReleased { position, button }] {
+            ui.window().dispatch_event(e);
+        }
+        s.page.wait(200);
+    };
+    // The keyboard is on Shrink, not on the switch.
+    click(936.0, 545.0);
+    assert_eq!(flips.get(), 1, "the first click counts");
+    click(500.0, 120.0);
+    assert!(s.state().get_ask(), "the card is no way out");
+    click(100.0, 400.0);
+    assert!(!s.state().get_ask(), "next to the card is");
+}

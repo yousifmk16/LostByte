@@ -153,6 +153,8 @@ export component Slider inherits Rectangle {
         }
     }
     fs := FocusScope {
+        // It lies over the touch area and would take the first click for itself.
+        focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
             if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.nudge(-root.step); return accept; }
@@ -204,6 +206,8 @@ export component Toggle inherits Rectangle {
         clicked => { fs.focus(); root.flip(); }
     }
     fs := FocusScope {
+        // It lies over the touch area and would take the first click for itself.
+        focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") { root.flip(); return accept; }
