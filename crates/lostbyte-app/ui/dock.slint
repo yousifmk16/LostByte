@@ -301,7 +301,7 @@ export component Dock inherits Rectangle {
         VerticalLayout {
             alignment: center;
             horizontal-stretch: 1;
-            spacing: 4px;
+            spacing: 2px;
             HorizontalLayout {
                 spacing: 10px;
                 if root.pick.count == 1: VerticalLayout {
@@ -332,7 +332,8 @@ export component Dock inherits Rectangle {
                 }
             }
             Text {
-                height: 36px;
+                // Two lines: this says what a delete would break.
+                height: 42px;
                 text: root.pick.whole ? "A whole drive or the whole scan cannot be deleted. Pick something inside it to act on."
                     : root.pick.count > 1 ? root.pick.meta
                     : root.what == "" ? (root.tight ? root.pick.meta : root.pick.is-dir ? "Nothing special is known about this folder." : "")
