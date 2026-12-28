@@ -619,7 +619,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         }
     }
     let shrinkable: Vec<(PathBuf, u64, crate::shrink_view::Kind)> = if l.can_shrink() {
-        l.shrink_files(&items)
+        files_to_shrink(id, &items)
             .into_iter()
             .filter_map(|(path, size)| Some((path.clone(), size, modes::kind_of(&path)?)))
             .collect()
@@ -660,6 +660,12 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         line.danger = e.danger;
         lines.push(line);
     }
+    if refusal(id, &items).is_some() {
+        for line in lines.iter_mut().filter(|l| CHANGES_ALL.contains(&l.id.as_str())) {
+            line.enabled = false;
+            line.detail = "Only part of it is on the map".into();
+        }
+    }
     let size = crate::analyze_lists::total_size(&items);
     let title = if items.len() == 1 {
         items[0].path.file_name().map_or_else(|| items[0].path.display().to_string(), |n| n.to_string_lossy().into_owned())
@@ -685,6 +691,32 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
     if !menu_modes.is_empty() {
         estimate(serial, cancel, shrinkable, menu_modes);
     }
+}
+
+/// The files `items` cover that can shrink, without those that are not on the map while one part
+/// of the total has it.
+pub fn files_to_shrink(id: i32, items: &[Item]) -> Vec<(PathBuf, u64)> {
+    let mut files = match list(id) {
+        Some(l) => l.shrink_files(items),
+        None => items.iter().filter(|i| !i.is_dir).map(|i| (i.path.clone(), i.size)).collect(),
+    };
+    if follows_the_map(id) {
+        let paths: Vec<&Path> = files.iter().map(|f| f.0.as_path()).collect();
+        let mut shown = crate::map::view::shows_all_of(&paths).into_iter();
+        files.retain(|_| shown.next().unwrap_or(false));
+    }
+    files
+}
+
+/// The lists of the Explore page, which share their selection with the map.
+fn follows_the_map(id: i32) -> bool {
+    matches!(id, TREE | BIGGEST)
+}
+
+/// Why `items` of list `id` must be left alone now, see [`crate::map::view::refusal`].
+fn refusal(id: i32, items: &[Item]) -> Option<String> {
+    let paths: Vec<&Path> = items.iter().map(|i| i.path.as_path()).collect();
+    follows_the_map(id).then(|| crate::map::view::refusal(&paths)).flatten()
 }
 
 /// Works out each mode's saving on a thread and fills it into the open menu.
@@ -789,7 +821,16 @@ pub fn run_command(what: &str, items: &[Item]) {
     }
 }
 
+/// Actions that change everything in the items they are for.
+const CHANGES_ALL: [&str; 4] = ["recycle", "erase", "pack", "unpack"];
+
+/// Every way to act on files of a list ends here: its menu, keys, buttons and typed commands.
 fn run(id: i32, what: &str, items: &[Item]) {
+    if CHANGES_ALL.contains(&what)
+        && let Some(why) = refusal(id, items)
+    {
+        return status(why);
+    }
     match what {
         "name" => {
             let names: Vec<_> = items.iter().map(|i| i.path.file_name().unwrap_or(i.path.as_os_str()).to_string_lossy()).collect();
@@ -814,7 +855,12 @@ fn run(id: i32, what: &str, items: &[Item]) {
             }
         }
         "shrink-list" => {
-            let files = list(id).map(|l| l.shrink_files(items)).unwrap_or_default();
+            let files = files_to_shrink(id, items);
+            if files.is_empty()
+                && let Some(why) = refusal(id, items)
+            {
+                return status(why);
+            }
             status(match crate::shrink_view::add_to_list(files.into_iter().map(|f| f.0).collect()) {
                 Ok(0) => "Already on the Shrink list.".into(),
                 Ok(n) => format!("Added {} to the Shrink list. Start it on the Shrink page.", plural(n, "file", "files")),
@@ -859,9 +905,12 @@ fn run(id: i32, what: &str, items: &[Item]) {
         }
         other => {
             if let Some(mode) = Mode::from_id(other) {
-                let files: Vec<(PathBuf, u64)> = list(id)
-                    .map(|l| l.shrink_files(items))
-                    .unwrap_or_else(|| items.iter().filter(|i| !i.is_dir).map(|i| (i.path.clone(), i.size)).collect());
+                let files = files_to_shrink(id, items);
+                if files.is_empty()
+                    && let Some(why) = refusal(id, items)
+                {
+                    return status(why);
+                }
                 let msg = match crate::shrink_view::start_files(files, mode) {
                     Ok(n) => format!(
                         "{}: {} sent to the shrink queue. Follow it on the Shrink tab; History can undo each one.",

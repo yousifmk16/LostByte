@@ -93,8 +93,10 @@ impl Light {
         }
         let mut finder = Finder::new(tree);
         for (path, _) in files {
-            let Some(id) = finder.find(&norm_path(path)) else { continue };
-            let bytes = tree.node(id).size;
+            let path = norm_path(path);
+            // A file newer than the scan counts for the folders around it that are in there.
+            let Some(id) = path.ancestors().find_map(|p| finder.find(p)) else { continue };
+            let bytes = if finder.find(&path).is_some() { tree.node(id).size } else { 0 };
             for a in std::iter::once(id).chain(tree.ancestors(id)) {
                 *self.kept.entry(a).or_default() += bytes;
             }
@@ -129,6 +131,17 @@ impl Light {
         tree.ancestors(id)
             .find_map(|a| self.pieces.get(&a).map(|&b| (b, goes(a))))
             .map_or(0, |(bytes, whole)| if whole == 0 { 0 } else { (u128::from(own) * u128::from(bytes.min(whole)) / u128::from(whole)) as u64 })
+    }
+
+    /// Which of `paths` belong here with everything in them: they, or a folder around them, go as a
+    /// whole, and nothing inside stays. What is not in the scan does not belong here.
+    pub fn holds_all_of(&self, tree: &Tree, paths: &[&Path]) -> Vec<bool> {
+        if tree.is_empty() {
+            return vec![false; paths.len()];
+        }
+        let mut finder = Finder::new(tree);
+        let goes = |id: NodeId| std::iter::once(id).chain(tree.ancestors(id)).any(|a| self.pieces.contains_key(&a));
+        paths.iter().map(|p| finder.find(&norm_path(p)).is_some_and(|id| goes(id) && !self.kept.contains_key(&id))).collect()
     }
 
     /// How much of block `b` can be freed. `shown` holds the items with a block of their own.
@@ -256,6 +269,23 @@ mod tests {
         let l = Light::of(&t, &[(under(&t, &["app", "target"]), 200)]).without(&t, stays.iter());
         let free = |name| l.within(&t, id(&t, name));
         assert_eq!((free("x.o"), free("y.o"), free("target"), free("app")), (0, 200, 200, 200));
+    }
+
+    #[test]
+    fn only_what_goes_with_everything_in_it_is_held_as_a_whole() {
+        let t = tree();
+        let paths = [under(&t, &["app"]), under(&t, &["app", "target"]), under(&t, &["app", "target", "x.o"]), under(&t, &["app", "target", "y.o"]), under(&t, &["Videos"]), under(&t, &["gone"])];
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        let part = || Light::of(&t, &[(under(&t, &["app", "target"]), 600)]);
+        assert_eq!(part().holds_all_of(&t, &paths), [false, true, true, true, false, false]);
+        let stays = [(under(&t, &["app", "target", "x.o"]), 400)];
+        assert_eq!(part().without(&t, stays.iter()).holds_all_of(&t, &paths), [false, false, false, true, false, false]);
+        // A file that stays and is newer than the scan, also in a folder newer than it.
+        for new in [&["app", "target", "new.o"][..], &["app", "target", "new", "deep", "new.o"]] {
+            let l = part().without(&t, [(under(&t, new), 0)].iter());
+            assert_eq!(l.holds_all_of(&t, &paths), [false, false, true, true, false, false]);
+            assert_eq!(l.within(&t, id(&t, "target")), 600);
+        }
     }
 
     #[test]

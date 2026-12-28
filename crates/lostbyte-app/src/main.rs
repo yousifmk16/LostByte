@@ -390,7 +390,7 @@ fn main() -> Result<(), slint::PlatformError> {
     gain::connect(&ui);
     cleanup::connect(&ui);
     open_main_page(&ui, &view);
-    analyze_actions::connect(&ui, &app, &view);
+    analyze_actions::connect(&ui, &view);
     shell_menu::connect(&ui);
     history_view::connect(&ui);
     preview::connect(&ui);

@@ -159,6 +159,35 @@ pub fn scan() -> Option<(Arc<Tree>, Arc<lostbyte_core::classify::Labels>)> {
     Some((a.tree.clone()?, a.labels.clone()))
 }
 
+/// Which of `paths` the map shows with everything in them. With one part on the map, a folder is
+/// drawn with only what belongs to the part, so an action on it would reach files that are not
+/// on show. Without a part everything counts as shown.
+pub fn shows_all_of(paths: &[&Path]) -> Vec<bool> {
+    let Some(app) = app() else { return vec![true; paths.len()] };
+    let Ok(mut a) = app.try_borrow_mut() else { return vec![false; paths.len()] };
+    let (Some(part), Some(tree)) = (a.map.lens.part(), a.tree.clone()) else { return vec![true; paths.len()] };
+    a.map.lights(&tree)[part].holds_all_of(&tree, paths)
+}
+
+/// Why nothing that changes files may be done with `paths` now, if so: see [`shows_all_of`].
+pub fn refusal(paths: &[&Path]) -> Option<String> {
+    let hidden = shows_all_of(paths).iter().filter(|&&all| !all).count();
+    if hidden == 0 {
+        return None;
+    }
+    let lens = app().and_then(|a| Some(a.try_borrow().ok()?.map.lens));
+    let (what, how) = match lens {
+        Some(Lens::Shrink) => ("media that can shrink", "Open Shrink"),
+        Some(Lens::Builds) => ("build folders", "Review and clean"),
+        _ => ("temporary files", "Review and clean"),
+    };
+    let which = match paths {
+        [one] => format!("“{}” holds more than that", one.file_name().unwrap_or(one.as_os_str()).to_string_lossy()),
+        _ => "the selection holds more than that".into(),
+    };
+    Some(format!("Not done: the map shows only {what}, and {which}. Clear the selection and use {how}, or press Escape until the whole map is back."))
+}
+
 /// How much of each of `ids` can be freed, all three parts together.
 pub fn freed_in(tree: &Tree, ids: &[NodeId]) -> Vec<u64> {
     let lights = app().and_then(|app| Some(app.try_borrow_mut().ok()?.map.lights(tree)));
@@ -620,9 +649,12 @@ fn hit(app: &Shared, x: f32, y: f32) -> Option<usize> {
 
 /// What a click on block `i` selects: its item, and for a block of small items the folder they
 /// are in. Nothing for the small items of the folder on show, which is not on the map itself.
+/// Of folders that share one block it is the outermost; with one part on the map the innermost,
+/// as the ones around it can hold more than the map shows.
 fn target(app: &Shared, i: usize) -> Option<NodeId> {
     let a = app.borrow();
-    a.map.blocks.get(i).map(|b| b.node).filter(|&id| id != a.focus)
+    let part = a.map.lens.part().is_some();
+    a.map.blocks.get(i).map(|b| if part && b.rest == 0 { b.end } else { b.node }).filter(|&id| id != a.focus)
 }
 
 /// Selects `id` on the map and in the folder list; `add` puts it into the selection or takes
@@ -748,9 +780,11 @@ fn share_of(ui: &AppWindow, scale: f32, b: &Nested) -> Frac {
 
 /// Says what is selected, for the row below the map.
 fn show_facts(ui: &AppWindow, app: &Shared) {
-    let mut facts = crate::PickFacts::default();
-    let a = app.borrow();
     let items = lists::selection(TREE);
+    let paths: Vec<&Path> = items.iter().map(|i| i.path.as_path()).collect();
+    let partly = shows_all_of(&paths).contains(&false);
+    let mut facts = crate::PickFacts { partly, ..Default::default() };
+    let a = app.borrow();
     if let (Some(tree), false) = (a.tree.as_ref(), items.is_empty()) {
         let ids: Vec<NodeId> = items.iter().filter_map(|i| NodeId::try_from(i.key).ok()).filter(|&i| (i as usize) < tree.len()).collect();
         facts.count = i32::try_from(ids.len()).unwrap_or(i32::MAX);
@@ -758,7 +792,8 @@ fn show_facts(ui: &AppWindow, app: &Shared) {
         let whole = |id: NodeId| id == tree.root() || (tree.is_virtual() && tree.node(id).parent == tree.root());
         facts.whole = ids.iter().any(|&id| whole(id));
         if let Some(lights) = a.map.lights.as_ref() {
-            facts.can_shrink = ids.iter().any(|&id| lights[0].within(tree, id) > 0);
+            // Another part on the map has other files than those that can shrink.
+            facts.can_shrink = matches!(a.map.lens.part(), None | Some(0)) && ids.iter().any(|&id| lights[0].within(tree, id) > 0);
         }
         if let [id] = ids[..] {
             let n = tree.node(id);
@@ -1081,10 +1116,11 @@ fn key(ui: &AppWindow, app: &Shared, name: &str, ctrl: bool, shift: bool) -> boo
             true
         }
         "a" if ctrl => {
-            let tops: Vec<NodeId> = {
+            let tops: Vec<usize> = {
                 let a = app.borrow();
-                a.map.blocks.iter().filter(|b| b.depth == 0 && b.rest == 0).map(|b| b.node).collect()
+                (0..a.map.blocks.len()).filter(|&i| a.map.blocks[i].depth == 0 && a.map.blocks[i].rest == 0).collect()
             };
+            let tops: Vec<NodeId> = tops.into_iter().filter_map(|i| target(app, i)).collect();
             let model = app.borrow().model.clone();
             let keys: Vec<u64> = tops.iter().filter(|&&id| model.reveal(id).is_some()).map(|&id| u64::from(id)).collect();
             lists::select_keys(TREE, &keys);

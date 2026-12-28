@@ -190,7 +190,7 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_delete_file(|forever| {
         let Some(path) = current() else { return };
-        if asking() {
+        if asking() || not_on_the_map(&path) {
             return;
         }
         if crate::shrink_view::is_queued(&path) {
@@ -211,6 +211,9 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_shrink_file(|| {
         let Some(path) = current() else { return };
+        if not_on_the_map(&path) {
+            return;
+        }
         let note = match crate::shrink_view::add_to_list(vec![path.clone()]) {
             Ok(_) => "Added to the Shrink list. Start it on the Shrink page when you are ready.".to_string(),
             Err(e) => e,
@@ -230,6 +233,22 @@ pub fn connect(ui: &AppWindow) {
     });
     p.on_seek(|f| seek(f64::from(f), true));
     p.on_scrub(|f| seek(f64::from(f), false));
+}
+
+/// ← and → go through all files of a folder, also those that the map leaves out while it shows
+/// one part. Those stay as they are, and the preview says why.
+fn not_on_the_map(path: &Path) -> bool {
+    let mut why = None;
+    with_ui(|ui, _| {
+        if ui.get_page() == 0 && ui.get_explore() {
+            why = crate::map::view::refusal(&[path]);
+        }
+    });
+    let refused = why.is_some();
+    if let Some(why) = why {
+        with_ui(|_, p| p.set_note(why.into()));
+    }
+    refused
 }
 
 /// The Shrink button: 0 not for this file, 1 adds it to the list, 2 it is on the list.
