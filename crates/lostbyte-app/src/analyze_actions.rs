@@ -263,6 +263,9 @@ fn selected(app: &Shared) -> Option<(PathBuf, u64, i64, bool)> {
 }
 
 pub fn show_selection(ui: &AppWindow, app: &Shared) {
+    if ui.get_new_ui() {
+        crate::map::view::show_picks(ui, app);
+    }
     if crate::lists::selected_count(crate::lists::TREE) > 1 {
         let items = crate::lists::selection(crate::lists::TREE);
         let size = crate::analyze_lists::total_size(&items);

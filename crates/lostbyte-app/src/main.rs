@@ -22,6 +22,8 @@ mod map;
 mod list_scroll_tests;
 #[cfg(test)]
 mod shell_tests;
+#[cfg(test)]
+mod map_tests;
 mod places;
 mod preview;
 mod recycle_bin;
@@ -67,6 +69,8 @@ struct App {
     /// Last treemap layout, in physical pixels, for hover and double-click.
     blocks: Vec<Block>,
     last_hover: Option<NodeId>,
+    /// The map of the two-mode interface.
+    map: map::view::State,
     /// Physical pixels per logical pixel at the last render.
     scale: f32,
     running: Option<Running>,
@@ -122,6 +126,7 @@ impl App {
             focus: 0,
             blocks: Vec::new(),
             last_hover: None,
+            map: map::view::State::default(),
             scale: 1.0,
             running: None,
             progress_timer: Timer::default(),
@@ -157,6 +162,7 @@ impl App {
         self.labels = Arc::default();
         self.visible_sizes = None;
         self.blocks.clear();
+        self.map.forget();
         self.blocks.shrink_to_fit();
 
         d.kinds.shrink_to_fit();
@@ -377,6 +383,7 @@ fn main() -> Result<(), slint::PlatformError> {
     updater::connect(&ui);
     temp_files_view::connect(&ui);
     if new_ui {
+        map::view::connect(&ui, &app);
         gain::connect(&ui);
     }
     analyze_actions::connect(&ui, &app, &view);
@@ -498,6 +505,10 @@ fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
 /// Shows `id` from Biggest files or the search: selects it in the tree (opening its folders),
 /// and zooms the treemap to its folder.
 fn find(ui: &AppWindow, app: &Shared, id: NodeId) {
+    if ui.get_new_ui() {
+        map::view::reveal(ui, app, id);
+        return;
+    }
     let (model, zoom, folder) = {
         let a = app.borrow();
         let Some(tree) = a.tree.as_ref() else { return };
@@ -1006,6 +1017,7 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         a.kinds = Rc::default();
         a.labels = Arc::default();
         a.blocks.clear();
+        a.map.forget();
         a.biggest.clear();
         a.biggest_visible.clear();
         a.biggest_all.clear();
@@ -1257,6 +1269,10 @@ fn set_focus(ui: &AppWindow, app: &Shared, id: NodeId, reveal: bool) {
 }
 
 fn set_focus_zoom(ui: &AppWindow, app: &Shared, id: NodeId, reveal: bool, zoom: Zoom) {
+    if ui.get_new_ui() {
+        map::view::show_folder(ui, app, id, zoom);
+        return;
+    }
     let model = {
         let mut a = app.borrow_mut();
         a.focus = id;
@@ -1287,7 +1303,9 @@ fn ease_out_quad(t: f32) -> f32 {
 }
 
 fn start_zoom(ui: &AppWindow, app: &mut App, from: Frac, out: bool) {
-    let duration = 150.0 * app.motion;
+    // The map moves further, so it takes longer and slows down more softly.
+    let calm = ui.get_new_ui();
+    let duration = if calm { 300.0 } else { 150.0 } * app.motion;
     if duration < 1.0 {
         ui.set_treemap_prev(Image::default());
         return;
@@ -1310,7 +1328,7 @@ fn start_zoom(ui: &AppWindow, app: &mut App, from: Frac, out: bool) {
                     t.stop();
                 }
             } else {
-                ui.set_zoom_t(ease_out_quad(t));
+                ui.set_zoom_t(if calm { 1.0 - (1.0 - t).powi(4) } else { ease_out_quad(t) });
             }
         });
 }
@@ -1325,6 +1343,7 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     }
     let Some(tree) = a.tree.clone() else {
         a.blocks.clear();
+        a.map.forget();
         ui.set_treemap_image(Image::default());
         ui.set_treemap_prev(Image::default());
         ui.set_treemap_labels(ModelRc::default());
@@ -1350,12 +1369,8 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
         let vis = vis.filter(|_| !style.show_hidden);
         let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &map::Look::of(&settings::current().tokens()), vis);
         ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));
-        let blocks = drawn
-            .blocks
-            .iter()
-            .map(|b| Block { rect: b.rect, node: b.node, depth: b.depth + 1, leaf: b.head.is_none() })
-            .collect();
-        (drawn.image, blocks, Vec::new())
+        a.map.blocks = drawn.blocks;
+        (drawn.image, Vec::new(), Vec::new())
     } else {
         render::render_with_vis(&tree, &kinds, a.focus, w, h, &style, vis)
     };
@@ -1385,10 +1400,12 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
         Zoom::None => {}
         Zoom::In(from) => start_zoom(ui, &mut a, from, false),
         Zoom::Out(child) => {
-            let to = blocks
-                .iter()
-                .find(|b| b.node == child)
-                .map(|b| frac_of(&b.rect, w as f32, h as f32));
+            let to = if ui.get_new_ui() {
+                map::moves::block_near(&tree, &a.map.blocks, child).map(|i| a.map.blocks[i].rect)
+            } else {
+                blocks.iter().find(|b| b.node == child).map(|b| b.rect)
+            };
+            let to = to.map(|r| frac_of(&r, w as f32, h as f32));
             match to {
                 Some(to) => start_zoom(ui, &mut a, to, true),
                 None => ui.set_treemap_prev(Image::default()),
@@ -1404,6 +1421,10 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     );
     a.blocks = blocks;
     a.scale = scale;
+    drop(a);
+    if ui.get_new_ui() {
+        map::view::laid_out(ui, app);
+    }
 }
 
 fn map_line(l: map::Line) -> MapLine {

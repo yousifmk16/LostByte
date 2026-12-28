@@ -1,0 +1,474 @@
+//! The map in the window: selecting blocks, going in and out, the keyboard, the note beside the
+//! pointer and the way back in the top bar. The selection is the folder list's own, so that
+//! both always show the same.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use lostbyte_core::format;
+use lostbyte_core::tree::{NodeId, Tree};
+use lostbyte_core::treemap::{Nested, hit_nested};
+use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
+
+use super::moves::{self, Dir};
+use crate::lists::{self, TREE};
+use crate::{AppWindow, Crumb, Frac, MapTip, Shared, Zoom, frac_of, render_treemap};
+
+/// How long the pointer rests on a block before the note shows.
+const TIP_AFTER: Duration = Duration::from_millis(350);
+/// Wheel movement that goes in or out, and the least time between two such steps.
+const WHEEL_STEP: f32 = 80.0;
+const WHEEL_REST: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+pub struct State {
+    /// The blocks on show, in physical pixels.
+    pub blocks: Vec<Nested>,
+    /// Block under the pointer.
+    hover: Option<usize>,
+    tip: Timer,
+    wheel: f32,
+    wheel_at: Option<Instant>,
+    /// Where the arrow keys go on from when nothing is selected.
+    at: Option<NodeId>,
+}
+
+impl State {
+    /// Another scan is on show: nothing known about the last one holds any more.
+    pub fn forget(&mut self) {
+        self.tip.stop();
+        self.blocks = Vec::new();
+        self.hover = None;
+        self.at = None;
+        self.wheel = 0.0;
+    }
+}
+
+pub fn connect(ui: &AppWindow, app: &Shared) {
+    ui.invoke_keys_to_tree();
+    let bind = || (ui.as_weak(), app.clone());
+    let (w, a) = bind();
+    ui.on_map_hover(move |x, y| {
+        if let Some(ui) = w.upgrade() {
+            hover(&ui, &a, x, y);
+        }
+    });
+    let (w, a) = bind();
+    ui.on_map_left(move || {
+        if let Some(ui) = w.upgrade() {
+            leave(&ui, &a);
+        }
+    });
+    let (w, a) = bind();
+    ui.on_map_picked(move |x, y, add| {
+        let Some(ui) = w.upgrade() else { return };
+        hide_tip(&ui, &a);
+        match hit(&a, x, y).and_then(|i| target(&a, i)) {
+            Some(id) => select(&ui, &a, id, add),
+            None => lists::clear(TREE),
+        }
+    });
+    let (w, a) = bind();
+    ui.on_map_entered(move |x, y| {
+        let Some(ui) = w.upgrade() else { return };
+        if let Some(i) = hit(&a, x, y) {
+            enter(&ui, &a, i);
+        }
+    });
+    let (w, a) = bind();
+    ui.on_map_menu(move |x, y, wx, wy| {
+        let Some(ui) = w.upgrade() else { return };
+        hide_tip(&ui, &a);
+        if let Some(id) = hit(&a, x, y).and_then(|i| target(&a, i)) {
+            if !lists::is_selected(TREE, u64::from(id)) {
+                select(&ui, &a, id, false);
+            }
+            open_menu(&ui, &a, id, wx, wy);
+        }
+    });
+    let (w, a) = bind();
+    ui.on_map_wheel(move |x, y, by| {
+        if let Some(ui) = w.upgrade() {
+            wheel(&ui, &a, x, y, by);
+        }
+    });
+    let (w, a) = bind();
+    ui.on_map_key(move |name, ctrl, shift| w.upgrade().is_some_and(|ui| key(&ui, &a, &name, ctrl, shift)));
+    let (w, a) = bind();
+    ui.on_crumb_chosen(move |id| {
+        // -1: one step out.
+        if let Some(ui) = w.upgrade() {
+            go_out(&ui, &a, NodeId::try_from(id).ok());
+        }
+    });
+}
+
+fn hit(app: &Shared, x: f32, y: f32) -> Option<usize> {
+    let a = app.borrow();
+    let b = hit_nested(&a.map.blocks, x * a.scale, y * a.scale)?;
+    a.map.blocks.iter().position(|o| std::ptr::eq(o, b))
+}
+
+/// What a click on block `i` selects: its item, and for a block of small items the folder they
+/// are in. Nothing for the small items of the folder on show, which is not on the map itself.
+fn target(app: &Shared, i: usize) -> Option<NodeId> {
+    let a = app.borrow();
+    a.map.blocks.get(i).map(|b| b.node).filter(|&id| id != a.focus)
+}
+
+/// Selects `id` on the map and in the folder list; `add` puts it into the selection or takes
+/// it out.
+pub fn select(ui: &AppWindow, app: &Shared, id: NodeId, add: bool) {
+    let model = app.borrow().model.clone();
+    let Some(row) = model.reveal(id) else { return };
+    app.borrow_mut().map.at = Some(id);
+    ui.invoke_scroll_to_row(row as i32);
+    if add {
+        lists::toggle(TREE, u64::from(id));
+    } else {
+        lists::select_only(TREE, u64::from(id));
+    }
+}
+
+fn selected_block(app: &Shared) -> Option<usize> {
+    let a = app.borrow();
+    let tree = a.tree.as_ref()?;
+    let id = lists::focused(TREE).filter(|&k| lists::is_selected(TREE, k)).and_then(|k| NodeId::try_from(k).ok()).or(a.map.at)?;
+    moves::block_near(tree, &a.map.blocks, id)
+}
+
+/// Goes into folder block `i`, or shows what a file looks like.
+fn enter(ui: &AppWindow, app: &Shared, i: usize) {
+    hide_tip(ui, app);
+    let (tree, b, focus) = {
+        let a = app.borrow();
+        let (Some(tree), Some(b)) = (a.tree.clone(), a.map.blocks.get(i).copied()) else { return };
+        (tree, b, a.focus)
+    };
+    if b.rest > 0 && b.node == focus {
+        ui.set_status(format!("These {} items are too small for a block of their own.", format::count(u64::from(b.rest))).into());
+        return;
+    }
+    if !tree.node(b.end).is_dir {
+        select(ui, app, b.node, false);
+        lists::preview(TREE);
+        return;
+    }
+    if tree.children(b.end).is_empty() {
+        ui.set_status(format!("{} is empty.", tree.name(b.end)).into());
+        return;
+    }
+    // Small items zoom in from the folder they are in.
+    let from = {
+        let a = app.borrow();
+        let own = if b.rest > 0 { moves::block_of(&tree, &a.map.blocks, b.node) } else { Some(i) };
+        own.and_then(|i| a.map.blocks.get(i)).map(|b| share_of(ui, a.scale, b))
+    };
+    show_folder(ui, app, b.end, from.map_or(Zoom::None, Zoom::In));
+    ui.set_status(format!("Inside {}. Scroll back or press Backspace to go out.", tree.name(b.end)).into());
+}
+
+/// Goes out to `to`, or one step.
+pub fn go_out(ui: &AppWindow, app: &Shared, to: Option<NodeId>) -> bool {
+    let (from, to, name) = {
+        let a = app.borrow();
+        let Some(tree) = a.tree.as_ref() else { return false };
+        let vis = a.visible_sizes.as_deref().map(Vec::as_slice).filter(|_| !a.style.show_hidden);
+        let to = match to {
+            Some(id) => tree.ancestors(a.focus).find(|&p| p == id),
+            None => moves::out_of(tree, a.focus, vis),
+        };
+        let Some(to) = to else { return false };
+        (a.focus, to, tree.name(to).to_string())
+    };
+    show_folder(ui, app, to, Zoom::Out(from));
+    app.borrow_mut().map.at = Some(from);
+    ui.set_status(format!("Back in {name}.").into());
+    true
+}
+
+/// Puts folder `id` on show with nothing selected.
+pub fn show_folder(ui: &AppWindow, app: &Shared, id: NodeId, zoom: Zoom) {
+    let model = {
+        let mut a = app.borrow_mut();
+        a.focus = id;
+        a.map.at = None;
+        a.model.clone()
+    };
+    model.select(None);
+    lists::clear(TREE);
+    render_treemap(ui, app, zoom);
+    show_place(ui, app);
+}
+
+/// Shows `id` on the map and selects it. The map moves only when `id` has no block of its own.
+pub fn reveal(ui: &AppWindow, app: &Shared, id: NodeId) {
+    let (tree, seen, scale) = {
+        let a = app.borrow();
+        let Some(tree) = a.tree.clone() else { return };
+        let min = (24.0 * a.scale, 18.0 * a.scale);
+        let seen = moves::block_of(&tree, &a.map.blocks, id).is_some_and(|i| {
+            let r = a.map.blocks[i].rect;
+            r.w > min.0 && r.h > min.1
+        });
+        (tree, seen, a.scale)
+    };
+    if id == tree.root() {
+        show_folder(ui, app, id, Zoom::None);
+        return;
+    }
+    if !seen {
+        let folder = tree.node(id).parent;
+        let zoom = {
+            let a = app.borrow();
+            let near = moves::block_of(&tree, &a.map.blocks, folder).and_then(|i| a.map.blocks.get(i));
+            near.map_or(Zoom::None, |b| Zoom::In(share_of(ui, scale, b)))
+        };
+        show_folder(ui, app, folder, zoom);
+    }
+    select(ui, app, id, false);
+    if moves::block_of(&tree, &app.borrow().map.blocks, id).is_none() {
+        ui.set_status(format!("{} is selected. It is too small for a block of its own.", tree.name(id)).into());
+    }
+}
+
+fn share_of(ui: &AppWindow, scale: f32, b: &Nested) -> Frac {
+    frac_of(&b.rect, ui.get_treemap_width() * scale, ui.get_treemap_height() * scale)
+}
+
+/// Frames the selected blocks. A selected item without a block of its own has no frame.
+pub fn show_picks(ui: &AppWindow, app: &Shared) {
+    let a = app.borrow();
+    let picks: Vec<Frac> = match a.tree.as_ref() {
+        Some(tree) if lists::selected_count(TREE) > 0 => {
+            let on = |id: NodeId| lists::is_selected(TREE, u64::from(id));
+            let run = |b: &Nested| on(b.node) || (b.end != b.node && (on(b.end) || tree.ancestors(b.end).take_while(|&p| p != b.node).any(on)));
+            a.map.blocks.iter().filter(|b| b.rest == 0 && run(b)).map(|b| share_of(ui, a.scale, b)).collect()
+        }
+        _ => Vec::new(),
+    };
+    ui.set_map_picks(ModelRc::new(VecModel::from(picks)));
+}
+
+/// The way from the scan's top to the folder on show, for the top bar.
+pub fn show_place(ui: &AppWindow, app: &Shared) {
+    let a = app.borrow();
+    let Some(tree) = a.tree.as_ref().filter(|t| a.focus != t.root()) else {
+        ui.set_crumbs(ModelRc::default());
+        return;
+    };
+    let mut way: Vec<Crumb> = tree
+        .ancestors(a.focus)
+        .map(|id| Crumb { id: id as i32, name: if id == tree.root() { top_name(tree).into() } else { tree.name(id).as_ref().into() } })
+        .collect();
+    way.reverse();
+    ui.set_here(tree.name(a.focus).as_ref().into());
+    let size = match a.visible_sizes.as_ref().filter(|_| !a.style.show_hidden) {
+        Some(v) => lostbyte_core::treemap::node_visible_size(tree, v, a.focus),
+        None => tree.node(a.focus).size,
+    };
+    ui.set_here_size(format::bytes(size).into());
+    ui.set_crumbs(ModelRc::new(VecModel::from(way)));
+}
+
+/// "D:\" for a drive, the last part for a folder.
+fn top_name(tree: &Tree) -> String {
+    let path = tree.path(tree.root());
+    Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned())
+}
+
+fn hover(ui: &AppWindow, app: &Shared, x: f32, y: f32) {
+    ui.set_tip_x(x);
+    ui.set_tip_y(y);
+    let i = hit(app, x, y);
+    if app.borrow().map.hover == i {
+        return;
+    }
+    hide_tip(ui, app);
+    let mut a = app.borrow_mut();
+    a.map.hover = i;
+    let Some(b) = i.and_then(|i| a.map.blocks.get(i)).copied() else {
+        ui.set_has_hover_block(false);
+        return;
+    };
+    ui.set_hover_block(share_of(ui, a.scale, &b));
+    ui.set_has_hover_block(true);
+    let (w, a2) = (ui.as_weak(), app.clone());
+    a.map.tip.start(TimerMode::SingleShot, TIP_AFTER, move || {
+        let Some(ui) = w.upgrade() else { return };
+        // What is selected alone is described below the map.
+        let known = lists::selected_count(TREE) == 1 && lists::is_selected(TREE, u64::from(b.node));
+        if known && b.rest == 0 {
+            return;
+        }
+        if let Some(tip) = tip_of(&a2, &b) {
+            ui.set_map_tip(tip);
+            ui.set_tip_on(true);
+        }
+    });
+}
+
+fn tip_of(app: &Shared, b: &Nested) -> Option<MapTip> {
+    let a = app.borrow();
+    let tree = a.tree.as_ref()?;
+    if b.node as usize >= tree.len() {
+        return None;
+    }
+    let n = tree.node(b.end);
+    let kind = super::kind_of(tree, &a.kinds, b.node);
+    let around = if b.rest > 0 { b.node } else { n_parent(tree, b.node) };
+    let whole = tree.node(around).size.max(1);
+    let share = b.size as f64 * 100.0 / whole as f64;
+    let share = if share > 0.0 && share < 1.0 { "less than 1%".to_string() } else { format!("{share:.0}%") };
+    let of = if around == tree.root() { top_name(tree) } else { tree.name(around).to_string() };
+    let mut facts = Vec::new();
+    if b.rest == 0 {
+        if n.is_dir {
+            facts.push(format!("{} {}", format::count(u64::from(n.files)), if n.files == 1 { "file" } else { "files" }));
+        }
+        let when = crate::rows::modified_text(n.modified, crate::now_secs());
+        if !when.is_empty() {
+            facts.push(format!("changed {when}"));
+        }
+    }
+    let [r, g, bl] = kind.rgb();
+    Some(MapTip {
+        name: super::block_name(tree, b).into(),
+        size: format!("{}, {share} of {of}", format::bytes(b.size)).into(),
+        facts: facts.join(", ").into(),
+        kind: if b.rest > 0 { "Too small for blocks of their own".into() } else { kind.label().into() },
+        swatch: slint::Color::from_rgb_u8(r, g, bl),
+        hint: match (b.rest > 0 && b.node == a.focus, n.is_dir) {
+            (true, _) => "",
+            (_, true) => "Double-click to go in",
+            _ => "Double-click to preview",
+        }
+        .into(),
+    })
+}
+
+fn n_parent(tree: &Tree, id: NodeId) -> NodeId {
+    tree.ancestors(id).next().unwrap_or(id)
+}
+
+fn hide_tip(ui: &AppWindow, app: &Shared) {
+    app.borrow().map.tip.stop();
+    ui.set_tip_on(false);
+}
+
+fn leave(ui: &AppWindow, app: &Shared) {
+    hide_tip(ui, app);
+    app.borrow_mut().map.hover = None;
+    ui.set_has_hover_block(false);
+}
+
+/// The blocks were laid out anew: what the pointer was on is not there any more.
+pub fn laid_out(ui: &AppWindow, app: &Shared) {
+    leave(ui, app);
+    show_picks(ui, app);
+}
+
+/// Turning the wheel forward goes into the outermost folder under the pointer, back goes out.
+fn wheel(ui: &AppWindow, app: &Shared, x: f32, y: f32, by: f32) {
+    let go = {
+        let mut a = app.borrow_mut();
+        let m = &mut a.map;
+        if m.wheel_at.is_some_and(|t| t.elapsed() < WHEEL_REST) {
+            return;
+        }
+        m.wheel = if m.wheel * by > 0.0 { m.wheel + by } else { by };
+        let go = m.wheel.abs() >= WHEEL_STEP;
+        if go {
+            m.wheel = 0.0;
+            m.wheel_at = Some(Instant::now());
+        }
+        go
+    };
+    if !go {
+        return;
+    }
+    if by < 0.0 {
+        go_out(ui, app, None);
+        return;
+    }
+    let folder = hit(app, x, y).and_then(|i| {
+        let a = app.borrow();
+        let top = (0..=i).rev().find(|&i| a.map.blocks[i].depth == 0)?;
+        let b = a.map.blocks[top];
+        (b.rest == 0 && a.tree.as_ref()?.node(b.end).is_dir).then_some(top)
+    });
+    if let Some(i) = folder {
+        enter(ui, app, i);
+    }
+}
+
+fn open_menu(ui: &AppWindow, app: &Shared, id: NodeId, x: f32, y: f32) {
+    let model = app.borrow().model.clone();
+    if let Some(row) = model.reveal(id) {
+        ui.global::<crate::ListSel>().invoke_menu(TREE, row as i32, x, y);
+    }
+}
+
+fn key(ui: &AppWindow, app: &Shared, name: &str, ctrl: bool, shift: bool) -> bool {
+    if app.borrow().tree.is_none() {
+        return false;
+    }
+    hide_tip(ui, app);
+    let at = selected_block(app);
+    let select_block = |i: Option<usize>, add: bool| {
+        if let Some(id) = i.and_then(|i| target(app, i)) {
+            select(ui, app, id, add);
+        }
+        true
+    };
+    if let Some(dir) = Dir::of(name) {
+        let to = {
+            let a = app.borrow();
+            match (ctrl, dir, at) {
+                (true, Dir::Up, Some(i)) => moves::around(&a.map.blocks, i),
+                (true, Dir::Down, Some(i)) => moves::within(&a.map.blocks, i),
+                _ => moves::next(&a.map.blocks, at, dir),
+            }
+        };
+        let new = to.and_then(|i| target(app, i)).is_some_and(|id| !lists::is_selected(TREE, u64::from(id)));
+        return if shift && !new { true } else { select_block(to, shift) };
+    }
+    let picked = lists::selected_count(TREE);
+    match name {
+        "backspace" => go_out(ui, app, None),
+        "enter" if picked == 0 => select_block(at.or_else(|| moves::next(&app.borrow().map.blocks, None, Dir::Right)), false),
+        "enter" => match at {
+            Some(i) => {
+                enter(ui, app, i);
+                true
+            }
+            None => false,
+        },
+        "properties" | "copy" if picked > 0 => {
+            lists::act(TREE, name);
+            true
+        }
+        "menu" => {
+            let Some((id, b)) = at.and_then(|i| Some((target(app, i)?, app.borrow().map.blocks[i]))) else { return true };
+            if picked == 0 {
+                select(ui, app, id, false);
+            }
+            let f = share_of(ui, app.borrow().scale, &b);
+            let (w, h) = (ui.get_treemap_width(), ui.get_treemap_height());
+            open_menu(ui, app, id, ui.get_map_x() + f.l * w + 20.0, ui.get_map_y() + f.t * h + 24.0);
+            true
+        }
+        "a" if ctrl => {
+            let tops: Vec<NodeId> = {
+                let a = app.borrow();
+                a.map.blocks.iter().filter(|b| b.depth == 0 && b.rest == 0).map(|b| b.node).collect()
+            };
+            let model = app.borrow().model.clone();
+            let keys: Vec<u64> = tops.iter().filter(|&&id| model.reveal(id).is_some()).map(|&id| u64::from(id)).collect();
+            lists::select_keys(TREE, &keys);
+            true
+        }
+        "esc" | "space" | "delete" if picked > 0 => ui.global::<crate::ListSel>().invoke_key(TREE, name.into(), ctrl, shift),
+        _ => false,
+    }
+}

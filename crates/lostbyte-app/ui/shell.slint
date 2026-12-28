@@ -138,6 +138,26 @@ export component BarButton inherits Rectangle {
     FocusRing { visible: fs.has-focus; radius: Theme.radius-large + 3px; }
 }
 
+// A folder on the way to the one on show.
+export struct Crumb {
+    id: int,
+    name: string,
+}
+
+component CrumbButton inherits BarButton {
+    in property <string> text;
+    width: min(root.most, t.preferred-width + 16px);
+    in property <length> most: 180px;
+    t := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: root.text;
+        color: Theme.text-soft;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
 export component TopBar inherits Rectangle {
     // 0 is the map or the clean-up list; the others are named by `page-title`.
     in property <int> page;
@@ -150,6 +170,14 @@ export component TopBar inherits Rectangle {
     // Where the place button is, for its menu.
     out property <length> place-x: place-btn.absolute-position.x;
     out property <length> search-x: search.absolute-position.x;
+    // Folders around the one on show; empty when the whole scan shows.
+    in property <[Crumb]> crumbs;
+    in property <string> here;
+    in property <string> here-size;
+    callback crumb-chosen(int);
+    // The first folder is always there, then as many of the last ones as fit.
+    property <int> last-crumbs: root.tight ? 0 : 1;
+    property <bool> inside: root.page == 0 && root.crumbs.length > 0;
     callback drag();
     callback back();
     callback open-places();
@@ -194,7 +222,7 @@ export component TopBar inherits Rectangle {
         VerticalLayout {
             alignment: center;
             place-btn := BarButton {
-                visible: root.page == 0;
+                visible: root.page == 0 && !root.inside;
                 width: self.visible ? place-row.preferred-width : 0px;
                 enabled: !root.scanning;
                 label: root.has-place ? "What to scan: " + root.place + (root.place-size == "" ? "" : ", " + root.place-size) : "Choose what to scan";
@@ -222,6 +250,56 @@ export component TopBar inherits Rectangle {
                         alignment: center;
                         Chevron { turn: 1; tone: root.scanning ? Theme.text-faint : Theme.text-muted; }
                     }
+                }
+            }
+        }
+        if root.inside: VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: start;
+                height: 36px;
+                spacing: 2px;
+                BarButton {
+                    width: 36px;
+                    label: "Go back out (Backspace)";
+                    clicked => { root.crumb-chosen(-1); }
+                    Glyph { x: 8px; y: 8px; size: 20px; commands: "M12 19 L12 5.5 M6 11.5 L12 5.5 L18 11.5"; tone: Theme.text; }
+                }
+                CrumbButton {
+                    most: root.tight ? 100px : 180px;
+                    text: root.crumbs[0].name;
+                    label: "Out to " + self.text;
+                    clicked => { root.crumb-chosen(root.crumbs[0].id); }
+                }
+                Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
+                if root.crumbs.length > root.last-crumbs + 1: CrumbButton {
+                    text: "…";
+                    label: "Out to " + root.crumbs[root.crumbs.length - 1 - root.last-crumbs].name;
+                    clicked => { root.crumb-chosen(root.crumbs[root.crumbs.length - 1 - root.last-crumbs].id); }
+                }
+                if root.crumbs.length > root.last-crumbs + 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
+                if root.last-crumbs > 0 && root.crumbs.length > 1: CrumbButton {
+                    text: root.crumbs[root.crumbs.length - 1].name;
+                    label: "Out to " + self.text;
+                    clicked => { root.crumb-chosen(root.crumbs[root.crumbs.length - 1].id); }
+                }
+                if root.last-crumbs > 0 && root.crumbs.length > 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
+                Rectangle { width: 6px; }
+                Text {
+                    max-width: root.tight ? 150px : 300px;
+                    text: root.here;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                Rectangle { width: 6px; }
+                Text {
+                    text: root.here-size;
+                    font-size: Theme.font-title;
+                    color: Theme.text-soft;
+                    vertical-alignment: center;
                 }
             }
         }

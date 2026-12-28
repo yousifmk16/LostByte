@@ -238,6 +238,28 @@ pub fn select_only(id: i32, key: u64) {
     });
 }
 
+/// Puts `key` into the selection, or takes it out.
+pub fn toggle(id: i32, key: u64) {
+    change(id, |s, keys| {
+        if let Some(i) = keys.iter().position(|&k| k == key) {
+            s.toggle(keys, i);
+        }
+    });
+}
+
+/// Selects exactly `wanted`, as far as the list has them.
+pub fn select_keys(id: i32, wanted: &[u64]) {
+    change(id, |s, keys| {
+        s.clear();
+        let wanted: std::collections::HashSet<u64> = wanted.iter().copied().collect();
+        for (i, k) in keys.iter().enumerate() {
+            if wanted.contains(k) {
+                s.toggle(keys, i);
+            }
+        }
+    });
+}
+
 /// The selected items, top to bottom.
 pub fn selection(id: i32) -> Vec<Item> {
     let Some(l) = list(id) else { return Vec::new() };
