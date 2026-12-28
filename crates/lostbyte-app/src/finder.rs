@@ -17,7 +17,7 @@ pub const MATCHES: usize = 12;
 /// Searches shorter than this find nothing (too many matches to be useful).
 pub const MIN_QUERY: usize = 2;
 
-/// Whether `id` is shown with the Show hidden files switch as given: it and every folder
+/// Whether `id` is shown with the Show hidden and Windows files switch as given: it and every folder
 /// above it are not marked hidden.
 pub fn shown(tree: &Tree, id: NodeId, show_hidden: bool) -> bool {
     show_hidden || (!tree.node(id).hidden && tree.ancestors(id).all(|a| !tree.node(a).hidden))

@@ -49,9 +49,12 @@ pub struct Derived {
     pub biggest_items: [Vec<crate::FileItem>; 2],
 }
 
-/// Works out what the pages show about `tree`, a scan of `path`. The labels are kept in
-/// `cache_dir` for the next time.
-pub fn derive(tree: &Tree, path: &std::path::Path, cache_dir: &std::path::Path) -> Derived {
+/// Works out what the pages show about `tree`, a scan of `path`. What Windows needs to run is
+/// hidden in it from here on. The labels are kept in `cache_dir` for the next time.
+pub fn derive(tree: &mut Tree, path: &std::path::Path, cache_dir: &std::path::Path) -> Derived {
+    let needed = lostbyte_core::classify::Needed::here().in_tree(tree);
+    tree.hide(&needed);
+    let tree = &*tree;
     let ((breakdown, kinds), ((labels, _), (hidden_bytes, visible_sizes, biggest_visible, biggest_all))) =
         rayon::join(
             || rayon::join(|| tree.extension_breakdown(), || crate::filetype::folder_kinds(tree)),
@@ -181,7 +184,7 @@ fn watch(progress: &Progress, label: &str, done: &AtomicBool, live: impl Fn(Live
 }
 
 /// Starts scanning `path`. `live` gets what was found so far, several times a second, without what
-/// Windows marks hidden for `skip_hidden`. `deliver` runs on the scan thread when done; it must hand the
+/// is hidden for `skip_hidden`. `deliver` runs on the scan thread when done; it must hand the
 /// outcome to the UI thread itself (the app uses `slint::invoke_from_event_loop`).
 pub fn spawn(
     path: PathBuf,
@@ -224,7 +227,7 @@ pub fn spawn(
             };
             let derived = match &mut result {
                 Ok(timed) => {
-                    let derived = derive(&timed.result.tree, &path, &cache::default_dir());
+                    let derived = derive(&mut timed.result.tree, &path, &cache::default_dir());
                     // The time shown is what a person waited for.
                     timed.elapsed = began.elapsed();
                     derived
@@ -262,7 +265,7 @@ pub fn spawn_cached(
                 let names: Vec<String> = missing.iter().map(|p| p.display().to_string()).collect();
                 format!("not in the saved scan yet: {}", names.join(", "))
             });
-            let derived = derive(&result.tree, &path, &cache::default_dir());
+            let derived = derive(&mut result.tree, &path, &cache::default_dir());
             let result = Ok(Timed {
                 result,
                 elapsed: std::time::Duration::ZERO,

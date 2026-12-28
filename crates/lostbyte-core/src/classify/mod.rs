@@ -8,6 +8,7 @@
 //! out only when asked ([`runtimes::what_breaks`]).
 
 pub mod installed;
+pub mod needed;
 pub mod rules;
 pub mod runtimes;
 pub mod store;
@@ -19,6 +20,7 @@ use rayon::prelude::*;
 
 use crate::tree::{NO_PARENT, NodeId, Tree};
 pub use installed::Installed;
+pub use needed::Needed;
 pub use rules::{Places, Rules};
 pub use runtimes::Runtime;
 

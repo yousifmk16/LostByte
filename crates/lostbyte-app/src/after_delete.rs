@@ -100,8 +100,8 @@ pub fn look(tree: &Arc<Tree>, paths: &[PathBuf], cache_dir: &Path) -> Option<Upd
     if gone.is_empty() {
         return None;
     }
-    let (new, map) = tree.without(&gone);
-    let derived = derive(&new, &tree.path_buf(tree.root()), cache_dir);
+    let (mut new, map) = tree.without(&gone);
+    let derived = derive(&mut new, &tree.path_buf(tree.root()), cache_dir);
     Some(Update { base: tree.clone(), tree: new, map, derived })
 }
 

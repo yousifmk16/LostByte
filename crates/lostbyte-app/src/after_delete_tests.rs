@@ -74,10 +74,12 @@ impl Scanned {
         crate::analyze_lists::register(ui, &app, biggest);
         crate::connect(ui, &app);
         let s = Scanned { page, app, tmp };
-        let tree = Arc::new(scan(&s.dir(), &Progress::default()).unwrap().result.tree);
+        let mut tree = scan(&s.dir(), &Progress::default()).unwrap().result.tree;
+        let derived = derive(&mut tree, &s.dir(), &s.cache());
+        let tree = Arc::new(tree);
         {
             let mut a = s.app.borrow_mut();
-            a.hold(tree.clone(), derive(&tree, &s.dir(), &s.cache()));
+            a.hold(tree.clone(), derived);
             a.model.set_tree(Some(tree.clone()), a.kinds.clone(), a.labels.clone());
             a.focus = tree.root();
         }

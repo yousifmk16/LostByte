@@ -444,7 +444,7 @@ fn log_first_frame(ui: &AppWindow, launched: Instant) {
     }
 }
 
-/// Applies the Show hidden files switch to the tree rows, and leaves a treemap focus that just
+/// Applies the Show hidden and Windows files switch to the tree rows, and leaves a treemap focus that just
 /// went out of sight for the scan's top.
 fn show_hidden(ui: &AppWindow, app: &Shared, show: bool) {
     let (model, tree, focus) = {
@@ -533,6 +533,7 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         }
         if hidden_changed {
             show_hidden(ui, &a, s.show_hidden);
+            cleanup::refresh(ui);
         }
         if recolor {
             show_kind_colors(ui, &a);

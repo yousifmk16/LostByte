@@ -59,7 +59,7 @@ pub fn old_files(tree: &Tree, labels: &Labels, now: i64, show_hidden: bool) -> V
 
 /// The largest things of the scan. A folder is opened when what is worth a tile in it has names
 /// of its own: a game, a program, or another sort of files.
-pub fn largest(tree: &Tree, labels: &Labels) -> Vec<NodeId> {
+pub fn largest(tree: &Tree, labels: &Labels, show_hidden: bool) -> Vec<NodeId> {
     if tree.is_empty() || tree.node(tree.root()).size == 0 {
         return Vec::new();
     }
@@ -71,7 +71,7 @@ pub fn largest(tree: &Tree, labels: &Labels) -> Vec<NodeId> {
     let sort = |id| if labels.fits(tree) { labels.label(tree, id) } else { Label::Unknown };
     let (mut open, mut out) = (vec![tree.root()], Vec::new());
     while let Some(id) = open.pop() {
-        let children: Vec<NodeId> = tree.children(id).filter(|&c| big(c)).collect();
+        let children: Vec<NodeId> = tree.shown_children(id, show_hidden).filter(|&c| big(c)).collect();
         let place = id == tree.root() || tree.path_buf(id).parent().is_none();
         let mixed = around.contains(&id) || children.iter().any(|&c| sort(c) != sort(id));
         if !children.is_empty() && (place || mixed) {
@@ -184,13 +184,13 @@ pub mod tests {
         );
         let common = r"D:\SteamLibrary\steamapps\common";
         let l = labels(&t, vec![game("The First", &format!(r"{common}\One"), None), game("The Second", &format!(r"{common}\Two"), None)]);
-        let ids = largest(&t, &l);
+        let ids = largest(&t, &l, true);
         let shown: Vec<String> = ids.iter().map(|&id| name(&t, &l, id)).collect();
         assert_eq!(shown, ["Backups", "The First", "The Second"]);
         for &id in &ids {
             assert!(!tree_has(&t, id, &ids));
         }
-        assert!(largest(&tree_of("D:\\", &[]), &Labels::default()).is_empty());
+        assert!(largest(&tree_of("D:\\", &[]), &Labels::default(), true).is_empty());
     }
 
     fn tree_has(t: &Tree, id: NodeId, ids: &[NodeId]) -> bool {
