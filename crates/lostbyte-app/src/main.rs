@@ -90,6 +90,8 @@ struct App {
     biggest: Vec<NodeId>,
     biggest_visible: Vec<NodeId>,
     biggest_all: Vec<NodeId>,
+    /// The rows of the two, until they are shown or the colors change.
+    biggest_items: [Vec<FileItem>; 2],
     biggest_model: Rc<VecModel<FileItem>>,
     /// Precomputed visible sizes when the tree contains hidden items.
     visible_sizes: Option<Arc<Vec<u64>>>,
@@ -136,6 +138,7 @@ impl App {
             biggest: Vec::new(),
             biggest_visible: Vec::new(),
             biggest_all: Vec::new(),
+            biggest_items: Default::default(),
             biggest_model: Rc::new(VecModel::default()),
             visible_sizes: None,
             has_hidden: false,
@@ -170,6 +173,7 @@ impl App {
         self.has_hidden = d.hidden_bytes > 0 || self.visible_sizes.is_some();
         self.biggest_visible = d.biggest_visible;
         self.biggest_all = if self.has_hidden { d.biggest_all } else { Vec::new() };
+        self.biggest_items = d.biggest_items;
         self.breakdown = d.breakdown;
         self.tree = (!tree.is_empty()).then_some(tree);
         self.last_treemap_size = (0, 0);
@@ -177,6 +181,16 @@ impl App {
 }
 
 type Shared = Rc<RefCell<App>>;
+
+/// Lets this thread, which draws the window, go before those of a scan, which use every core.
+fn draw_first() {
+    #[cfg(windows)]
+    // SAFETY: plain Win32 calls on this very thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
 
 fn main() -> Result<(), slint::PlatformError> {
     #[cfg(windows)]
@@ -190,6 +204,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let launched = Instant::now();
+    draw_first();
     crash::install();
     let dir = settings::store::default_dir();
     let (prefs, load_note) = match dir.as_deref() {
@@ -468,7 +483,8 @@ fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
     } else {
         cached
     };
-    let items: Vec<FileItem> = ids.iter().map(|&id| finder::item(tree, &kinds, id)).collect();
+    let made = std::mem::take(&mut app.borrow_mut().biggest_items[usize::from(show_hidden)]);
+    let items: Vec<FileItem> = if made.len() == ids.len() { made.into_iter().map(finder::colored).collect() } else { ids.iter().map(|&id| finder::item(tree, &kinds, id)).collect() };
     let model = {
         let mut a = app.borrow_mut();
         a.biggest = ids;
@@ -872,10 +888,11 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         a.tree = None;
         a.kinds = Rc::default();
         a.labels = Arc::default();
-        map::view::clear(ui, &mut a.map);
+        map::view::scan_begins(ui, &mut a.map, &path);
         a.biggest.clear();
         a.biggest_visible.clear();
         a.biggest_all.clear();
+        a.biggest_items = Default::default();
         a.visible_sizes = None;
         a.has_hidden = false;
         a.breakdown.clear();
@@ -898,15 +915,27 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     ui.set_volume_text(SharedString::default());
     ui.set_has_tree(false);
 
-    let running = match scan_task::spawn(PathBuf::from(&path), deliver(ui, app)) {
+    let weak = ui.as_weak();
+    let live = move |now: map::view::LiveMap| {
+        weak.upgrade_in_event_loop(move |ui| {
+            if let Some(app) = map::view::app() {
+                map::view::show_live(&ui, &app, Some(now));
+            }
+        })
+        .is_ok()
+    };
+    let running = match scan_task::spawn(PathBuf::from(&path), !app.borrow().show_hidden, live, deliver(ui, app)) {
         Ok(r) => r,
         Err(e) => {
+            map::view::clear(ui, &mut app.borrow_mut().map);
             ui.set_status(format!("Could not start the scan: {e}").into());
             return;
         }
     };
 
     ui.set_scanning(true);
+    ui.set_scan_share(-1.0);
+    ui.set_scan_text(SharedString::default());
     ui.set_status(format!("Scanning {path} ...").into());
     let progress = running.progress.clone();
     let started = running.started;
@@ -916,6 +945,13 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         .start(TimerMode::Repeated, Duration::from_millis(100), move || {
             if let Some(ui) = weak.upgrade() {
                 let found = progress.found.load(Ordering::Relaxed);
+                let (read, all) = (progress.live.read(), progress.live.expected.load(Ordering::Relaxed));
+                ui.set_scan_share(if all > 0 { (read as f64 / all as f64).min(1.0) as f32 } else { -1.0 });
+                ui.set_scan_text(match (read, all) {
+                    (0, _) => SharedString::default(),
+                    (_, 0) => format!("{} so far", format::bytes(read)).into(),
+                    _ => format!("{} of {}", format::bytes(read.min(all)), format::bytes(all)).into(),
+                });
                 ui.set_status(
                     format!(
                         "Scanning {path} ...   {} entries found   {:.1} s",
@@ -941,6 +977,7 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
         }
         a.progress_timer.stop();
         a.running = None;
+        a.map.live = false;
         outcome
     };
     ui.set_scanning(false);
@@ -948,6 +985,7 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     let timed = match outcome.result {
         Ok(t) => t,
         Err(e) => {
+            map::view::clear(ui, &mut app.borrow_mut().map);
             ui.set_status(format!("Scan failed: {e}").into());
             return;
         }
@@ -1032,6 +1070,7 @@ fn show_kind_colors(ui: &AppWindow, app: &Shared) {
         (a.model.clone(), a.tree.clone(), a.show_hidden)
     };
     model.recolor();
+    app.borrow_mut().biggest_items = Default::default();
     let Some(tree) = tree else { return };
     fill_biggest(app, &tree, show_hidden);
     show_volume(ui, app);
@@ -1047,34 +1086,34 @@ fn show_kinds(ui: &AppWindow, app: &Shared) {
     ui.set_hidden_text(if a.hidden_bytes > 0 { format::bytes(a.hidden_bytes).into() } else { Default::default() });
 }
 
-/// Asks the Windows heap and OS memory manager to compact freed blocks and trim the working set.
-#[cfg(windows)]
+/// Gives the memory that a scan or a plan no longer needs back to Windows, a little later and on
+/// another thread, so that no animation waits for it. The pages in use stay: fetching them again
+/// would hold up the next pictures.
 pub(crate) fn trim_memory() {
-    unsafe extern "system" {
-        fn GetProcessHeap() -> *mut std::ffi::c_void;
-        fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn SetProcessWorkingSetSize(
-            process: *mut std::ffi::c_void,
-            min_ws: usize,
-            max_ws: usize,
-        ) -> i32;
+    static WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAITS.swap(true, Ordering::Relaxed) {
+        return;
     }
-    // SAFETY: standard Win32 process heap & working-set trim calls on the current process.
-    unsafe {
-        let heap = GetProcessHeap();
-        if !heap.is_null() {
-            let _ = HeapCompact(heap, 0);
+    let spawned = std::thread::Builder::new().name("trim-memory".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(2));
+        WAITS.store(false, Ordering::Relaxed);
+        #[cfg(windows)]
+        // SAFETY: compacting the heap of this very process is allowed at any time.
+        unsafe {
+            unsafe extern "system" {
+                fn GetProcessHeap() -> *mut std::ffi::c_void;
+                fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
+            }
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                HeapCompact(heap, 0);
+            }
         }
-        let proc = GetCurrentProcess();
-        if !proc.is_null() {
-            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
-        }
+    });
+    if spawned.is_err() {
+        WAITS.store(false, Ordering::Relaxed);
     }
 }
-
-#[cfg(not(windows))]
-pub(crate) fn trim_memory() {}
 
 /// Screenshot hook: `LOSTBYTE_SELECT=<path below the scanned root, e.g. Windows\System32>`
 /// selects and reveals that item after a scan; with `LOSTBYTE_SELECT_RECYCLE=1` it also asks to
@@ -1112,7 +1151,12 @@ fn frac_of(r: &treemap::Rect, w: f32, h: f32) -> Frac {
 fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     let mut a = app.borrow_mut();
     let Some(tree) = a.tree.clone() else {
-        map::view::clear(ui, &mut a.map);
+        if a.map.live {
+            drop(a);
+            map::view::show_live(ui, app, None);
+        } else {
+            map::view::clear(ui, &mut a.map);
+        }
         return;
     };
     let scale = ui.window().scale_factor();
@@ -1130,8 +1174,8 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     let lit = map::Lit { lens: a.map.lens, parts: &parts, found: found.as_deref() };
     let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &look, vis, lit);
     let new = map::motion::shown(&drawn);
-    ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));
-    a.map.blocks = drawn.blocks;
+    a.map.blocks = drawn.blocks.clone();
+    map::view::name(&mut a.map, drawn, 0);
     a.last_render = Instant::now();
     a.last_treemap_size = (w, h);
     let place = |f: Frac| treemap::Rect { x: f.l * w as f32, y: f.t * h as f32, w: f.w * w as f32, h: f.h * h as f32 };
@@ -1144,19 +1188,6 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     map::view::bring(ui, &mut a, new, (w, h), way, &look);
     drop(a);
     map::view::laid_out(ui, app);
-}
-
-fn map_line(l: map::Line) -> MapLine {
-    MapLine {
-        x: l.x,
-        y: l.y,
-        w: l.w,
-        text: l.text.into(),
-        size: l.size,
-        face: l.face as i32,
-        weight: l.weight,
-        on: l.on as i32,
-    }
 }
 
 fn now_secs() -> i64 {

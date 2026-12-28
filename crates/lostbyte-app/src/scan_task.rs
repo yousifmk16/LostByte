@@ -2,15 +2,19 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use lostbyte_core::cache;
 use lostbyte_core::classify::Labels;
 use lostbyte_core::classify::store;
 use lostbyte_core::deleted;
+use lostbyte_core::scan::live::Live;
 use lostbyte_core::scan::{self, Progress, ScanError, Source, Timed};
 use lostbyte_core::tree::{NodeId, Tree};
 use rayon::prelude::*;
+
+use crate::map::view::LiveMap;
 
 /// Everything the UI needs from one finished scan.
 pub struct Outcome {
@@ -41,6 +45,8 @@ pub struct Derived {
     /// Biggest files for hidden off / hidden on.
     pub biggest_visible: Vec<NodeId>,
     pub biggest_all: Vec<NodeId>,
+    /// Their rows.
+    pub biggest_items: [Vec<crate::FileItem>; 2],
 }
 
 /// Works out what the pages show about `tree`, a scan of `path`. The labels are kept in
@@ -68,8 +74,11 @@ pub fn derive(tree: &Tree, path: &std::path::Path, cache_dir: &std::path::Path) 
                 )
             },
         );
+    let items = |ids: &[NodeId]| ids.iter().map(|&id| crate::finder::item(tree, &kinds, id)).collect();
+    let biggest_items = [items(&biggest_visible), items(&biggest_all)];
     Derived {
         breakdown,
+        biggest_items,
         kinds,
         labels,
         hidden_bytes,
@@ -140,24 +149,65 @@ pub struct Running {
     pub started: Instant,
 }
 
-/// Starts scanning `path`. `deliver` runs on the scan thread when done; it must hand the
+/// How often a running scan is looked at for the map.
+const LOOK: std::time::Duration = std::time::Duration::from_millis(90);
+
+/// Used bytes of the drives `paths`; 0 when one of them is a folder, or does not tell.
+fn used(paths: &[PathBuf]) -> u64 {
+    let of = |p: &PathBuf| {
+        scan::mft::drive_root_letter(p)?;
+        crate::shrink_view::space::free_and_total(p).map(|(free, total)| total.saturating_sub(free))
+    };
+    paths.iter().map(of).sum::<Option<u64>>().unwrap_or(0)
+}
+
+/// Hands `live` what `progress` knows, again and again until `done`. `live` tells whether anybody
+/// still wants it.
+fn watch(progress: &Progress, label: &str, done: &AtomicBool, live: impl Fn(LiveMap) -> bool) {
+    let mut last = 0;
+    loop {
+        std::thread::sleep(LOOK);
+        if done.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(now) = progress.live.now(label).filter(|n| n.read > last) else { continue };
+        last = now.read;
+        let kinds = crate::filetype::folder_kinds(&now.tree);
+        let share = if now.expected > 0 { (now.read as f64 / now.expected as f64) as f32 } else { 1.0 };
+        if done.load(Ordering::Relaxed) || !live(LiveMap { tree: now.tree, kinds, share }) {
+            return;
+        }
+    }
+}
+
+/// Starts scanning `path`. `live` gets what was found so far, several times a second, without what
+/// Windows marks hidden for `skip_hidden`. `deliver` runs on the scan thread when done; it must hand the
 /// outcome to the UI thread itself (the app uses `slint::invoke_from_event_loop`).
 pub fn spawn(
     path: PathBuf,
+    skip_hidden: bool,
+    live: impl Fn(LiveMap) -> bool + Send + 'static,
     deliver: impl FnOnce(Outcome) + Send + 'static,
 ) -> std::io::Result<Running> {
-    let progress = Arc::new(Progress::default());
+    let progress = Arc::new(Progress { live: Live::new(0, skip_hidden), ..Progress::default() });
     let p = progress.clone();
     std::thread::Builder::new()
         .name("lostbyte-scan".into())
         .spawn(move || {
             let path = expand(&path);
             let places = scan::split_places(&path.to_string_lossy());
+            p.live.expected.store(used(&places), Ordering::Relaxed);
+            let done = Arc::new(AtomicBool::new(false));
+            let label = places.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ");
+            let (seen, end) = (p.clone(), done.clone());
+            // Without it the map only comes at the end.
+            let _ = std::thread::Builder::new().name("lostbyte-live".into()).spawn(move || watch(&seen, &label, &end, live));
             let scanned = if places.len() > 1 {
                 scan::scan_many_with_cache(&places, &p)
             } else {
                 scan::scan_with_cache(&path, &p)
             };
+            done.store(true, Ordering::Relaxed);
             let (result, note) = match scanned {
                 Ok(c) => {
                     let note = match (&c.source, c.cache_note) {
@@ -269,7 +319,7 @@ mod tests {
         std::fs::write(dir.join("a.mp4"), vec![0u8; 4000]).unwrap();
         std::fs::write(dir.join("sub").join("b.txt"), vec![0u8; 100]).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
-        spawn(dir.clone(), move |o| tx.send(o).unwrap()).unwrap();
+        spawn(dir.clone(), false, |_| true, move |o| tx.send(o).unwrap()).unwrap();
         let outcome = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
         let timed = outcome.result.unwrap();
         assert_eq!(timed.result.tree.node(timed.result.tree.root()).size, 4100);

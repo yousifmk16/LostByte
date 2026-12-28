@@ -2,21 +2,23 @@
 //! pointer and the way back in the top bar. The selection is the folder list's own, so that
 //! both always show the same.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
+use lostbyte_core::treemap::Rect;
 use lostbyte_core::tree::{NodeId, Tree};
 use lostbyte_core::treemap::{Nested, hit_nested};
-use slint::{ComponentHandle, Image, ModelRc, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgb8Pixel, SharedPixelBuffer, Timer, TimerMode, VecModel};
 
 use super::light::{Lens, Light};
 use super::motion::{Motion, Shown, Way};
 use super::moves::{self, Dir};
 use crate::filetype::Bucket;
 use crate::lists::{self, BIGGEST, TREE};
-use crate::{AppWindow, Crumb, Frac, MapTip, Shared, Zoom, frac_of, render_treemap};
+use crate::{AppWindow, Crumb, Frac, MapLine, MapTip, Shared, Zoom, frac_of, render_treemap};
 
 /// How long the pointer rests on a block before the note shows.
 const TIP_AFTER: Duration = Duration::from_millis(350);
@@ -35,6 +37,17 @@ pub struct State {
     lights: Option<std::rc::Rc<[Light; 3]>>,
     /// What the open search found.
     pub found: Option<std::rc::Rc<Light>>,
+    names: Vec<Name>,
+    /// The names on the window. Laying out a text takes long, so a name keeps its row for as long
+    /// as it is there: a frame only moves it.
+    lines: std::rc::Rc<VecModel<MapLine>>,
+    /// Which of `names` each row shows, and its key.
+    rows: Vec<(usize, u64)>,
+    /// The path whose map is on the window.
+    pub place: String,
+    /// A scan is running: the map shows what is known so far and does not react.
+    pub live: bool,
+    last_live: Option<LiveMap>,
     /// What is painted now, and the size of the picture. A motion starts from here, also when it
     /// takes the place of another one half way.
     screen: Vec<Shown>,
@@ -50,6 +63,23 @@ pub struct State {
     wheel_at: Option<Instant>,
     /// Where the arrow keys go on from when nothing is selected.
     at: Option<NodeId>,
+}
+
+/// A name in its final place.
+struct Name {
+    /// The block it is on.
+    block: usize,
+    /// The same for this name in the next picture.
+    key: u64,
+    line: super::Line,
+}
+
+/// What a running scan has found up to a moment.
+pub struct LiveMap {
+    pub tree: Tree,
+    pub kinds: Vec<u8>,
+    /// How much of everything was read, from 0 to 1.
+    pub share: f32,
 }
 
 struct Moving {
@@ -69,6 +99,13 @@ const UNSEEN: Duration = Duration::from_millis(40);
 const ZOOM_MS: f32 = 260.0;
 const GLIDE_MS: f32 = 240.0;
 const LIGHT_MS: f32 = 280.0;
+/// While a scan runs a new picture comes several times in this time, so that the blocks keep
+/// flowing; also how long the first picture takes.
+const LIVE_MS: f32 = 560.0;
+/// While a scan runs only the names of the largest blocks are shown, and only a few new ones come
+/// with each picture.
+const LIVE_NAMES: usize = 120;
+const LIVE_NEW: usize = 24;
 
 impl State {
     pub fn lights(&mut self, tree: &Tree) -> std::rc::Rc<[Light; 3]> {
@@ -116,6 +153,7 @@ pub fn freed_in(tree: &Tree, ids: &[NodeId]) -> Vec<u64> {
 
 pub fn connect(ui: &AppWindow, app: &Shared) {
     APP.with(|a| *a.borrow_mut() = std::rc::Rc::downgrade(app));
+    ui.set_map_lines(ModelRc::from(app.borrow().map.lines.clone()));
     ui.invoke_keys_to_tree();
     let bind = || (ui.as_weak(), app.clone());
     let (w, a) = bind();
@@ -254,8 +292,138 @@ pub fn clear(ui: &AppWindow, m: &mut State) {
     m.moving = None;
     m.screen = Vec::new();
     m.pictures = Vec::new();
+    m.names = Vec::new();
+    m.rows = Vec::new();
+    m.lines.set_vec(Vec::new());
+    m.live = false;
+    m.last_live = None;
     ui.set_treemap_image(Image::default());
+    ui.set_map_riding(false);
     ui.set_map_still(true);
+}
+
+/// A scan of `place` begins. Its last map stays until there is something new to show.
+pub fn scan_begins(ui: &AppWindow, m: &mut State, place: &str) {
+    m.forget();
+    if m.place != place {
+        clear(ui, m);
+        m.place = place.into();
+    }
+    m.live = true;
+    ui.set_map_still(false);
+    ui.set_map_riding(true);
+    ui.set_has_hover_block(false);
+}
+
+/// Shows what the running scan has found so far, or shows it again after the window changed.
+pub fn show_live(ui: &AppWindow, app: &Shared, now: Option<LiveMap>) {
+    let mut a = app.borrow_mut();
+    if !a.map.live {
+        return;
+    }
+    if now.is_some() {
+        a.map.last_live = now;
+    }
+    let Some(l) = a.map.last_live.take() else { return };
+    let scale = ui.window().scale_factor();
+    let size = |v: f32| (v * scale).round() as u32;
+    let (w, h) = (size(ui.get_treemap_width()), size(ui.get_treemap_height()));
+    if w > 0 && h > 0 {
+        let look = super::Look::with(&crate::settings::current(), crate::now_secs());
+        // What was read takes its share of the map, and keeps the shape it will have.
+        let side = l.share.clamp(0.0, 1.0).sqrt();
+        let part = |v: u32| ((v as f32 * side) as u32).max(1);
+        let lit = super::Lit { lens: Lens::None, parts: &Default::default(), found: None };
+        let drawn = super::draw(&l.tree, &l.kinds, l.tree.root(), part(w), part(h), scale, &look, None, lit);
+        let mut new = vec![super::motion::unread((w, h), &look)];
+        new.extend(super::motion::shown(&drawn));
+        name(&mut a.map, drawn, 1);
+        a.scale = scale;
+        bring(ui, &mut a, new, (w, h), Way::Glide, &look);
+    }
+    a.map.last_live = Some(l);
+}
+
+/// The names of the next picture for [`bring`], in which `under` other blocks come first.
+pub fn name(m: &mut State, drawn: super::Drawn, under: usize) {
+    let mut before = (usize::MAX, 0u8);
+    m.names.clear();
+    for (block, line) in drawn.line_on.into_iter().zip(drawn.lines) {
+        before = if before.0 == block { (block, before.1 + 1) } else { (block, 0) };
+        let key = super::motion::hash(drawn.keys[block], &[before.1]);
+        m.names.push(Name { block: block + under, key, line });
+    }
+    // Each row goes on with the name it had.
+    let mut at: HashMap<u64, usize> = m.names.iter().enumerate().map(|(i, n)| (n.key, i)).collect();
+    for i in (0..m.rows.len()).rev() {
+        match at.remove(&m.rows[i].1) {
+            Some(now) => m.rows[i].0 = now,
+            None => {
+                m.rows.remove(i);
+                m.lines.remove(i);
+            }
+        }
+    }
+}
+
+/// Adds the names that have no row yet, those of the largest blocks of `end` first, up to `new`
+/// more and `all` together.
+fn add_names(m: &mut State, end: &[Shown], new: usize, all: usize) {
+    let mut has = vec![false; m.names.len()];
+    m.rows.iter().for_each(|r| has[r.0] = true);
+    let mut more: Vec<usize> = (0..m.names.len()).filter(|&i| !has[i]).collect();
+    let area = |i: &usize| end.get(m.names[*i].block).map_or(0.0, |s| s.rect.w * s.rect.h);
+    more.sort_by(|a, b| area(b).total_cmp(&area(a)));
+    more.truncate(new.min(all.saturating_sub(m.rows.len())));
+    for i in more {
+        m.rows.push((i, m.names[i].key));
+        m.lines.push(line(&m.names[i].line, 0.0, 0.0, 0.0));
+    }
+}
+
+/// Every name in its place, above the blocks `end`.
+fn all_names(m: &mut State, end: &[Shown], scale: f32) {
+    let (new, all) = if m.live { (LIVE_NEW, LIVE_NAMES) } else { (usize::MAX, usize::MAX) };
+    add_names(m, end, new, all);
+    place_names(m, None, scale);
+}
+
+/// Puts the names where their blocks are. `blocks` are those of the picture the names belong to,
+/// on their way and at its end; `None` when they are in their places.
+fn place_names(m: &State, blocks: Option<(&[Shown], &[Shown])>, scale: f32) {
+    let place = |n: &Name| {
+        let l = &n.line;
+        let ways = blocks.and_then(|(now, end)| Some((now.get(n.block)?.rect, end.get(n.block)?.rect, &now[n.block + 1..])));
+        let Some((now, end, over)) = ways else { return line(l, 0.0, 0.0, 1.0) };
+        let grown = (now.w / end.w.max(1.0)).min(now.h / end.h.max(1.0));
+        let room = now.w / scale - (l.x - end.x / scale) * 2.0;
+        let seen = ((grown - 0.5) / 0.35).min((room / l.w.max(1.0) - 0.6) / 0.35).clamp(0.0, 1.0);
+        if seen == 0.0 {
+            return line(l, 0.0, 0.0, 0.0);
+        }
+        let l = line(l, (now.x - end.x) / scale, (now.y - end.y) / scale, seen);
+        // While blocks cross each other, a name must not shine through what is over it.
+        let at = Rect { x: l.x * scale, y: l.y * scale, w: l.w * scale, h: l.size * 1.2 * scale };
+        let covered = over.iter().map(|b| shared(&b.rect, &at)).fold(0.0, f32::max) / (at.w * at.h).max(1.0);
+        MapLine { seen: seen * (1.0 - 3.0 * covered).max(0.0), ..l }
+    };
+    for (row, (i, _)) in m.rows.iter().enumerate() {
+        let l = place(&m.names[*i]);
+        if m.lines.row_data(row).is_some_and(|was| was != l) {
+            m.lines.set_row_data(row, l);
+        }
+    }
+}
+
+/// The area that lies in both.
+fn shared(a: &Rect, b: &Rect) -> f32 {
+    let w = (a.x + a.w).min(b.x + b.w) - a.x.max(b.x);
+    let h = (a.y + a.h).min(b.y + b.h) - a.y.max(b.y);
+    w.max(0.0) * h.max(0.0)
+}
+
+fn line(l: &super::Line, dx: f32, dy: f32, seen: f32) -> MapLine {
+    MapLine { x: l.x + dx, y: l.y + dy, w: l.w, text: l.text.as_str().into(), size: l.size, face: l.face as i32, weight: l.weight, on: l.on as i32, seen }
 }
 
 /// Brings `new`, `size` physical pixels large, on the window by `way`.
@@ -263,18 +431,30 @@ pub fn bring(ui: &AppWindow, a: &mut crate::App, new: Vec<Shown>, size: (u32, u3
     let same_size = a.map.screen_size == size;
     let speed = a.motion;
     let m = &mut a.map;
+    // Also for the way from the last picture of a scan to its result.
+    let live = m.live || m.last_live.take().is_some();
     let old = std::mem::take(&mut m.screen);
     m.screen_size = size;
-    if speed > 0.0 && same_size && !old.is_empty() {
-        let full = lostbyte_core::treemap::Rect { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 };
+    let way_there = if old.is_empty() { !new.is_empty() } else { same_size };
+    if speed > 0.0 && way_there {
+        let full = Rect { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 };
         // Another folder without a place it came from: it settles from a little smaller.
         let known: std::collections::HashSet<u64> = old.iter().map(|s| s.key).collect();
-        let strange = way == Way::Glide && !new.is_empty() && !new.iter().any(|s| known.contains(&s.key));
-        let near = lostbyte_core::treemap::Rect { x: full.w * 0.03, y: full.h * 0.03, w: full.w * 0.94, h: full.h * 0.94 };
+        let strange = way == Way::Glide && !old.is_empty() && !new.iter().any(|s| known.contains(&s.key));
+        let near = Rect { x: full.w * 0.03, y: full.h * 0.03, w: full.w * 0.94, h: full.h * 0.94 };
         let way = if strange { Way::In(near) } else { way };
+        let first = old.is_empty();
         let motion = Motion::new(old, new.clone(), way, full, super::Coat::plain(look.ground));
         if !motion.is_still() {
-            let time = speed * if way != Way::Glide { ZOOM_MS } else if motion.moves() { GLIDE_MS } else { LIGHT_MS };
+            let time = speed * if way != Way::Glide { ZOOM_MS } else if live || first { LIVE_MS } else if motion.moves() { GLIDE_MS } else { LIGHT_MS };
+            // The names go along when every block goes its own way.
+            let ride = way == Way::Glide && motion.moves();
+            ui.set_map_riding(ride || m.live);
+            if m.live {
+                add_names(m, &motion.at(1.0), LIVE_NEW, LIVE_NAMES);
+            } else if !ride {
+                all_names(m, &[], a.scale);
+            }
             if motion.moves() {
                 ui.set_map_still(false);
                 ui.set_has_hover_block(false);
@@ -298,8 +478,10 @@ pub fn bring(ui: &AppWindow, a: &mut crate::App, new: Vec<Shown>, size: (u32, u3
     }
     m.moving = None;
     m.frames.stop();
+    all_names(m, &new, a.scale);
     put(ui, m, new, a.scale, look, false);
-    ui.set_map_still(true);
+    ui.set_map_riding(m.live);
+    ui.set_map_still(!m.live);
 }
 
 /// Paints the map where it is on its way now.
@@ -313,12 +495,21 @@ fn frame(ui: &AppWindow, a: &mut crate::App) {
     let eased = 1.0 - (1.0 - t).powi(4);
     let blocks = on.motion.at(if t >= 1.0 { 1.0 } else { eased });
     let look = super::Look::with(&crate::settings::current(), crate::now_secs());
+    let scale = a.scale;
+    if ui.get_map_riding() {
+        let first = if t >= 1.0 { 0 } else { on.motion.first() };
+        let end = on.motion.at(1.0);
+        place_names(&a.map, Some((&blocks[first..], &end)), a.scale);
+    }
     put(ui, &mut a.map, blocks, a.scale, &look, t < 1.0);
     // The blocks are as good as in their places: the names can come.
-    if eased > 0.97 {
+    if eased > 0.97 && !a.map.live {
         ui.set_map_still(true);
     }
     if t >= 1.0 {
+        let end = a.map.screen.clone();
+        all_names(&mut a.map, &end, scale);
+        ui.set_map_riding(a.map.live);
         a.map.moving = None;
         a.map.frames.stop();
     }

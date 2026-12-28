@@ -38,11 +38,22 @@ pub struct Motion {
     way: Way,
     full: Rect,
     ground: Coat,
+    /// There was no picture before: the blocks come one after the other.
+    fresh: bool,
 }
+
+/// How much of the time passes until the last block of a first picture starts to grow.
+const FRESH_SPREAD: f32 = 0.6;
 
 pub fn shown(d: &Drawn) -> Vec<Shown> {
     let each = d.blocks.iter().zip(&d.coats).zip(&d.keys);
     each.map(|((b, &coat), &key)| Shown { key, rect: b.rect, frame: b.head.is_some(), coat }).collect()
+}
+
+/// The space of a scan that was not read yet: the whole map, under everything else.
+pub fn unread(size: (u32, u32), look: &super::Look) -> Shown {
+    let rect = Rect { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 };
+    Shown { key: hash(2, b"unread"), rect, frame: true, coat: Coat::plain(look.shells[0]) }
 }
 
 /// The key of every block: its name and the keys of the folders around it. `top` stands for the
@@ -92,13 +103,19 @@ impl Coat {
 
 impl Motion {
     pub fn new(old: Vec<Shown>, new: Vec<Shown>, way: Way, full: Rect, ground: Coat) -> Motion {
+        let fresh = old.is_empty();
         let (old, start) = if way == Way::Glide { starts(old, &new) } else { (old, Vec::new()) };
-        Motion { old, new, start, way, full, ground }
+        Motion { old, new, start, way, full, ground, fresh }
     }
 
     /// Whether any block changes its place, so that names cannot stay where they are.
     pub fn moves(&self) -> bool {
         self.way != Way::Glide || !self.old.is_empty() || self.start.iter().zip(&self.new).any(|(s, n)| s.0 != n.rect)
+    }
+
+    /// Where the blocks of the new picture begin in [`Motion::at`] of a [`Way::Glide`].
+    pub fn first(&self) -> usize {
+        self.old.len()
     }
 
     /// Whether anything changes at all.
@@ -119,7 +136,12 @@ impl Motion {
         match self.way {
             Way::Glide => {
                 out.extend(self.old.iter().map(|s| Shown { rect: between(&s.rect, &middle(&s.rect), t), ..*s }));
-                out.extend(self.new.iter().zip(&self.start).map(|(s, (r, c))| Shown { rect: between(r, &s.rect, t), coat: c.towards(&s.coat, t), ..*s }));
+                let late = if self.fresh { FRESH_SPREAD / self.new.len().max(1) as f32 } else { 0.0 };
+                out.extend(self.new.iter().zip(&self.start).enumerate().map(|(i, (s, (r, c)))| {
+                    let wait = i as f32 * late;
+                    let t = ((t - wait) / (1.0 - wait)).max(0.0);
+                    Shown { rect: between(r, &s.rect, t), coat: c.towards(&s.coat, t), ..*s }
+                }));
             }
             Way::In(place) => {
                 let now = between(&place, &self.full, t);
@@ -200,6 +222,18 @@ mod tests {
         assert_eq!((first[2].rect.w, first[2].rect.h), (0.0, 0.0), "what is new grows");
         assert_eq!(m.at(0.5)[1].rect, Rect { x: 250.0, y: 0.0, w: 600.0, h: 600.0 });
         assert_eq!(m.at(1.0), new);
+    }
+
+    #[test]
+    fn a_first_picture_comes_block_by_block() {
+        let new = vec![block(1, 0.0, 0.0, 500.0, 600.0, false), block(2, 500.0, 0.0, 500.0, 600.0, false)];
+        let m = Motion::new(Vec::new(), new.clone(), Way::Glide, FULL, coat(0));
+        assert!(m.moves() && m.first() == 0);
+        assert!(m.at(0.0).iter().all(|s| s.rect.w == 0.0));
+        let half = m.at(0.3);
+        assert!(half[0].rect.w > 0.0 && half[1].rect.w == 0.0);
+        assert_eq!(m.at(1.0), new);
+        assert!(near(&m.at(0.99999)[1].rect, &new[1].rect) || m.at(0.99999)[1].rect.w > 499.0);
     }
 
     #[test]

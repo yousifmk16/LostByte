@@ -11,6 +11,7 @@ use crate::tree::Tree;
 pub mod changes;
 #[cfg(windows)]
 pub mod journal;
+pub mod live;
 pub mod mft;
 pub mod ntfs;
 pub mod records;
@@ -45,6 +46,8 @@ pub struct Progress {
     /// Set by the UI to ask the scan to stop early. The MFT scanner checks it between chunks,
     /// the folder walk before each folder; both then return an error.
     pub cancel: AtomicBool,
+    /// What a folder walk found so far.
+    pub live: live::Live,
 }
 
 #[derive(Debug)]
@@ -295,6 +298,12 @@ fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> R
         }
     };
 
+    // A folder has no used space to ask for: the last scan tells how much to expect.
+    if progress.live.wanted && progress.live.expected.load(Ordering::Relaxed) == 0 {
+        let last = cached.iter().flat_map(|c| c.table.iter()).fold(0u64, |s, (_, r)| s.saturating_add(r.size));
+        progress.live.expected.store(last, Ordering::Relaxed);
+    }
+
     #[cfg(windows)]
     if let (Some(letter), Some(mut cache)) = (mft::drive_root_letter(path), cached) {
         let updated = match cache.header.method {
@@ -304,6 +313,7 @@ fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> R
         match updated {
             Ok(usn::RescanOutcome::Updated(r)) => {
                 progress.found.store(r.result.tree.len() as u64, Ordering::Relaxed);
+                progress.live.done(path, r.result.tree.node(r.result.tree.root()).size);
                 let dir = cache_dir.to_path_buf();
                 spawn_cache_save(move || {
                     let _ = cache.save(&dir);
@@ -357,6 +367,7 @@ fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec
                     };
                     let built = cache.table.build();
                     let result = ScanResult { tree: built.tree, method: Method::Mft, skipped: built.skipped };
+                    progress.live.done(path, result.tree.node(result.tree.root()).size);
                     if !progress.cancel.load(Ordering::Relaxed) {
                         let dir = cache_dir.to_path_buf();
                         spawn_cache_save(move || {

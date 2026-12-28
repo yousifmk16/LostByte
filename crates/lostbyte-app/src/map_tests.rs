@@ -508,3 +508,69 @@ fn an_open_search_lights_its_matches_and_the_light_goes_with_it() {
     ui.invoke_search_closed();
     assert!(!lit());
 }
+
+/// A scan that found `sample` up to now.
+fn found(share: f32) -> view::LiveMap {
+    let tree = crate::rows::tests::sample();
+    let kinds = crate::filetype::folder_kinds(&tree);
+    view::LiveMap { tree, kinds, share }
+}
+
+fn lines(s: &Scanned) -> Vec<(String, f32)> {
+    s.page.ui.get_map_lines().iter().map(|l| (l.text.to_string(), l.x)).collect()
+}
+
+#[test]
+fn the_map_fills_while_a_scan_runs() {
+    fills(1.0);
+}
+
+#[test]
+fn it_also_fills_without_animations() {
+    fills(0.0);
+}
+
+fn fills(motion: f32) {
+    let s = open();
+    s.app.borrow_mut().motion = motion;
+    let ui = &s.page.ui;
+    let tree = s.app.borrow_mut().tree.take();
+    // Another place: nothing of the old map stays.
+    view::scan_begins(ui, &mut s.app.borrow_mut().map, "X:\\");
+    assert!(lines(&s).is_empty() && !ui.get_map_still());
+    view::show_live(ui, &s.app, Some(found(0.25)));
+    s.page.wait(900);
+    let quarter = lines(&s);
+    assert!(!quarter.is_empty() && ui.get_map_riding() && !ui.get_map_still(), "names, but nothing to press");
+    let half = ui.get_treemap_width() / 2.0;
+    assert!(quarter.iter().all(|l| l.1 < half), "a quarter was read: {quarter:?}");
+    // Drawn again, for a new size of the window: the same.
+    crate::render_treemap(ui, &s.app, Zoom::None);
+    s.page.wait(900);
+    assert_eq!(lines(&s), quarter);
+    view::show_live(ui, &s.app, Some(found(1.0)));
+    s.page.wait(900);
+    let all = lines(&s);
+    let still_there = quarter.iter().filter(|l| all.iter().any(|a| a.0 == l.0)).count();
+    assert!(still_there > 0 && all.iter().any(|l| l.1 > half), "{all:?}");
+    // The result takes over.
+    {
+        let mut a = s.app.borrow_mut();
+        a.map.live = false;
+        a.tree = tree;
+    }
+    let root = s.app.borrow().tree.as_ref().unwrap().root();
+    view::show_folder(ui, &s.app, root, Zoom::None);
+    s.page.wait(900);
+    assert!(ui.get_map_still() && !ui.get_map_riding());
+    assert!(lines(&s).iter().any(|l| l.0.starts_with("one")), "{:?}", lines(&s));
+    // Again the same place: its map stays until there is something new.
+    s.app.borrow_mut().map.place = "X:\\".into();
+    view::scan_begins(ui, &mut s.app.borrow_mut().map, "X:\\");
+    assert!(!lines(&s).is_empty());
+    // A scan that fails leaves nothing.
+    view::clear(ui, &mut s.app.borrow_mut().map);
+    assert!(lines(&s).is_empty() && ui.get_map_still() && !ui.get_map_riding());
+    view::show_live(ui, &s.app, Some(found(1.0)));
+    assert!(lines(&s).is_empty(), "too late");
+}
