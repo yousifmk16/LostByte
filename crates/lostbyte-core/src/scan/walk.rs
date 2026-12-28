@@ -11,7 +11,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
@@ -43,17 +43,32 @@ pub struct Walked {
 
 /// [`scan`], with the entries the tree was built from.
 pub fn scan_records(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), ScanError> {
-    match scan_pool() {
+    match walk_pool() {
         Some(pool) => pool.install(|| scan_here(root, progress)),
         None => scan_here(root, progress),
     }
 }
 
+type Pool = std::sync::OnceLock<Option<rayon::ThreadPool>>;
+
+/// All threads that scan.
 pub(crate) fn scan_pool() -> Option<&'static rayon::ThreadPool> {
-    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 24);
-        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(|i| format!("lostbyte-scan-{i}")).build().ok()
+    static POOL: Pool = Pool::new();
+    pool(&POOL, 24, "scan")
+}
+
+/// The threads a walk starts with. Windows opens folders one after the other in part: with more
+/// than about eight threads they only get in each other's way, unless they wait for the disk.
+/// [`Pace`] notices that and calls in all of them.
+fn walk_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: Pool = Pool::new();
+    pool(&POOL, 8, "walk")
+}
+
+fn pool(at: &'static Pool, most: usize, name: &'static str) -> Option<&'static rayon::ThreadPool> {
+    at.get_or_init(|| {
+        let n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, most);
+        rayon::ThreadPoolBuilder::new().num_threads(n).thread_name(move |i| format!("lostbyte-{name}-{i}")).build().ok()
     })
     .as_ref()
 }
@@ -74,7 +89,7 @@ fn scan_here(root: &Path, progress: &Progress) -> Result<(ScanResult, Walked), S
     if !meta.is_dir() {
         return Err(ScanError::NotADirectory(root.display().to_string()));
     }
-    let ctx = Ctx { progress, errors: AtomicU64::new(0) };
+    let ctx = Ctx { progress, errors: AtomicU64::new(0), pace: Pace::new() };
     let listing = walk_dir(sys::root_path(root), &ctx);
     if progress.cancel.load(Ordering::Relaxed) {
         return Err(ScanError::Cancelled);
@@ -94,6 +109,58 @@ fn finish(walked: Walked) -> (ScanResult, Walked) {
 struct Ctx<'a> {
     progress: &'a Progress,
     errors: AtomicU64,
+    pace: Pace,
+}
+
+/// Notices when the threads that list folders mostly wait for the disk.
+struct Pace {
+    slow: AtomicBool,
+    folders: AtomicU64,
+    /// Clock ticks spent listing, and those of them in which the thread was running.
+    ticks: AtomicU64,
+    busy: AtomicU64,
+}
+
+impl Pace {
+    /// Folders listed between two looks at the clock.
+    const LOOK: u64 = 1024;
+
+    fn new() -> Pace {
+        let zero = || AtomicU64::new(0);
+        Pace { slow: AtomicBool::new(false), folders: zero(), ticks: zero(), busy: zero() }
+    }
+
+    fn time<T>(&self, list: impl FnOnce() -> T) -> T {
+        if self.slow.load(Ordering::Relaxed) {
+            return list();
+        }
+        let from = sys::ticks();
+        let out = list();
+        if let (Some(from), Some(to)) = (from, sys::ticks()) {
+            self.count(to.0.saturating_sub(from.0), to.1.saturating_sub(from.1));
+        }
+        out
+    }
+
+    fn count(&self, ticks: u64, busy: u64) {
+        self.ticks.fetch_add(ticks, Ordering::Relaxed);
+        self.busy.fetch_add(busy, Ordering::Relaxed);
+        if self.folders.fetch_add(1, Ordering::Relaxed) % Self::LOOK == Self::LOOK - 1 {
+            let (ticks, busy) = (self.ticks.swap(0, Ordering::Relaxed), self.busy.swap(0, Ordering::Relaxed));
+            if busy < ticks / 2 {
+                self.slow.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Runs `walk` on all threads when the disk is slow, else on the few that walk already.
+    fn run<T: Send>(&self, walk: impl FnOnce() -> T + Send) -> T {
+        match scan_pool().filter(|_| self.slow.load(Ordering::Relaxed)) {
+            // Does nothing on a thread that is one of them.
+            Some(all) => all.install(walk),
+            None => walk(),
+        }
+    }
 }
 
 /// One folder's contents. `subdirs[k]` is the listing of the k-th folder in `entries`.
@@ -121,14 +188,16 @@ fn walk_dir(path: sys::DirPath, ctx: &Ctx) -> Listing {
         return listing;
     }
     let mut sub_paths = Vec::new();
-    let errors = sys::list(
-        path,
-        &mut |f: Found| {
-            listing.entries.push(RawEntry { name: f.name.into(), parent: NO_PARENT, size: f.size, is_dir: f.is_dir, hidden: f.hidden, modified: f.modified });
-            listing.ids.push(f.id);
-        },
-        &mut sub_paths,
-    );
+    let errors = ctx.pace.time(|| {
+        sys::list(
+            path,
+            &mut |f: Found| {
+                listing.entries.push(RawEntry { name: f.name.into(), parent: NO_PARENT, size: f.size, is_dir: f.is_dir, hidden: f.hidden, modified: f.modified });
+                listing.ids.push(f.id);
+            },
+            &mut sub_paths,
+        )
+    });
     if errors > 0 {
         ctx.errors.fetch_add(errors, Ordering::Relaxed);
     }
@@ -136,7 +205,7 @@ fn walk_dir(path: sys::DirPath, ctx: &Ctx) -> Listing {
     listing.subdirs = match sub_paths.len() {
         0 => Vec::new(),
         1 => vec![walk_dir(sub_paths.pop().unwrap(), ctx)],
-        _ => sub_paths.into_par_iter().map(|p| walk_dir(p, ctx)).collect(),
+        _ => ctx.pace.run(|| sub_paths.into_par_iter().map(|p| walk_dir(p, ctx)).collect()),
     };
     listing
 }
@@ -236,6 +305,8 @@ mod win {
         OPEN_EXISTING, SYNCHRONIZE,
     };
     use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
     use super::Found;
     use crate::scan::records::RECORD_NUMBER_MASK;
@@ -417,6 +488,19 @@ mod win {
         })
     }
 
+    /// The processor's clock, and how many of its ticks this thread has been running.
+    #[cfg(target_arch = "x86_64")]
+    pub fn ticks() -> Option<(u64, u64)> {
+        let mut busy = 0;
+        // SAFETY: the pseudo handle of this thread is always valid; reading the clock has no effect.
+        unsafe { (QueryThreadCycleTime(GetCurrentThread(), &mut busy) != 0).then(|| (std::arch::x86_64::_rdtsc(), busy)) }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    pub fn ticks() -> Option<(u64, u64)> {
+        None
+    }
+
     /// Lists the folder at `path` again if it still is record `number` (`root`: of the whole
     /// drive, which does not tell its number).
     pub fn list_again(path: &Path, number: u64, root: bool) -> Listed {
@@ -537,6 +621,10 @@ mod portable {
 
     pub fn ids_are_unique(_root: &Path) -> bool {
         true
+    }
+
+    pub fn ticks() -> Option<(u64, u64)> {
+        None
     }
 
     pub fn list(path: DirPath, found: &mut dyn FnMut(Found), subdirs: &mut Vec<DirPath>) -> u64 {
@@ -702,6 +790,23 @@ mod tests {
         let dir = temp("refuse");
         assert!(matches!(scan(&dir.join("missing"), &Progress::default()), Err(ScanError::Io(..))));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn waiting_for_the_disk_calls_in_all_threads() {
+        let look = |busy: u64| {
+            let pace = Pace::new();
+            (0..Pace::LOOK).for_each(|_| pace.count(100, busy));
+            pace.slow.load(Ordering::Relaxed)
+        };
+        assert!(look(20) && !look(97));
+        let pace = Pace::new();
+        let on = |pace: &Pace| pace.run(|| std::thread::current().name().unwrap_or_default().to_string());
+        walk_pool().unwrap().install(|| {
+            assert!(on(&pace).starts_with("lostbyte-walk"));
+            pace.slow.store(true, Ordering::Relaxed);
+            assert!(on(&pace).starts_with("lostbyte-scan"));
+        });
     }
 
     #[test]
