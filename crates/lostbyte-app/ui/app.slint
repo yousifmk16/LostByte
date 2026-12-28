@@ -543,7 +543,7 @@ export component AppWindow inherits Window {
     in property <string> scan-text;
     in property <Frac> hover-block;
     in property <bool> has-hover-block;
-    // Size of what Windows marks hidden in this scan, for the Show hidden files switch.
+    // Size of what is hidden in this scan, for the Show hidden and Windows files switch.
     in property <string> hidden-text;
     // The two halves of page 0: Explore (the map) or Free up (the list).
     in-out property <bool> explore;
@@ -831,7 +831,7 @@ export component AppWindow inherits Window {
     menu-popup := PopupWindow {
         x: root.width - 152px - self.width;
         y: 54px;
-        width: 300px;
+        width: 400px;
         height: menu-lines.preferred-height;
         close-policy: close-on-click-outside;
         PopBody {

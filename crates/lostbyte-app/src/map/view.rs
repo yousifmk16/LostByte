@@ -661,7 +661,14 @@ fn target(app: &Shared, i: usize) -> Option<NodeId> {
 /// it out.
 pub fn select(ui: &AppWindow, app: &Shared, id: NodeId, add: bool) {
     let model = app.borrow().model.clone();
-    let Some(row) = model.reveal(id) else { return };
+    let Some(row) = model.reveal(id) else {
+        // The map of a part also holds what is hidden, which the lists do not have.
+        lists::clear(TREE);
+        if let Some(tree) = app.borrow().tree.as_ref() {
+            ui.set_status(format!("{} is in a hidden folder. To select it, turn on Show hidden and Windows files in the menu.", tree.name(id)).into());
+        }
+        return;
+    };
     app.borrow_mut().map.at = Some(id);
     ui.invoke_scroll_to_row(row as i32);
     if add {
@@ -692,7 +699,9 @@ fn enter(ui: &AppWindow, app: &Shared, i: usize) {
     }
     if !tree.node(b.end).is_dir {
         select(ui, app, b.node, false);
-        lists::preview(TREE);
+        if lists::is_selected(TREE, u64::from(b.node)) {
+            lists::preview(TREE);
+        }
         return;
     }
     if tree.children(b.end).is_empty() {

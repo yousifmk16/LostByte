@@ -101,6 +101,8 @@ struct State {
     model: Rc<VecModel<CleanRow>>,
     /// The scan and the names that what follows was made from.
     scan: (Weak<Tree>, Weak<Labels>),
+    /// Whether they were looked for with hidden files on.
+    with_hidden: bool,
     /// Last changes, looked up in the scan.
     times: HashMap<PathBuf, i64>,
     games: Vec<NodeId>,
@@ -115,6 +117,7 @@ thread_local! {
         rows: Vec::new(),
         model: Rc::new(VecModel::default()),
         scan: (Weak::new(), Weak::new()),
+        with_hidden: false,
         times: HashMap::new(),
         games: Vec::new(),
         old: Vec::new(),
@@ -262,16 +265,17 @@ fn look_at_scan() {
         });
     };
     let of = (Arc::downgrade(&tree), Arc::downgrade(&labels));
-    if STATE.with(|s| s.borrow().scan.0.ptr_eq(&of.0) && s.borrow().scan.1.ptr_eq(&of.1)) {
+    let hidden = crate::settings::current().show_hidden;
+    if STATE.with_borrow(|s| s.scan.0.ptr_eq(&of.0) && s.scan.1.ptr_eq(&of.1) && s.with_hidden == hidden) {
         return;
     }
     let now = today();
-    let hidden = crate::settings::current().show_hidden;
     let (games, old) = (choices::games(&tree, &labels, now), choices::old_files(&tree, &labels, now, hidden));
-    let largest = choices::largest(&tree, &labels);
+    let largest = choices::largest(&tree, &labels, hidden);
     STATE.with(|s| {
         let mut s = s.borrow_mut();
         (s.scan, s.games, s.old, s.largest) = (of, games, old, largest);
+        s.with_hidden = hidden;
         s.times.clear();
     });
 }

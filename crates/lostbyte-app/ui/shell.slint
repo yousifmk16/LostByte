@@ -557,7 +557,7 @@ component AppMenuRow inherits Rectangle {
     border-radius: 7px;
     background: current && enabled ? Theme.hover : transparent;
     accessible-role: button;
-    accessible-label: text + (has-switch ? (on ? ", on" : ", off") : detail == "" ? "" : ", " + detail);
+    accessible-label: text + (detail == "" ? "" : ", " + detail) + (has-switch ? (on ? ", on" : ", off") : "");
     accessible-enabled: enabled;
     accessible-action-default => { if (root.enabled) { root.chosen(); } }
     ta := TouchArea {
@@ -627,7 +627,8 @@ export component AppMenu inherits VerticalLayout {
     AppMenuRow { text: "Settings"; current: root.current == 3; entered => { root.current = 3; } chosen => { root.choose(3); } }
     Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.line; } }
     AppMenuRow {
-        text: root.hidden-text == "" ? "Show hidden files" : "Show hidden files (" + root.hidden-text + ")";
+        text: "Show hidden and Windows files";
+        detail: root.hidden-text;
         has-switch: true;
         on: Prefs.show-hidden;
         current: root.current == 4;

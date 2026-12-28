@@ -8,6 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+use crate::classify::Needed;
+use crate::classify::needed::Reach;
 use crate::tree::{NO_PARENT, NodeId, RawEntry, Tree};
 
 /// Deeper folders are only kept by name when they hold a large file.
@@ -29,8 +31,10 @@ pub struct Spot {
     name: Box<str>,
     around: Option<Arc<Spot>>,
     depth: u32,
-    /// Windows marks it hidden, or a folder around it, and hidden things are not shown.
+    /// Windows marks it hidden or needs it, or a folder around it, and such things are not shown.
     unseen: bool,
+    /// How far the rules for what Windows needs reach here.
+    reach: Reach,
     rest: AtomicU64,
     /// The largest file in `rest`, and its ending.
     top: AtomicU64,
@@ -48,7 +52,7 @@ struct Found {
 pub struct Live {
     /// Set by whoever wants to look at it; without that nothing is kept.
     pub wanted: bool,
-    /// Leave out what Windows marks hidden. It still counts as read.
+    /// Leave out what Windows marks hidden and what it needs to run. It still counts as read.
     pub skip_hidden: bool,
     /// Bytes there will be in the end as far as anybody knows, 0 for unknown.
     pub expected: AtomicU64,
@@ -101,7 +105,8 @@ impl Live {
     }
 
     fn root(&self, root: &Path) -> Arc<Spot> {
-        let spot = Arc::new(Spot::new(root.display().to_string().into(), None, 0, false));
+        let reach = if self.skip_hidden { Needed::here().start(root) } else { Vec::new() };
+        let spot = Arc::new(Spot::new(root.display().to_string().into(), None, 0, Some(reach)));
         lock(&self.found).keep(&spot);
         spot
     }
@@ -112,7 +117,8 @@ impl Live {
             0 => FILE_SIZE,
             all => (all / FILE_SHARE).max(1),
         };
-        let unseen = |e: &RawEntry| at.unseen || self.skip_hidden && e.hidden;
+        let step = |e: &RawEntry| if at.unseen || self.skip_hidden && e.hidden { None } else { Needed::here().step(&at.reach, &e.name) };
+        let unseen = |e: &RawEntry| step(e).is_none();
         let (mut rest, mut all, mut top, mut any) = (0u64, 0u64, (0u64, ""), false);
         for e in entries.iter().filter(|e| !e.is_dir) {
             all = all.saturating_add(e.size);
@@ -129,7 +135,7 @@ impl Live {
             }
         }
         self.read.fetch_add(all, Ordering::Relaxed);
-        let deeper = |e: &RawEntry| Arc::new(Spot::new(e.name.as_ref().into(), Some(at.clone()), at.depth + 1, unseen(e)));
+        let deeper = |e: &RawEntry| Arc::new(Spot::new(e.name.as_ref().into(), Some(at.clone()), at.depth + 1, step(e)));
         let folders: Vec<_> = entries.iter().filter(|e| e.is_dir).map(deeper).collect();
         let near = at.depth < DEPTH && folders.iter().any(|s| !s.unseen);
         if any || near {
@@ -188,9 +194,11 @@ impl Live {
 }
 
 impl Spot {
-    fn new(name: Box<str>, around: Option<Arc<Spot>>, depth: u32, unseen: bool) -> Spot {
+    fn new(name: Box<str>, around: Option<Arc<Spot>>, depth: u32, reach: Option<Reach>) -> Spot {
         let zero = || AtomicU64::new(0);
-        Spot { entry: OnceLock::new(), name, around, depth, unseen, rest: zero(), top: zero(), ending: Mutex::default() }
+        let unseen = reach.is_none();
+        let reach = reach.unwrap_or_default();
+        Spot { entry: OnceLock::new(), name, around, depth, unseen, reach, rest: zero(), top: zero(), ending: Mutex::default() }
     }
 }
 
@@ -253,6 +261,20 @@ mod tests {
         live.folder(&spots[0], &[entry("inside", 0, 40, false), entry("tiny", 0, 0, false)]);
         let m = live.now("X:\\").unwrap();
         assert_eq!((m.read, m.tree.node(m.tree.root()).size, m.tree.len()), (70, 10, 2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn what_windows_needs_is_not_shown() {
+        for (skip, len) in [(true, 2), (false, 3)] {
+            let live = Live::new(100, skip);
+            let root = live.begin(Path::new("X:\\")).unwrap();
+            let spots = live.folder(&root, &[entry("Windows", 0, 0, true), entry("a", 0, 10, false)]);
+            live.folder(&spots[0], &[entry("Windows", 0, 40, false)]);
+            let m = live.now("X:\\").unwrap();
+            assert_eq!((m.read, m.tree.node(m.tree.root()).size), (50, if skip { 10 } else { 50 }));
+            assert!(m.tree.len() >= len);
+        }
     }
 
     #[test]

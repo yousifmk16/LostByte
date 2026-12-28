@@ -938,6 +938,13 @@ impl Tree {
         self.children(id).filter(move |&c| show_hidden || (self.nodes[c as usize].dir_and_flags & HIDDEN_BIT) == 0)
     }
 
+    /// Marks `ids` hidden, as if Windows did.
+    pub fn hide(&mut self, ids: &[NodeId]) {
+        for &id in ids {
+            self.nodes[id as usize].dir_and_flags |= HIDDEN_BIT;
+        }
+    }
+
     /// The hidden items that are not inside another hidden folder: how many files they hold
     /// and their size.
     pub fn hidden_total(&self) -> (u64, u64) {
