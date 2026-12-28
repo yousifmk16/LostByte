@@ -2,7 +2,7 @@
 //! and which shrinker each file gets. Every mode still runs through the engine queue and
 //! `pipeline::run`, so free-space checks, the change log and undo all apply.
 //!
-//! - Encode: lossy re-encode. Videos with the Shrink page's preset, JPEG re-encoded by
+//! - Encode: lossy re-encode. Videos with the chosen preset, JPEG re-encoded by
 //!   mozjpeg, PDF images downsampled.
 //! - Compress: lossless. PNG through oxipng, JPEG lossless transcode, PDF repack.
 //! - Both: the encode, then the lossless pass on its result. mozjpeg output and the PDF

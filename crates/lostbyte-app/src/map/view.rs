@@ -177,7 +177,7 @@ pub fn refusal(paths: &[&Path]) -> Option<String> {
     }
     let lens = app().and_then(|a| Some(a.try_borrow().ok()?.map.lens));
     let (what, how) = match lens {
-        Some(Lens::Shrink) => ("media that can shrink", "Open Shrink"),
+        Some(Lens::Shrink) => ("media that can shrink", "Shrink…"),
         Some(Lens::Builds) => ("build folders", "Review and clean"),
         _ => ("temporary files", "Review and clean"),
     };

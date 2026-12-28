@@ -419,9 +419,8 @@ component RunStrip inherits Rectangle {
                 overflow: elide;
                 accessible-role: AccessibleRole.text;
             }
-            if ShrinkState.running: ShareBar { share: ShrinkState.run-progress; }
             Text {
-                text: (ShrinkState.running ? ShrinkState.run-done + " files · " + ShrinkState.run-freed + " saved · time left: " + ShrinkState.run-left : ShrinkState.run-done + " files looked at")
+                text: ShrinkState.run-done + " files looked at"
                     + (ShrinkState.run-issues == "" ? "" : " · " + ShrinkState.run-issues);
                 font-size: Theme.font-small;
                 color: Theme.text-soft;
@@ -433,13 +432,8 @@ component RunStrip inherits Rectangle {
             horizontal-stretch: 0;
             HorizontalLayout {
                 spacing: 8px;
-                if ShrinkState.running: ThemedButton {
-                    text: ShrinkState.paused ? "Resume" : "Pause";
-                    accessible-name: ShrinkState.paused ? "Resume the shrink run" : "Pause the shrink run";
-                    clicked => { ShrinkState.pause(); }
-                }
                 ThemedButton { text: "Details"; accessible-name: "Open the shrink run"; clicked => { root.details(); } }
-                if !ShrinkState.running: ThemedButton { text: "Close"; accessible-name: "Close the shrink result"; clicked => { ShrinkState.dismiss(); } }
+                ThemedButton { text: "Close"; accessible-name: "Close the shrink result"; clicked => { ShrinkState.dismiss(); } }
             }
         }
     }
@@ -518,7 +512,7 @@ component Sheet inherits Rectangle {
                         : "Only you know if you still need them. Nothing is ticked for you.";
                 }
             }
-            if root.slab == 0 && ShrinkState.show-strip: RunStrip { details => { root.open-page(1); } }
+            if root.slab == 0 && ShrinkState.show-strip && !ShrinkState.running: RunStrip { details => { root.open-page(1); } }
             if CleanState.note != "": Text { text: CleanState.note; color: Theme.warn; wrap: word-wrap; font-size: Theme.font-small + 1px; }
         }
         if root.slab != 3 && CleanState.rows.length > 0: HorizontalLayout {
@@ -663,11 +657,6 @@ component Sheet inherits Rectangle {
                 }
             }
             Rectangle { horizontal-stretch: 1; min-width: 0px; }
-            if root.slab == 0 && !ShrinkState.running && ShrinkState.resume-text == "": VerticalLayout {
-                alignment: center;
-                horizontal-stretch: 0;
-                ThemedButton { text: "Options"; accessible-name: "Quality and other shrink options"; clicked => { ShrinkState.ask = true; } }
-            }
             if root.slab == 4: Text { text: "A click shows the game in its folder."; color: Theme.text-soft; vertical-alignment: center; }
             if root.slab != 4: VerticalLayout {
                 alignment: center;

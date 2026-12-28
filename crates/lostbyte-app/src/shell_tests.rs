@@ -42,10 +42,10 @@ fn menu(page: &Page, n: usize) -> &AppWindow {
 #[test]
 fn the_menu_opens_every_page_from_the_keyboard() {
     let page = open();
-    for n in 1..=4 {
+    for n in 1..=3 {
         let ui = menu(&page, n);
         key(&page, Key::Return);
-        assert_eq!(ui.get_page(), n as i32);
+        assert_eq!(ui.get_page(), n as i32 + 1);
         // The way back is next to the name.
         click(&page, 120.0, 30.0);
         assert_eq!(ui.get_page(), 0, "back from {n}");
@@ -62,13 +62,13 @@ fn escape_closes_the_menu_and_export_waits_for_a_scan() {
     key(&page, Key::Escape);
     key(&page, Key::Return);
     assert_eq!(page.ui.get_page(), 0);
-    // Without a scan the export line is passed over: six down is the first line again.
-    menu(&page, 6);
+    // Without a scan the export line is passed over: five down is the first line again.
+    menu(&page, 5);
     key(&page, Key::Return);
-    assert_eq!((exported.get(), page.ui.get_page()), (0, 1));
+    assert_eq!((exported.get(), page.ui.get_page()), (0, 2));
     page.ui.set_page(0);
     page.ui.set_has_tree(true);
-    menu(&page, 6);
+    menu(&page, 5);
     key(&page, Key::Return);
     assert_eq!(exported.get(), 1);
 }
@@ -156,6 +156,16 @@ fn the_progress_box_grows_when_pressed_and_shrinks_again() {
     page.wait(300);
     press_box(&page, 0.0, 18.0);
     assert!(ui.get_run_box_open());
+    // The pop-up has its buttons there.
+    s.set_ask(true);
+    page.wait(300);
+    assert!(!ui.get_run_box_open());
+    press_box(&page, 0.0, 18.0);
+    assert!(!ui.get_run_box_open() && s.get_ask());
+    s.set_ask(false);
+    page.wait(300);
+    press_box(&page, 0.0, 18.0);
+    assert!(ui.get_run_box_open());
     // A cancelled run takes the box with it.
     s.set_show_strip(false);
     s.set_running(false);
@@ -177,6 +187,25 @@ fn a_finished_run_shows_a_full_line_for_a_moment() {
     page.wait(6000);
     press_box(&page, 0.0, 18.0);
     assert!(!page.ui.get_run_box_open(), "then it is gone");
+}
+
+#[test]
+fn what_waits_is_offered_in_the_box() {
+    let page = open();
+    let s = page.ui.global::<ShrinkState>();
+    let started = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = started.clone();
+    s.on_start_now(move || n.set(n.get() + 1));
+    s.set_wait_title("Stopped, 2 of 4 files left".into());
+    s.set_run_progress(0.5);
+    page.wait(300);
+    press_box(&page, 0.0, 18.0);
+    assert!(page.ui.get_run_box_open());
+    page.wait(300);
+    press_box(&page, -170.0, 16.0 + 18.0);
+    assert_eq!(started.get(), 1);
+    press_box(&page, 170.0, 16.0 + 18.0);
+    assert_eq!((page.ui.get_page(), page.ui.get_run_box_open()), (1, false));
 }
 
 #[test]

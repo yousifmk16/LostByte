@@ -2,7 +2,7 @@
 //! Talks to ui/history.slint through the `HistoryState` global. Journal reads, undo and
 //! confirm run on short-lived threads (confirm searches the Recycle Bin, which can be slow);
 //! what to show is worked out in `history/model.rs`. The journal path and the recycler are the
-//! Shrink page's (`shrink_view::journal_path` / `recycler`), so both pages see one change log.
+//! shrink run's (`shrink_view::journal_path` / `recycler`), so both pages see one change log.
 
 #[path = "history/model.rs"]
 mod model;
@@ -118,11 +118,7 @@ pub fn connect(ui: &AppWindow) {
         };
         // After recovery, so a run the app never ended is settled against a clean journal.
         // Never settle or touch saved-run.json while another instance holds run.lock.
-        let saved = if locked {
-            None
-        } else {
-            crate::shrink_view::check_saved_run()
-        };
+        let waiting = if locked { Default::default() } else { crate::shrink_view::check_waiting() };
         let loaded = load(&path);
         let _ = slint::invoke_from_event_loop(move || {
             with_ui(|ui| {
@@ -130,7 +126,7 @@ pub fn connect(ui: &AppWindow) {
                     ui.global::<HistoryState>().set_notice(n.into());
                 }
                 crate::shrink_view::set_external_locked(&ui, locked);
-                crate::shrink_view::show_saved(&ui, saved, true);
+                crate::shrink_view::show_waiting(&ui, waiting, true);
             });
             show(generation, loaded);
         });
@@ -140,7 +136,7 @@ pub fn connect(ui: &AppWindow) {
 /// A scan finished (or was cleared with `None`). History does not depend on the tree.
 pub fn on_tree(_ui: &AppWindow, _tree: Option<Arc<Tree>>) {}
 
-/// Re-reads the journal and redraws the page (the Shrink page calls this after a run).
+/// Re-reads the journal and redraws the page (called after every shrink run).
 pub fn refresh(_ui: &AppWindow) {
     let generation = next_generation();
     background("history-load", move || {

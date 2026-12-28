@@ -1,7 +1,8 @@
 //! Free and total space of the volume holding a path, for the plan's free-space bar.
 //! (The pipeline does its own check before each file; this is display only.)
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// `(free, total)` bytes of the volume holding `path` (or the sum across `;`-separated
 /// paths such as `"C:\; D:\"`), if they can be read.
@@ -23,6 +24,15 @@ fn sum_parts(text: &str, read: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(
         .reduce(|(f, t), (f2, t2)| (f.saturating_add(f2), t.saturating_add(t2)))
 }
 
+/// The drives of `path` as text, "C: and D:" for `"C:\; D:\"`; the path itself when it has none.
+pub fn drives(path: Option<&PathBuf>) -> String {
+    let text = path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut found = BTreeMap::new();
+    text.split(';').for_each(|p| crate::cleanup::add_to_drive(&mut found, Path::new(p.trim()), 0));
+    let names: Vec<String> = found.keys().map(|d| d.display().to_string().trim_end_matches('\\').to_string()).collect();
+    if names.is_empty() { text } else { names.join(" and ") }
+}
+
 /// What the current user can write, and the capacity. `None` for a drive that is not there.
 fn read(path: &Path) -> Option<(u64, u64)> {
     path.exists().then(|| lostbyte_core::space::volume_space(path).ok()).flatten().map(|s| (s.available_to_user, s.total))
@@ -34,6 +44,15 @@ mod tests {
     fn reads_temp_volume() {
         let (free, total) = super::free_and_total(&std::env::temp_dir()).expect("free space");
         assert!(total > 0 && free <= total);
+    }
+
+    #[test]
+    fn names_the_drives_and_not_the_folder() {
+        let text = |p: &str| super::drives(Some(&p.into()));
+        assert_eq!(text(r"d:\Videos\2026"), "D:");
+        assert_eq!(text(r"C:\; D:\"), "C: and D:");
+        assert_eq!(text(r"\\server\share"), r"\\server\share");
+        assert_eq!(super::drives(None), "");
     }
 
     #[test]

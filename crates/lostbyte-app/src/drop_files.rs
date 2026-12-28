@@ -81,9 +81,7 @@ mod imp {
                 // Outside the window procedure, where the UI may be redrawn.
                 let _ = slint::invoke_from_event_loop(move || {
                     let Some(ui) = UI.with(|u| u.borrow().clone()).and_then(|w| w.upgrade()) else { return };
-                    if ui.get_page() == 1 {
-                        paths.into_iter().for_each(|p| shrink_view::on_file_dropped(&ui, p));
-                    }
+                    paths.into_iter().for_each(|p| shrink_view::on_file_dropped(&ui, p));
                 });
                 0
             }

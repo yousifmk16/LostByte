@@ -23,7 +23,7 @@ fn selected(c: &Ctl) -> Vec<&Item> {
     if c.expanded != Some(Kind::Video.index()) {
         return Vec::new();
     }
-    shown_items(c).iter().filter(|i| lists::is_selected(lists::SHRINK, path_key(&i.path))).collect()
+    shown_items(c).iter().filter(|i| !i.queued && lists::is_selected(lists::SHRINK, path_key(&i.path))).collect()
 }
 
 /// The value all of them share.
@@ -72,9 +72,6 @@ pub fn show(ui: &AppWindow, c: &Ctl) {
 /// Changes the selected videos' own settings. They keep their places in the list.
 fn change(f: impl Fn(&mut OwnSettings, VideoSettings)) {
     update(|c| {
-        if c.running() {
-            return;
-        }
         c.start_error.clear();
         let page = c.video();
         let keys: Vec<u64> = selected(c).iter().map(|i| path_key(&i.path)).collect();
