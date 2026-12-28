@@ -502,11 +502,11 @@ fn frame(ui: &AppWindow, a: &mut crate::App) {
     on.painted = (Instant::now(), crate::frames::count());
     let t = (on.began.elapsed().as_secs_f32() * 1000.0 / on.time).min(1.0);
     let eased = 1.0 - (1.0 - t).powi(4);
-    let blocks = on.motion.at(if t >= 1.0 { 1.0 } else { eased });
+    let blocks = on.motion.at(eased);
     let look = super::Look::with(&crate::settings::current(), crate::now_secs());
     let scale = a.scale;
     if ui.get_map_riding() {
-        let first = if t >= 1.0 { 0 } else { on.motion.first() };
+        let first = on.motion.first(eased);
         let end = on.motion.at(1.0);
         place_names(&a.map, Some((&blocks[first..], &end)), a.scale);
     }
