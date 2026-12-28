@@ -169,14 +169,14 @@ export global ShrinkState {
     in-out property <int> cpu-percent: 50;
     // "Shrinking 12 of 40 files", "Paused", "Finished: 38 files smaller"...
     in property <string> run-title;
-    // Header chip: "Shrinking 12 / 40".
-    in property <string> chip-text;
     in property <[RunGroup]> run-groups;
     // Whole run: "12 of 40", "3.1 GB", "4 min 10 s", "about 10 min" (empty = not known yet).
     in property <string> run-done;
     in property <string> run-freed;
     in property <string> run-elapsed;
     in property <string> run-left;
+    // The same for the small box: "3 min left", or nothing until it is known.
+    in property <string> run-left-short;
     in property <float> run-progress;
     // "2 skipped · 1 failed"; empty hides it.
     in property <string> run-issues;

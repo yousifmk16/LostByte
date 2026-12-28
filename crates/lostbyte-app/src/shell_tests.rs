@@ -6,7 +6,7 @@ use slint::{ComponentHandle, LogicalPosition};
 use crate::list_scroll_tests::Page;
 use crate::temp_files_view;
 use crate::recycle_bin::Bin;
-use crate::{AppWindow, GainState, TempFilesState};
+use crate::{AppWindow, GainState, ShrinkState, TempFilesState};
 
 fn open() -> Page {
     let page = Page::empty();
@@ -112,4 +112,101 @@ fn emptying_the_bin_always_asks_and_the_total_follows() {
     assert!(!ask.get_confirm_open() && !ask.get_busy(), "Cancel has the keyboard");
     page.wait(300);
     assert_eq!(gain.get_total(), "5.0 GB");
+}
+
+/// A run of the shrink queue, as the box at the bottom sees it.
+fn running(page: &Page, cpu: i32) -> ShrinkState<'_> {
+    let s = page.ui.global::<ShrinkState>();
+    s.set_show_strip(true);
+    s.set_cpu_percent(cpu);
+    s.set_run_progress(0.4);
+    s.set_running(true);
+    page.wait(400);
+    s
+}
+
+/// Presses `up` above the lower edge of the box, `x` from the middle of the window.
+fn press_box(page: &Page, x: f32, up: f32) {
+    let w = page.ui.window();
+    let size = w.size().to_logical(w.scale_factor());
+    click(page, size.width / 2.0 + x, size.height - 34.0 - up);
+}
+
+#[test]
+fn the_progress_box_grows_when_pressed_and_shrinks_again() {
+    let page = open();
+    let ui = &page.ui;
+    press_box(&page, 0.0, 18.0);
+    assert!(!ui.get_run_box_open(), "nothing runs, so there is no box");
+    let s = running(&page, 100);
+    press_box(&page, 0.0, 18.0);
+    assert!(ui.get_run_box_open());
+    press_box(&page, 0.0, 400.0);
+    assert!(!ui.get_run_box_open(), "a press outside makes it small");
+    // The keyboard is on it.
+    press_box(&page, 0.0, 18.0);
+    key(&page, Key::Escape);
+    assert!(!ui.get_run_box_open());
+    press_box(&page, 0.0, 18.0);
+    // Its page shows the same, so there is no box.
+    ui.set_page(1);
+    page.wait(300);
+    assert!(!ui.get_run_box_open());
+    ui.set_page(0);
+    page.wait(300);
+    press_box(&page, 0.0, 18.0);
+    assert!(ui.get_run_box_open());
+    // A cancelled run takes the box with it.
+    s.set_show_strip(false);
+    s.set_running(false);
+    page.wait(300);
+    assert!(!ui.get_run_box_open());
+}
+
+#[test]
+fn a_finished_run_shows_a_full_line_for_a_moment() {
+    let page = open();
+    let s = running(&page, 100);
+    s.set_running(false);
+    page.wait(1000);
+    press_box(&page, 0.0, 18.0);
+    assert!(page.ui.get_run_box_open(), "still there");
+    page.wait(6000);
+    assert!(page.ui.get_run_box_open(), "and it does not go away while it is open");
+    key(&page, Key::Escape);
+    page.wait(6000);
+    press_box(&page, 0.0, 18.0);
+    assert!(!page.ui.get_run_box_open(), "then it is gone");
+}
+
+#[test]
+fn the_cpu_button_becomes_a_slider_and_the_choice_is_kept() {
+    let page = open();
+    let ui = &page.ui;
+    let s = running(&page, 100);
+    let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let (t, saved) = (told.clone(), std::rc::Rc::new(std::cell::Cell::new(0)));
+    s.on_cpu_edited(move |v| t.borrow_mut().push(v));
+    let n = saved.clone();
+    ui.global::<crate::Prefs>().on_changed(move || n.set(n.get() + 1));
+    press_box(&page, 0.0, 18.0);
+    // The button is above the last row of the box.
+    let row = 16.0 + 40.0 + 16.0 + 20.0;
+    press_box(&page, -150.0, row);
+    assert_eq!((told.borrow().clone(), s.get_cpu_percent()), (vec![50], 50), "on: the slider, where it was");
+    // Arrow keys and the slider itself.
+    key(&page, Key::RightArrow);
+    key(&page, Key::LeftArrow);
+    key(&page, Key::LeftArrow);
+    assert_eq!(told.borrow()[1..], [55, 50, 45]);
+    press_box(&page, 20.0, row);
+    let by_hand = s.get_cpu_percent();
+    assert!((50..=70).contains(&by_hand) && by_hand % 5 == 0, "{by_hand}");
+    // Off uses all of it, and on again goes back to the same place.
+    press_box(&page, 190.0, row);
+    assert_eq!(s.get_cpu_percent(), 100);
+    press_box(&page, -150.0, row);
+    assert_eq!(s.get_cpu_percent(), by_hand);
+    assert_eq!(ui.global::<crate::Prefs>().get_cpu_percent(), by_hand, "the next run starts with it");
+    assert_eq!(saved.get(), told.borrow().len(), "and every change is saved");
 }
