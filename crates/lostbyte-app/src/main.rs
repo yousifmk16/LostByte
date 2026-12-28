@@ -13,6 +13,7 @@ mod crash;
 mod filetype;
 mod drop_files;
 mod finder;
+mod choices;
 mod cleanup;
 mod gain;
 mod folder_picker;
@@ -511,6 +512,8 @@ fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
 /// and zooms the treemap to its folder.
 fn find(ui: &AppWindow, app: &Shared, id: NodeId) {
     if ui.get_new_ui() {
+        // In Clean up the map is behind "Explore all folders".
+        ui.set_explore(true);
         map::view::reveal(ui, app, id);
         return;
     }

@@ -3,20 +3,26 @@
 //! ticks, the questions and the work belong to the Shrink and Temporary files pages.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
+use lostbyte_core::classify::Labels;
 use lostbyte_core::format;
+use lostbyte_core::tree::{NodeId, Tree};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
-use crate::{AppWindow, CleanDrive, CleanRow, CleanState, GainState, ShrinkState, TempFilesState};
-use crate::{shrink_view, temp_files_view};
+use crate::{AppWindow, CleanDrive, CleanRow, CleanState, CleanTile, GainState, ShrinkState, TempFilesState};
+use crate::{choices, shrink_view, temp_files_view};
 
 pub const SHRINK: i32 = 0;
 pub const BUILDS: i32 = 1;
 pub const TEMP: i32 = 2;
 pub const BIN: i32 = 3;
+/// Not counted in the total: only the person can decide.
+pub const GAMES: i32 = 4;
+pub const OLD: i32 = 5;
 
 /// Files listed for shrinking, largest saving first. The Shrink page has the rest.
 const LISTED: usize = 500;
@@ -39,6 +45,9 @@ pub struct Row {
     pub needs_admin: bool,
     pub measuring: bool,
     pub swatch: Option<slint::Color>,
+    /// Its node in the scan, for games and old files.
+    pub id: NodeId,
+    pub uninstall: Option<String>,
 }
 
 impl Row {
@@ -90,17 +99,27 @@ pub fn all_of(items: impl Iterator<Item = (bool, bool)>) -> i32 {
 struct State {
     rows: Vec<Row>,
     model: Rc<VecModel<CleanRow>>,
-    /// Last changes, looked up in the scan with this address and length.
+    /// The scan and the names that what follows was made from.
+    scan: (Weak<Tree>, Weak<Labels>),
+    /// Last changes, looked up in the scan.
     times: HashMap<PathBuf, i64>,
-    times_of: (usize, usize),
+    games: Vec<NodeId>,
+    old: Vec<NodeId>,
+    largest: Vec<NodeId>,
+    /// Old files the person ticked; nothing is ticked for them.
+    kept: HashSet<PathBuf>,
 }
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State {
         rows: Vec::new(),
         model: Rc::new(VecModel::default()),
+        scan: (Weak::new(), Weak::new()),
         times: HashMap::new(),
-        times_of: (0, 0),
+        games: Vec::new(),
+        old: Vec::new(),
+        largest: Vec::new(),
+        kept: HashSet::new(),
     });
     /// The person chose a part or ticked something: it stays open, whatever grows larger.
     static CHOSEN: Cell<bool> = const { Cell::new(false) };
@@ -119,7 +138,7 @@ pub fn connect(ui: &AppWindow) {
     };
     s.on_slab_chosen(on(|ui, i| {
         CHOSEN.set(true);
-        ui.global::<CleanState>().set_slab(i.clamp(SHRINK, BIN));
+        ui.global::<CleanState>().set_slab(i.clamp(SHRINK, OLD));
         refresh(ui);
     }));
     s.on_toggled(on(|ui, i| {
@@ -129,6 +148,13 @@ pub fn connect(ui: &AppWindow) {
             SHRINK => shrink_view::tick_file(&row.path),
             BUILDS => temp_files_view::tick_build(&row.path),
             TEMP => temp_files_view::tick_place(row.index),
+            OLD => STATE.with(|s| {
+                let kept = &mut s.borrow_mut().kept;
+                if !kept.remove(&row.path) {
+                    kept.insert(row.path.clone());
+                }
+            }),
+            GAMES => explore(ui, Some(row.id)),
             _ => {}
         }
         refresh(ui);
@@ -141,6 +167,8 @@ pub fn connect(ui: &AppWindow) {
             SHRINK => shrink_view::tick_all(tick),
             BUILDS => temp_files_view::tick_all_builds(tick),
             TEMP => temp_files_view::tick_all_places(tick),
+            // Never ticks what only the person can decide.
+            OLD => STATE.with(|s| s.borrow_mut().kept.clear()),
             _ => {}
         }
         refresh(ui);
@@ -148,15 +176,32 @@ pub fn connect(ui: &AppWindow) {
     s.on_all_toggled(move || all(0));
     s.on_look(on(|ui, i| {
         let Some(row) = STATE.with(|s| s.borrow().rows.get(i as usize).cloned()) else { return };
-        if ui.global::<CleanState>().get_slab() == SHRINK {
+        if matches!(ui.global::<CleanState>().get_slab(), SHRINK | OLD) {
             crate::preview::open(STATE.with(|s| s.borrow().rows.iter().map(|r| r.path.clone()).collect()), i as usize);
         } else {
             temp_files_view::open_folder(&row.path);
         }
     }));
+    s.on_removed(on(|_, i| {
+        let Some(row) = STATE.with(|s| s.borrow().rows.get(i as usize).cloned()) else { return };
+        if let Some(command) = row.uninstall {
+            temp_files_view::request_uninstall(row.name, command);
+        }
+    }));
+    s.on_explored(on(|ui, i| {
+        explore(ui, STATE.with(|s| s.borrow().largest.get(i as usize).copied()));
+    }));
     let act = on(|ui, _| act(ui));
     s.on_act(move || act(0));
     refresh(ui);
+}
+
+/// Opens "Explore all folders", at `id` or at the whole scan.
+fn explore(ui: &AppWindow, id: Option<NodeId>) {
+    let (Some(app), Some((tree, _))) = (crate::map::view::app(), crate::map::view::scan()) else { return };
+    ui.set_explore(true);
+    crate::map::view::reveal(ui, &app, id.unwrap_or(tree.root()));
+    ui.invoke_keys_to_tree();
 }
 
 /// The sheet's button.
@@ -166,7 +211,14 @@ fn act(ui: &AppWindow) {
         SHRINK => ui.global::<ShrinkState>().invoke_start(),
         BUILDS => temp_files_view::request_clean(temp_files_view::Scope::Builds),
         TEMP => temp_files_view::request_clean(temp_files_view::Scope::Temp),
-        _ => temp_files_view::request_empty_bin(),
+        BIN => temp_files_view::request_empty_bin(),
+        OLD => {
+            let Some(app) = crate::map::view::app() else { return };
+            let ids: Vec<NodeId> = STATE.with(|s| s.borrow().rows.iter().filter(|r| r.ticked).map(|r| r.id).collect());
+            let items: Vec<_> = ids.iter().filter_map(|&id| crate::analyze_lists::item_of(&app, id)).collect();
+            crate::analyze_lists::recycle(&app, &items);
+        }
+        _ => {}
     }
     refresh(ui);
 }
@@ -176,7 +228,139 @@ fn sheet(slab: i32) -> Sheet {
         SHRINK => shrink_view::sheet(LISTED),
         BUILDS => temp_files_view::builds_sheet(),
         TEMP => temp_files_view::temp_sheet(),
+        GAMES => games_sheet(),
+        OLD => old_sheet(),
         _ => Sheet::default(),
+    }
+}
+
+#[cfg(test)]
+thread_local!(static NOW: Cell<i64> = const { Cell::new(0) });
+
+#[cfg(test)]
+pub fn set_now(now: i64) {
+    NOW.set(now);
+}
+
+fn today() -> i64 {
+    #[cfg(test)]
+    if NOW.get() != 0 {
+        return NOW.get();
+    }
+    crate::now_secs()
+}
+
+/// Works out again what depends on the scan, when another one is on show.
+fn look_at_scan() {
+    let Some((tree, labels)) = crate::map::view::scan() else {
+        return STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            (s.games, s.old, s.largest) = Default::default();
+            s.scan = (Weak::new(), Weak::new());
+            s.times.clear();
+        });
+    };
+    let of = (Arc::downgrade(&tree), Arc::downgrade(&labels));
+    if STATE.with(|s| s.borrow().scan.0.ptr_eq(&of.0) && s.borrow().scan.1.ptr_eq(&of.1)) {
+        return;
+    }
+    let now = today();
+    let hidden = crate::settings::current().show_hidden;
+    let (games, old) = (choices::games(&tree, &labels, now), choices::old_files(&tree, &labels, now, hidden));
+    let largest = choices::largest(&tree, &labels);
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        (s.scan, s.games, s.old, s.largest) = (of, games, old, largest);
+        s.times.clear();
+    });
+}
+
+/// Games nothing changed in for months. They are uninstalled, not deleted.
+fn games_sheet() -> Sheet {
+    let Some((tree, labels)) = crate::map::view::scan() else { return Sheet::default() };
+    let row = |&id: &NodeId| {
+        let owner = labels.anchors().get(&id).map(|&o| &labels.owners[o as usize]);
+        let uninstall = owner.and_then(|o| o.uninstall.clone());
+        let n = tree.node(id);
+        Row {
+            path: tree.path_buf(id),
+            id,
+            name: choices::name(&tree, &labels, id),
+            size: n.size,
+            files: u64::from(n.files),
+            available: true,
+            note: if uninstall.is_none() { "No uninstaller found".into() } else { String::new() },
+            uninstall,
+            ..Default::default()
+        }
+    };
+    Sheet { rows: STATE.with(|s| s.borrow().games.iter().map(row).collect()), ..Default::default() }
+}
+
+/// Big files that did not change for a year and are not counted in the total already.
+fn old_ids(tree: &Tree) -> Vec<NodeId> {
+    let ids = STATE.with(|s| s.borrow().old.clone());
+    let freed = crate::map::view::freed_in(tree, &ids);
+    ids.into_iter().zip(freed).filter(|(_, freed)| *freed == 0).map(|(id, _)| id).collect()
+}
+
+fn old_sheet() -> Sheet {
+    let Some((tree, _)) = crate::map::view::scan() else { return Sheet::default() };
+    let ids = old_ids(&tree);
+    let mut sheet = Sheet::default();
+    STATE.with(|s| {
+        for id in ids {
+            let path = tree.path_buf(id);
+            let size = tree.node(id).size;
+            let ticked = s.borrow().kept.contains(&path);
+            if ticked {
+                sheet.ticked += 1;
+                sheet.gives += size;
+                add_to_drive(&mut sheet.drives, &path, size);
+            }
+            sheet.rows.push(Row { name: tree.name(id).to_string(), path, id, size, files: 1, ticked, available: true, ..Default::default() });
+        }
+    });
+    sheet.all = i32::from(sheet.ticked > 0);
+    sheet.can_act = sheet.ticked > 0;
+    sheet
+}
+
+/// The two lines under the stack and the row of the largest things.
+fn show_around(ui: &AppWindow) {
+    let s = ui.global::<CleanState>();
+    let Some((tree, labels)) = crate::map::view::scan() else {
+        s.set_games(Default::default());
+        s.set_old(Default::default());
+        s.set_largest(ModelRc::default());
+        return;
+    };
+    let sum = |ids: &[NodeId]| ids.iter().map(|&id| tree.node(id).size).fold(0, u64::saturating_add);
+    let text = |ids: &[NodeId]| if ids.is_empty() { Default::default() } else { format::bytes(sum(ids)).into() };
+    let (games, largest) = STATE.with(|s| (s.borrow().games.clone(), s.borrow().largest.clone()));
+    s.set_games(text(&games));
+    s.set_old(text(&old_ids(&tree)));
+    let whole = tree.node(tree.root()).size.max(1);
+    let share = |bytes: u64, of: u64| (bytes as f64 / of.max(1) as f64) as f32;
+    let mut tiles: Vec<CleanTile> = largest
+        .iter()
+        .zip(crate::map::view::freed_in(&tree, &largest))
+        .map(|(&id, freed)| CleanTile {
+            name: choices::name(&tree, &labels, id).into(),
+            path: tree.path(id).into(),
+            size: format::bytes(tree.node(id).size).into(),
+            share: share(tree.node(id).size, whole),
+            freed: share(freed, tree.node(id).size),
+            rest: false,
+        })
+        .collect();
+    let rest = whole.saturating_sub(sum(&largest));
+    if !tiles.is_empty() && rest > 0 {
+        tiles.push(CleanTile { name: "The rest".into(), size: format::bytes(rest).into(), share: share(rest, whole), rest: true, ..Default::default() });
+    }
+    let old: Vec<CleanTile> = s.get_largest().iter().collect();
+    if old != tiles {
+        s.set_largest(ModelRc::new(VecModel::from(tiles)));
     }
 }
 
@@ -190,9 +374,11 @@ fn button(slab: i32, n: usize, gives: u64, run: bool) -> String {
     match slab {
         SHRINK if run => "Open the shrink run".into(),
         BIN => "Empty Recycle Bin…".into(),
+        GAMES => String::new(),
         _ if n == 0 => "Nothing ticked".into(),
         SHRINK => format!("Shrink {}, get {size}", things(n, "item", "items")),
         BUILDS => format!("Delete {}, get {size}…", things(n, "build folder", "build folders")),
+        OLD => format!("Move {} to the Recycle Bin…", things(n, "file", "files")),
         _ => format!("Clean {}, get {size}…", things(n, "place", "places")),
     }
 }
@@ -202,6 +388,8 @@ pub fn refresh(ui: &AppWindow) {
     if !ui.get_clean() {
         return;
     }
+    look_at_scan();
+    show_around(ui);
     let s = ui.global::<CleanState>();
     let gain = ui.global::<GainState>();
     if !CHOSEN.get() {
@@ -239,7 +427,7 @@ pub fn refresh(ui: &AppWindow) {
             let free = lostbyte_core::space::volume_space(drive).ok()?.available_to_user;
             let (now, after) = (format::bytes(free), format::bytes(free.saturating_add(bytes)));
             let drive = drive.display().to_string();
-            let when = if slab == SHRINK { ", bin emptied" } else { "" };
+            let when = if matches!(slab, SHRINK | OLD) { ", bin emptied" } else { "" };
             // Too little to see: the button says how much it is.
             (now != after).then(|| CleanDrive {
                 name: format!("Free on {}{when}", drive.trim_end_matches('\\')).into(),
@@ -250,7 +438,7 @@ pub fn refresh(ui: &AppWindow) {
         .collect();
     s.set_drives(ModelRc::new(VecModel::from(drives)));
     let times = changed_times(&sheet.rows);
-    let now = crate::now_secs();
+    let now = today();
     let rows: Vec<CleanRow> = sheet.rows.iter().zip(times).map(|(r, t)| show(slab, r, t, now)).collect();
     STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -260,13 +448,14 @@ pub fn refresh(ui: &AppWindow) {
 }
 
 fn show(slab: i32, r: &Row, changed: i64, now: i64) -> CleanRow {
-    let folder = if slab == SHRINK { r.path.parent().unwrap_or(&r.path) } else { &r.path };
+    let folder = if matches!(slab, SHRINK | OLD) { r.path.parent().unwrap_or(&r.path) } else { &r.path };
     CleanRow {
         name: r.name.as_str().into(),
         place: folder.display().to_string().into(),
         changed: if changed == 0 { Default::default() } else { crate::rows::modified_text(changed, now).into() },
         now: match slab {
             SHRINK => format::bytes(r.size),
+            OLD => String::new(),
             _ if r.measuring => "Measuring…".into(),
             _ if r.available => things(r.files as usize, "file", "files"),
             _ => String::new(),
@@ -281,21 +470,17 @@ fn show(slab: i32, r: &Row, changed: i64, now: i64) -> CleanRow {
         needs_admin: r.needs_admin,
         has_swatch: r.swatch.is_some(),
         swatch: r.swatch.unwrap_or_default(),
+        can_uninstall: r.uninstall.is_some(),
     }
 }
 
 /// When each row last changed, from the scan; 0 when it does not say.
 fn changed_times(rows: &[Row]) -> Vec<i64> {
-    crate::map::view::with_tree(|tree| {
+    crate::map::view::scan().map(|(tree, _)| {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
-            let of = (std::ptr::from_ref(tree) as usize, tree.len());
-            if state.times_of != of {
-                state.times_of = of;
-                state.times.clear();
-            }
             let missing: Vec<&Path> = rows.iter().map(|r| r.path.as_path()).filter(|p| !state.times.contains_key(*p)).collect();
-            for (path, time) in missing.iter().zip(crate::map::light::changed(tree, &missing)) {
+            for (path, time) in missing.iter().zip(crate::map::light::changed(&tree, &missing)) {
                 state.times.insert(path.to_path_buf(), time);
             }
             rows.iter().map(|r| state.times.get(&r.path).copied().unwrap_or(0)).collect()

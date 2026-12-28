@@ -3,6 +3,7 @@
 //! both always show the same.
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
@@ -65,11 +66,23 @@ thread_local! {
     static APP: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<crate::App>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
 }
 
-/// Does something with the scan on show, if there is one.
-pub fn with_tree<R>(f: impl FnOnce(&Tree) -> R) -> Option<R> {
-    let app = APP.with(|a| a.borrow().upgrade())?;
-    let tree = app.try_borrow().ok()?.tree.clone()?;
-    Some(f(&tree))
+/// The app, for what is called without it.
+pub fn app() -> Option<Shared> {
+    APP.with(|a| a.borrow().upgrade())
+}
+
+/// The scan on show and what its folders are.
+pub fn scan() -> Option<(Arc<Tree>, Arc<lostbyte_core::classify::Labels>)> {
+    let app = app()?;
+    let a = app.try_borrow().ok()?;
+    Some((a.tree.clone()?, a.labels.clone()))
+}
+
+/// How much of each of `ids` can be freed, all three parts together.
+pub fn freed_in(tree: &Tree, ids: &[NodeId]) -> Vec<u64> {
+    let lights = app().and_then(|app| Some(app.try_borrow_mut().ok()?.map.lights(tree)));
+    let of = |id| lights.iter().flat_map(|l| l.iter()).map(|l| l.within(tree, id)).fold(0, u64::saturating_add).min(tree.node(id).size);
+    ids.iter().map(|&id| of(id)).collect()
 }
 
 pub fn connect(ui: &AppWindow, app: &Shared) {

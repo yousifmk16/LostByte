@@ -24,6 +24,18 @@ export struct CleanRow {
     needs-admin: bool,
     has-swatch: bool,
     swatch: color,
+    can-uninstall: bool,
+}
+
+// One of the largest things of the scan.
+export struct CleanTile {
+    name: string,
+    path: string,
+    size: string,
+    // Of the scan, and how much of it can be freed.
+    share: float,
+    freed: float,
+    rest: bool,
 }
 
 // Free space of a drive now, and with the ticked things gone.
@@ -34,10 +46,14 @@ export struct CleanDrive {
 }
 
 export global CleanState {
-    // 0 shrink, 1 build folders, 2 temporary files, 3 Recycle Bin.
+    // 0 shrink, 1 build folders, 2 temporary files, 3 Recycle Bin; not counted: 4 games, 5 old files.
     in-out property <int> slab;
     in property <[CleanRow]> rows;
     in property <[CleanDrive]> drives;
+    // Sizes of what only the person can decide; empty when there is nothing.
+    in property <string> games;
+    in property <string> old;
+    in property <[CleanTile]> largest;
     // 0 nothing ticked, 1 some, 2 all that LostByte suggests.
     in property <int> all;
     in property <string> note;
@@ -51,6 +67,10 @@ export global CleanState {
     // Preview a file, or show a folder in Explorer.
     callback look(int);
     callback act();
+    // Uninstall the game of a row.
+    callback removed(int);
+    // Explore a tile of the largest things.
+    callback explored(int);
 }
 
 // The number the mode's own list has among the lists that can hold the keyboard.
@@ -236,13 +256,17 @@ component HeadText inherits Text {
 component RowView inherits Rectangle {
     in property <CleanRow> item;
     in property <bool> files;
+    // A game: no tick, a button of its own.
+    in property <bool> game;
     // The place says more than the note.
     in property <bool> path-first;
     in property <bool> wide;
     in property <bool> at;
+    in property <bool> preview: root.files;
     callback pressed();
     callback toggled();
     callback look();
+    callback removed();
     height: 52px;
     border-radius: 8px;
     background: ta.has-hover ? Theme.hover : transparent;
@@ -261,7 +285,7 @@ component RowView inherits Rectangle {
         padding-left: 12px;
         padding-right: 12px;
         spacing: 12px;
-        VerticalLayout {
+        if !root.game: VerticalLayout {
             alignment: center;
             Tick { state: root.item.ticked ? 2 : 0; enabled: root.item.available; }
         }
@@ -287,7 +311,17 @@ component RowView inherits Rectangle {
                 overflow: elide;
             }
         }
-        if ta.has-hover || look-button.has-hover: Rectangle { width: 84px; }
+        if (ta.has-hover || look-button.has-hover) && !root.game: Rectangle { width: 84px; }
+        if root.item.can-uninstall: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            ThemedButton {
+                horizontal-stretch: 0;
+                text: "Uninstall…";
+                accessible-name: "Uninstall " + root.item.name;
+                clicked => { root.removed(); }
+            }
+        }
         if root.item.needs-admin: VerticalLayout {
             alignment: center;
             horizontal-stretch: 0;
@@ -325,14 +359,14 @@ component RowView inherits Rectangle {
             + (root.wide && !root.item.needs-admin ? Cols.changed + 12px : 0px);
         x: parent.width - self.beside - 12px - self.width;
         y: 8px;
-        width: root.item.needs-admin ? 0px : 84px;
+        width: root.item.needs-admin || root.game ? 0px : 84px;
         height: 36px;
         mouse-cursor: pointer;
         clicked => { root.look(); }
-        if (ta.has-hover || look-button.has-hover) && !root.item.needs-admin: Text {
+        if (ta.has-hover || look-button.has-hover) && !root.item.needs-admin && !root.game: Text {
             width: parent.width;
             height: parent.height;
-            text: root.files ? "Preview" : "Show";
+            text: root.preview ? "Preview" : "Show";
             color: Theme.link;
             font-weight: 600;
             font-size: Theme.font-small + 1px;
@@ -413,7 +447,7 @@ component Sheet inherits Rectangle {
     property <int> slab: CleanState.slab;
     property <int> at: 0;
     property <bool> wide: root.width >= 760px;
-    property <bool> has-part: root.slab == 0 ? GainState.shrink.any : root.slab == 1 ? GainState.builds.any : root.slab == 2 ? GainState.temp.any : GainState.bin.any;
+    property <bool> has-part: root.slab == 0 ? GainState.shrink.any : root.slab == 1 ? GainState.builds.any : root.slab == 2 ? GainState.temp.any : root.slab == 3 && GainState.bin.any;
     changed slab => {
         root.at = 0;
         rows.content-y = 0px;
@@ -446,7 +480,7 @@ component Sheet inherits Rectangle {
             padding-bottom: 10px;
             spacing: 8px;
             Text {
-                text: root.slab == 0 ? "Shrink videos, photos and scans" : root.slab == 1 ? "Delete build folders" : root.slab == 2 ? "Clean temporary files" : "Empty the Recycle Bin";
+                text: root.slab == 0 ? "Shrink videos, photos and scans" : root.slab == 1 ? "Delete build folders" : root.slab == 2 ? "Clean temporary files" : root.slab == 3 ? "Empty the Recycle Bin" : root.slab == 4 ? "Games not changed for months" : "Big files not changed for a year";
                 font-size: Theme.font-heading;
                 font-weight: 750;
                 color: Theme.text;
@@ -456,11 +490,13 @@ component Sheet inherits Rectangle {
                 spacing: 28px;
                 Fact {
                     horizontal-stretch: 1;
-                    head: "What happens:";
+                    head: root.slab >= 4 ? "Why these:" : "What happens:";
                     text: root.slab == 0 ? "Files get smaller. Name and folder stay the same."
                         : root.slab == 1 ? "Ticked folders are deleted for good, not moved to the Recycle Bin."
                         : root.slab == 2 ? "The files inside are deleted for good. The folders stay."
-                        : "Everything in the bin of every drive is deleted for good.";
+                        : root.slab == 3 ? "Everything in the bin of every drive is deleted for good."
+                        : root.slab == 4 ? "Nothing in them changed for six months or more. You may still have played them."
+                        : "Files over 1 GB outside Windows and your programs.";
                 }
                 Fact {
                     horizontal-stretch: 1;
@@ -468,7 +504,9 @@ component Sheet inherits Rectangle {
                     text: root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
                         : root.slab == 1 ? "Files of your own inside them go too. Projects build again the next time."
                         : root.slab == 2 ? "Files in use are skipped."
-                        : "Undo for files you shrank stops working when their originals are gone.";
+                        : root.slab == 3 ? "Undo for files you shrank stops working when their originals are gone."
+                        : root.slab == 4 ? "Uninstall them, do not delete them. Saved games may be kept elsewhere."
+                        : "Only you know if you still need them. Nothing is ticked for you.";
                 }
             }
             if root.slab == 0 && ShrinkState.show-strip: RunStrip { details => { root.open-page(1); } }
@@ -479,15 +517,18 @@ component Sheet inherits Rectangle {
             padding-left: 20px;
             padding-right: 20px;
             spacing: 12px;
+            if root.slab == 4: HeadText { text: "Name"; horizontal-alignment: left; }
             all := Rectangle {
-                width: 180px;
+                visible: root.slab != 4;
+                width: root.slab == 4 ? 0px : 180px;
                 accessible-role: checkbox;
-                accessible-label: "Tick everything LostByte suggests";
+                accessible-label: root.slab == 5 ? "Untick everything" : "Tick everything LostByte suggests";
                 accessible-checkable: true;
                 accessible-checked: CleanState.all == 2;
                 accessible-action-default => { CleanState.all-toggled(); }
                 forward-focus: all-keys;
                 all-keys := FocusScope {
+                    enabled: root.slab != 4;
                     key-pressed(e) => {
                         if (e.text == " ") { CleanState.all-toggled(); return accept; }
                         reject
@@ -504,9 +545,9 @@ component Sheet inherits Rectangle {
             }
             Rectangle { horizontal-stretch: 1; }
             if root.wide: HeadText { width: Cols.changed; text: root.slab == 2 ? "" : "Last changed"; }
-            HeadText { width: Cols.now; text: root.slab == 0 ? "Now" : "Holds"; }
+            HeadText { width: Cols.now; text: root.slab == 0 ? "Now" : root.slab == 5 ? "" : "Holds"; }
             if root.slab == 0: HeadText { width: Cols.after; text: "After"; }
-            HeadText { width: Cols.gives; text: "You get"; }
+            HeadText { width: Cols.gives; text: root.slab >= 4 ? "Size" : "You get"; }
         }
         Rectangle {
             vertical-stretch: 1;
@@ -539,6 +580,9 @@ component Sheet inherits Rectangle {
                     item: row;
                     files: root.slab == 0;
                     path-first: root.slab == 1;
+                    game: root.slab == 4;
+                    preview: root.slab == 0 || root.slab == 5;
+                    removed => { CleanState.removed(i); }
                     wide: root.wide;
                     at: keys.has-focus && root.at == i;
                     pressed => { root.at = i; keys.focus(); }
@@ -562,6 +606,7 @@ component Sheet inherits Rectangle {
                         : !root.has-tree && root.slab != 2 ? "Scan first to see what is here"
                         : root.slab == 0 ? "Nothing here is worth shrinking"
                         : root.slab == 1 ? "No build folders in this scan"
+                        : root.slab >= 4 ? "Nothing here any more"
                         : "Nothing to clean";
                 }
                 Text {
@@ -612,7 +657,8 @@ component Sheet inherits Rectangle {
                 horizontal-stretch: 0;
                 ThemedButton { text: "Options"; accessible-name: "Open the Shrink page with quality and all other options"; clicked => { root.open-page(1); } }
             }
-            VerticalLayout {
+            if root.slab == 4: Text { text: "A click shows the game in its folder."; color: Theme.text-soft; vertical-alignment: center; }
+            if root.slab != 4: VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
                 ThemedButton {
@@ -626,6 +672,97 @@ component Sheet inherits Rectangle {
     }
 }
 
+// A line under the stack: what only the person can decide.
+component Choice inherits Rectangle {
+    in property <string> title;
+    in property <string> size;
+    in property <int> index;
+    property <bool> on: CleanState.slab == root.index;
+    border-radius: 8px;
+    background: root.on ? Theme.card : ta.has-hover ? Theme.hover : transparent;
+    accessible-role: tab;
+    accessible-label: root.title + ", " + root.size;
+    accessible-item-selected: root.on;
+    accessible-action-default => { CleanState.slab-chosen(root.index); }
+    forward-focus: fs;
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { CleanState.slab-chosen(root.index); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { CleanState.slab-chosen(root.index); } }
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 12px;
+        Text { horizontal-stretch: 1; text: root.title; font-weight: 600; color: Theme.text; overflow: elide; vertical-alignment: center; }
+        Text { text: root.size; color: Theme.text; vertical-alignment: center; }
+    }
+    FocusRing { visible: fs.has-focus; radius: 8px + 3px; }
+}
+
+component Tile inherits Rectangle {
+    in property <CleanTile> tile;
+    callback clicked();
+    border-radius: 6px;
+    background: ta.has-hover ? Theme.hover : root.tile.rest ? transparent : Theme.card;
+    border-width: root.tile.rest ? 1px : 0px;
+    border-color: Theme.line-strong;
+    clip: true;
+    accessible-role: button;
+    accessible-label: root.tile.name + ", " + root.tile.size;
+    accessible-description: root.tile.path;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: fs;
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    Text { x: 10px; y: 5px; width: parent.width - 16px; text: root.tile.name; font-weight: 600; color: Theme.text; overflow: elide; }
+    Text { x: 10px; y: 24px; width: parent.width - 16px; text: root.tile.size; font-size: Theme.font-small; color: Theme.text-soft; overflow: elide; }
+    if root.tile.freed > 0: Rectangle {
+        x: 0px;
+        y: parent.height - 5px;
+        width: max(4px, parent.width * min(1, root.tile.freed));
+        height: 5px;
+        background: Theme.free;
+    }
+    if fs.has-focus: Rectangle { x: 1px; y: 1px; width: parent.width - 2px; height: parent.height - 2px; border-radius: 6px; border-width: 2px; border-color: Theme.focus; }
+}
+
+component Largest inherits Rectangle {
+    callback explore();
+    property <float> gaps: max(0, CleanState.largest.length - 1) * 4;
+    Text { x: 0px; y: 0px; height: 24px; text: "Largest things"; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+    Text { x: 124px; y: 0px; height: 24px; text: "Yellow is the part counted above"; font-size: Theme.font-small; color: Theme.text-soft; vertical-alignment: center; }
+    link := BarButton {
+        x: parent.width - self.width;
+        y: -4px;
+        width: link-text.preferred-width + 16px;
+        height: 28px;
+        label: "Explore all folders";
+        clicked => { root.explore(); }
+        link-text := Text { text: "Explore all folders"; color: Theme.link; font-weight: 600; horizontal-alignment: center; vertical-alignment: center; }
+    }
+    HorizontalLayout {
+        x: 0px;
+        y: 28px;
+        width: parent.width;
+        height: 48px;
+        spacing: 4px;
+        for t[i] in CleanState.largest: Tile {
+            horizontal-stretch: 0;
+            width: max(8px, (parent.width - root.gaps * 1px) * t.share);
+            tile: t;
+            clicked => { if (t.rest) { root.explore(); } else { CleanState.explored(i); } }
+        }
+    }
+}
+
 export component CleanUp inherits Rectangle {
     in property <bool> has-tree;
     in property <bool> scanning;
@@ -633,6 +770,10 @@ export component CleanUp inherits Rectangle {
     callback scan();
     callback open-page(int);
     property <length> left: root.tight ? 320px : 392px;
+    property <bool> ribbon: root.has-tree && !root.scanning && CleanState.largest.length > 0;
+    property <length> ribbon-room: root.ribbon ? 92px : 0px;
+    property <int> choices: root.scanning ? 0 : (CleanState.games != "" ? 1 : 0) + (CleanState.old != "" ? 1 : 0);
+    property <length> below: root.choices == 0 ? 0px : 26px + root.choices * 32px;
     background: Theme.canvas;
 
     big := Text {
@@ -668,13 +809,49 @@ export component CleanUp inherits Rectangle {
         x: 16px;
         y: big.height + 36px;
         width: root.left - 16px;
-        height: parent.height - self.y - 8px;
+        height: parent.height - self.y - 8px - root.ribbon-room - root.below;
+    }
+    if root.choices > 0: Text {
+        x: 32px;
+        y: stack.y + stack.height;
+        width: root.left - 40px;
+        height: 26px;
+        text: "Only you can decide · not counted above";
+        font-size: Theme.font-small;
+        color: Theme.text-soft;
+        vertical-alignment: bottom;
+        overflow: elide;
+    }
+    if root.choices > 0 && CleanState.games != "": Choice {
+        x: 16px;
+        y: stack.y + stack.height + 26px;
+        width: root.left - 16px - 14px;
+        height: 32px;
+        index: 4;
+        title: root.tight ? "Old games" : "Games not changed for months";
+        size: CleanState.games;
+    }
+    if root.choices > 0 && CleanState.old != "": Choice {
+        x: 16px;
+        y: stack.y + stack.height + root.below - 32px;
+        width: root.left - 16px - 14px;
+        height: 32px;
+        index: 5;
+        title: root.tight ? "Big old files" : "Big files not changed for a year";
+        size: CleanState.old;
+    }
+    if root.ribbon: Largest {
+        x: 16px;
+        y: parent.height - 82px;
+        width: parent.width - 24px;
+        height: 80px;
+        explore => { CleanState.explored(-1); }
     }
     Sheet {
         x: root.left;
         y: 0px;
         width: parent.width - self.x - 8px;
-        height: parent.height - 8px;
+        height: parent.height - 8px - root.ribbon-room;
         has-tree: root.has-tree;
         scanning: root.scanning;
         scan => { root.scan(); }
