@@ -1614,11 +1614,15 @@ impl Run {
             }
             JobState::Skipped { reason } => {
                 self.skipped += 1;
-                JobView::Skipped(reason.trim_start_matches("skipped: ").to_string())
+                let reason = reason.trim_start_matches("skipped: ");
+                plan::mark_tried(groups, &job.path, format!("Left as it was: {reason}"));
+                JobView::Skipped(reason.to_string())
             }
             JobState::Failed { error } => {
                 self.failed += 1;
-                JobView::Failed(error.trim_start_matches("failed: ").to_string())
+                let error = error.trim_start_matches("failed: ");
+                plan::mark_tried(groups, &job.path, format!("Could not shrink it: {error}"));
+                JobView::Failed(error.to_string())
             }
             JobState::Cancelled => {
                 self.cancelled += 1;
@@ -1792,12 +1796,120 @@ fn refresh(ui: &AppWindow) {
 /// The files of the plan, for the total of what can be freed.
 pub fn pieces() -> Vec<crate::gain::Piece> {
     with_ctl(|c| {
-        let groups = c.groups.iter().filter(|g| g.unavailable.is_none());
-        groups
-            .flat_map(|g| g.items.iter().filter(move |i| i.saving() > 0 && g.takes(i)).map(move |i| (g, i)))
+        listed(c)
             .map(|(g, i)| crate::gain::piece(&i.path, i.saving(), g.selected && i.selected, i.suggested()))
             .collect()
     })
+}
+
+/// What the Clean up mode lists and ticks: files that shrink, in groups that can run here.
+fn listed(c: &Ctl) -> impl Iterator<Item = (&Group, &plan::Item)> {
+    let groups = c.groups.iter().filter(|g| g.unavailable.is_none());
+    groups.flat_map(|g| g.items.iter().filter(move |i| i.saving() > 0 && g.takes(i)).map(move |i| (g, i)))
+}
+
+/// The plan for the Clean up mode, the `limit` files with the most to give listed.
+pub fn sheet(limit: usize) -> crate::cleanup::Sheet {
+    with_ctl(|c| {
+        let (running, saved) = (c.running(), c.saved.is_some());
+        let mut all: Vec<(&Group, &plan::Item)> = listed(c).collect();
+        all.sort_by(|(_, a), (_, b)| b.saving().cmp(&a.saving()).then_with(|| a.path.cmp(&b.path)));
+        let more = all.iter().skip(limit).fold((0, 0), |(n, sum), (_, i)| (n + 1, sum + i.saving()));
+        let mut sheet = crate::cleanup::Sheet {
+            more,
+            all: crate::cleanup::all_of(all.iter().map(|(g, i)| (g.selected && i.selected, i.suggested()))),
+            run: running || saved,
+            ..Default::default()
+        };
+        for job in plan::queue(&c.groups, c.video()) {
+            let gives = job.size.saturating_sub(job.after);
+            sheet.ticked += 1;
+            sheet.gives += gives;
+            crate::cleanup::add_to_drive(&mut sheet.drives, &job.path, gives);
+        }
+        sheet.can_act = sheet.run || (sheet.ticked > 0 && !c.external_locked);
+        sheet.note = if running {
+            String::new() // the strip says it
+        } else if saved {
+            "A stopped shrink run waits. Resume or discard it first.".into()
+        } else if c.external_locked {
+            "Another LostByte window is shrinking files. Wait until it is done.".into()
+        } else if !c.start_error.is_empty() {
+            c.start_error.clone()
+        } else {
+            // Files that could shrink if a tool were there.
+            let out = |g: &Group| Some(format!("{} are left out. {}.", many(g.kind), g.unavailable.as_deref().filter(|_| !g.items.is_empty())?.trim_end_matches('.')));
+            c.groups.iter().filter_map(out).collect::<Vec<_>>().join(" ")
+        };
+        sheet.rows = all
+            .iter()
+            .take(limit)
+            .map(|(g, i)| crate::cleanup::Row {
+                path: i.path.clone(),
+                name: split_rel(&i.rel).1.to_string(),
+                size: i.size,
+                after: i.after,
+                files: 1,
+                ticked: g.selected && i.selected,
+                available: !sheet.run && !c.external_locked,
+                note: i.tried.iter().cloned().chain(i.done.then(|| "Already shrunk by LostByte".into())).chain(i.warnings().iter().cloned()).collect::<Vec<_>>().join(" · "),
+                warn: i.warn_kind == 1,
+                swatch: Some(swatch(g.kind)),
+                ..Default::default()
+            })
+            .collect();
+        sheet
+    })
+}
+
+fn many(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Video => "Videos",
+        Kind::Jpeg => "Photos",
+        Kind::Png => "PNG pictures",
+        Kind::Pdf => "PDFs",
+    }
+}
+
+/// Ticks a file of the plan, or unticks it.
+pub fn tick_file(path: &Path) {
+    update(|c| {
+        c.start_error.clear();
+        if c.running() {
+            return;
+        }
+        for g in &mut c.groups {
+            let Some(at) = g.items.iter().position(|i| i.path == path) else { continue };
+            if !g.selected {
+                // The whole group was off: only this file goes on.
+                g.selected = true;
+                for i in &mut g.items {
+                    i.selected = false;
+                    i.user_override = Some(false);
+                }
+            }
+            let item = &mut g.items[at];
+            item.selected = !item.selected;
+            item.user_override = Some(item.selected);
+        }
+    });
+}
+
+/// Ticks everything LostByte suggests, or unticks everything.
+pub fn tick_all(on: bool) {
+    update(|c| {
+        c.start_error.clear();
+        if c.running() {
+            return;
+        }
+        for g in c.groups.iter_mut().filter(|g| g.unavailable.is_none()) {
+            let was = std::mem::replace(&mut g.selected, true);
+            for i in &mut g.items {
+                i.selected = on && ((was && i.selected) || i.suggested());
+                i.user_override = Some(i.selected);
+            }
+        }
+    });
 }
 
 /// Swatch colors of the file types, the same as on the map.

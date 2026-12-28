@@ -353,3 +353,39 @@ fn the_biggest_files_and_the_map_share_one_selection() {
     view::select(ui, &s.app, id_of(&s, "two"), false);
     assert_eq!((sorted(big).len(), sorted(TREE)), (0, vec!["two".to_string()]));
 }
+
+#[test]
+fn the_clean_up_list_works_with_mouse_and_keyboard() {
+    let s = open();
+    let ui = &s.page.ui;
+    ui.set_clean(true);
+    crate::cleanup::connect(ui);
+    crate::temp_files_view::set_builds(&[(s.dir().join("one"), 3000), (s.dir().join("two"), 5000)]);
+    let c = ui.global::<crate::CleanState>();
+    c.invoke_slab_chosen(crate::cleanup::BUILDS);
+    s.page.wait(300);
+    let ticks = || c.get_rows().iter().map(|r| r.ticked).collect::<Vec<_>>();
+    assert_eq!((ticks(), c.get_act_text().as_str(), c.get_can_act()), (vec![false, false], "Nothing ticked", false));
+    assert!(!c.get_rows().row_data(0).unwrap().changed.is_empty(), "the scan knows when it changed");
+    ui.invoke_keys_to_tree();
+    s.page.wait(100);
+    let type_key = |t: slint::SharedString| {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: t.clone() });
+        ui.window().dispatch_event(WindowEvent::KeyReleased { text: t });
+        s.page.wait(80);
+    };
+    type_key(Key::DownArrow.into());
+    type_key(" ".into());
+    assert_eq!(ticks(), [false, true]);
+    assert_eq!(c.get_act_text(), "Delete 1 build folder, get 2.9 KB…");
+    c.invoke_act();
+    let q = ui.global::<TempFilesState>();
+    assert!(q.get_confirm_open());
+    assert_eq!(q.get_confirm_detail().to_string(), s.dir().join("one").display().to_string());
+    q.invoke_confirm_cancel();
+    c.invoke_all_toggled();
+    assert_eq!((ticks(), c.get_all()), (vec![true, true], 2));
+    c.invoke_all_toggled();
+    assert_eq!((ticks(), c.get_all()), (vec![false, false], 0));
+    assert!(s.dir().join("one").exists());
+}

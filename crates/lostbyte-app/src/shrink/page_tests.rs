@@ -416,3 +416,54 @@ fn the_preview_puts_a_file_on_the_shrink_list_once() {
     p.invoke_step(1);
     assert_eq!(p.get_shrink_state(), 2);
 }
+
+#[test]
+fn the_clean_up_list_ticks_what_the_page_shrinks() {
+    let s = shown();
+    // Photos need no other program; the videos of this plan do.
+    let names = |sheet: &crate::cleanup::Sheet| sheet.rows.iter().map(|r| (r.name.clone(), r.ticked)).collect::<Vec<_>>();
+    with_ctl(|c| c.groups.iter_mut().for_each(|g| g.unavailable = None));
+    let sheet = super::sheet(10);
+    let gives: Vec<u64> = sheet.rows.iter().map(|r| r.size - r.after).collect();
+    assert!(gives.len() == 4 && gives.is_sorted_by(|a, b| a >= b), "{gives:?}");
+    assert_eq!(sheet.gives, with_ctl(|c| totals(c).saving), "the same as the Shrink page");
+    assert!(sheet.can_act && !sheet.run);
+
+    super::tick_all(false);
+    let sheet = super::sheet(10);
+    assert_eq!((sheet.ticked, sheet.gives, sheet.all, sheet.can_act), (0, 0, 0, false));
+    super::tick_file(&s.path("clip.mp4"));
+    let sheet = super::sheet(10);
+    assert_eq!(names(&sheet).into_iter().filter(|r| r.1).collect::<Vec<_>>(), [("clip.mp4".to_string(), true)]);
+    super::tick_all(true);
+    assert_eq!(super::sheet(10).all, 2);
+
+    // A group that was off shows no ticks: the first tick turns on that file alone.
+    with_ctl(|c| c.groups[Kind::Video.index()].selected = false);
+    assert_eq!(names(&super::sheet(10)).iter().filter(|r| r.1).count(), 1, "the photo");
+    super::tick_file(&s.path("VID_1.mp4"));
+    assert_eq!(with_ctl(|c| c.groups[0].selected_items().map(|i| i.rel.clone()).collect::<Vec<_>>()), ["VID_1.mp4"]);
+
+    let sheet = super::sheet(1);
+    assert_eq!((sheet.rows.len(), sheet.more.0), (1, 3));
+    with_ctl(|c| c.groups[0].unavailable = Some("Needs FFmpeg".into()));
+    let sheet = super::sheet(10);
+    assert_eq!((sheet.rows.len(), sheet.note.as_str()), (1, "Videos are left out. Needs FFmpeg."));
+}
+
+#[test]
+fn a_file_the_run_left_alone_is_no_longer_promised() {
+    let s = shown();
+    let before: u64 = super::pieces().iter().map(|p| p.bytes).sum();
+    let photo = s.path("photo.jpg");
+    let saving = super::sheet(10).rows.iter().find(|r| r.path == photo).map(|r| r.size - r.after).unwrap();
+    with_ctl(|c| plan::mark_tried(&mut c.groups, &photo, "Left as it was: no smaller version found".into()));
+    let row = super::sheet(10).rows.into_iter().find(|r| r.path == photo).unwrap();
+    assert!(!row.ticked && row.note == "Left as it was: no smaller version found", "{}", row.note);
+    let counted: u64 = super::pieces().iter().filter(|p| p.ticked || p.suggested).map(|p| p.bytes).sum();
+    assert_eq!(counted, before - saving);
+    super::tick_all(true);
+    assert!(!super::sheet(10).rows.iter().any(|r| r.path == photo && r.ticked), "not ticked by itself again");
+    super::tick_file(&photo);
+    assert!(super::sheet(10).rows.iter().any(|r| r.path == photo && r.ticked), "but by hand");
+}

@@ -184,6 +184,8 @@ export component TopBar inherits Rectangle {
     callback rescan();
     callback open-search();
     in property <bool> list-open;
+    // The Map has a list beside it.
+    in property <bool> has-list: true;
     callback toggle-list();
     callback open-menu();
     callback minimize();
@@ -378,7 +380,7 @@ export component TopBar inherits Rectangle {
                 }
             }
         }
-        if root.page == 0: VerticalLayout {
+        if root.page == 0 && root.has-list: VerticalLayout {
             alignment: center;
             BarButton {
                 width: list-row.preferred-width;
@@ -433,6 +435,9 @@ export struct GainPart {
 
 export global GainState {
     in property <string> total;
+    // The same in two pieces, for the large type.
+    in property <string> number;
+    in property <string> unit;
     in property <bool> any;
     in property <bool> measuring;
     in property <GainPart> shrink;

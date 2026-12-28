@@ -230,13 +230,15 @@ pub struct Item {
     pub user_override: Option<bool>,
     /// See [`Found::done`].
     pub done: bool,
+    /// What to say about it when the last run left it as it was.
+    pub tried: Option<String>,
 }
 
 impl Item {
     /// `found` with its estimated size, ticked.
     fn new(found: Found, after: u64) -> Item {
         let video = found.origin.map(|o| Box::new(VideoItemData { origin: Some(o), ..Default::default() }));
-        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done }
+        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done, tried: None }
     }
 
     pub fn saving(&self) -> u64 {
@@ -244,7 +246,7 @@ impl Item {
     }
     /// LostByte ticks it by itself: worth shrinking, nothing is lost, and it belongs to no game or app.
     pub fn suggested(&self) -> bool {
-        !self.done && self.after < self.size && self.origin().is_none() && self.warnings().is_empty()
+        !self.done && self.tried.is_none() && self.after < self.size && self.origin().is_none() && self.warnings().is_empty()
     }
     pub fn probe(&self) -> Option<&ProbeInfo> {
         self.video.as_ref().and_then(|v| v.probe.as_ref())
@@ -1167,6 +1169,15 @@ pub fn remove_path(groups: &mut [Group], path: &Path) {
     }
 }
 
+/// A run left `path` as it was: it is no longer ticked or suggested, but can be ticked again.
+pub fn mark_tried(groups: &mut [Group], path: &Path, note: String) {
+    for i in groups.iter_mut().flat_map(|g| &mut g.items).filter(|i| i.path == path) {
+        i.selected = false;
+        i.user_override = Some(false);
+        i.tried = Some(note.clone());
+    }
+}
+
 /// Removes what is no longer on disk at `deleted` or inside those folders.
 pub fn remove_deleted(groups: &mut [Group], deleted: &[PathBuf]) {
     for g in groups {
@@ -1296,6 +1307,7 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
         };
         let mut groups = vec![
             finish_group(
@@ -1388,6 +1400,7 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
         };
         let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0, false);
         assert_eq!((g.items.len(), g.already_small), (2, 0));
@@ -1623,6 +1636,7 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
         };
         apply_video_tradeoff(&mut item, VideoSettings { mode: 4, ..page() }, 0.10);
         assert!(!item.selected, "warned video starts unchecked");
@@ -1651,6 +1665,7 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
         };
         assert_eq!(item.settings(page()).tuning, Tuning { kind: VideoKind::Game, ..Tuning::default() });
         item.video.as_mut().unwrap().own = OwnSettings { mode: Some(0), lower_fps: Some(true), ..OwnSettings::default() };
@@ -1672,6 +1687,7 @@ mod tests {
             warn_kind: 0,
             user_override: ov,
             done: false,
+            tried: None,
         };
         let mut jpeg_g = Group {
             kind: Kind::Jpeg,

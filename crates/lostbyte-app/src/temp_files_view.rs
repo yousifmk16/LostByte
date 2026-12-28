@@ -28,6 +28,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, 
 
 use self::temp::{Place, Stats};
 use self::worker::{Control, Done, Op};
+use crate::cleanup::{Row, Sheet};
 use crate::recycle_bin::{self, Bin};
 use crate::{AppWindow, Prefs, TempFilesState, TempPlace};
 
@@ -49,6 +50,14 @@ impl TrashItem {
     }
 }
 
+/// What a clean-up covers. The Clean up mode does one part at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    Temp,
+    Builds,
+}
+
 /// Waiting for the person to confirm.
 #[derive(Debug)]
 enum Pending {
@@ -58,7 +67,7 @@ enum Pending {
     /// Items to delete for good.
     Erase(Vec<TrashItem>, Option<Warning>),
     /// `builds`: build folders are among the ticked ones.
-    CleanTemp { builds: bool },
+    CleanTemp(Scope),
     /// Run a program's own uninstaller (name, command line).
     Uninstall(String, String),
     /// Empty the Recycle Bin; `originals`: shrunk files whose original went there.
@@ -82,13 +91,13 @@ impl Pending {
     fn forced(&self) -> bool {
         match self {
             Pending::Trash(_, w) | Pending::TrashMany(_, w) => w.as_ref().is_some_and(|w| w.danger),
-            Pending::Erase(..) | Pending::CleanTemp { .. } | Pending::Uninstall(..) | Pending::EmptyBin { .. } => true,
+            Pending::Erase(..) | Pending::CleanTemp(_) | Pending::Uninstall(..) | Pending::EmptyBin { .. } => true,
         }
     }
 
     /// Whether it cannot be undone.
     fn is_final(&self) -> bool {
-        matches!(self, Pending::Erase(..) | Pending::CleanTemp { .. } | Pending::EmptyBin { .. })
+        matches!(self, Pending::Erase(..) | Pending::CleanTemp(_) | Pending::EmptyBin { .. })
     }
 }
 
@@ -243,8 +252,8 @@ pub fn connect(ui: &AppWindow) {
     });
     s.on_temp_clean(|| {
         update(|c| {
-            if !c.busy() && c.anything_ticked() {
-                c.pending = Some(c.clean_request());
+            if !c.busy() && c.anything_ticked(Scope::All) {
+                c.pending = Some(Pending::CleanTemp(Scope::All));
             }
         })
     });
@@ -320,6 +329,15 @@ pub fn measure_for_total() {
 
 /// A test's own Recycle Bin, without this PC's temporary files.
 #[cfg(test)]
+pub fn set_builds(found: &[(PathBuf, u64)]) {
+    let row = |(path, size): &(PathBuf, u64)| BuildRow {
+        found: builds::Found { kind: builds::Kind::Cargo, path: path.clone(), size: *size, files: 1 },
+        ticked: false,
+    };
+    update(|c| c.builds = found.iter().map(row).collect());
+}
+
+#[cfg(test)]
 pub fn set_only_bin(bin: Bin) {
     update(|c| {
         c.temp.clear();
@@ -376,6 +394,105 @@ pub fn pieces() -> (Vec<crate::gain::Piece>, Vec<crate::gain::Piece>, u64, bool)
     })
 }
 
+/// Asks before deleting what is ticked in `scope`.
+pub fn request_clean(scope: Scope) {
+    if with_ctl(|c| c.anything_ticked(scope) && (scope == Scope::Builds || !c.temp_measuring)) {
+        ask(Pending::CleanTemp(scope));
+    }
+}
+
+/// The build folders for the Clean up mode, largest first.
+pub fn builds_sheet() -> Sheet {
+    with_ctl(|c| {
+        let mut rows: Vec<Row> = c
+            .builds
+            .iter()
+            .map(|b| Row {
+                path: b.found.path.clone(),
+                name: build_name(&b.found),
+                size: b.found.size,
+                files: u64::from(b.found.files),
+                ticked: b.ticked,
+                available: !c.busy(),
+                note: b.found.kind.note().into(),
+                ..Default::default()
+            })
+            .collect();
+        rows.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+        sheet_of(rows, |_| true, c.busy(), c.builds_from == BuildsFrom::Looking)
+    })
+}
+
+/// The locations with temporary files for the Clean up mode, in the page's order.
+pub fn temp_sheet() -> Sheet {
+    with_ctl(|c| {
+        let rows: Vec<Row> = c
+            .temp
+            .iter()
+            .enumerate()
+            .filter_map(|(index, r)| {
+                let blocked = r.blocked(c.elevated);
+                let error = r.stats.as_ref().and_then(|s| s.as_ref().err());
+                Some(Row {
+                    path: r.path.clone()?,
+                    index,
+                    name: r.place.label().into(),
+                    size: r.removable(),
+                    files: r.stats.as_ref().and_then(|s| s.as_ref().ok()).map_or(0, |s| s.files.saturating_sub(s.recent_files)),
+                    ticked: r.ticked && !blocked && error.is_none(),
+                    available: !blocked && error.is_none() && !c.busy(),
+                    note: error.map_or_else(|| r.place.note().to_string(), |e| format!("Could not read it: {e}")),
+                    warn: error.is_some() || !r.place.suggested(),
+                    needs_admin: blocked,
+                    measuring: !blocked && r.stats.is_none(),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        sheet_of(rows, |r| c.temp[r.index].place.suggested() && r.available, c.busy() || c.temp_measuring, false)
+    })
+}
+
+fn sheet_of(rows: Vec<Row>, suggested: impl Fn(&Row) -> bool, wait: bool, looking: bool) -> Sheet {
+    let mut sheet = Sheet { looking, all: crate::cleanup::all_of(rows.iter().map(|r| (r.ticked, suggested(r)))), ..Default::default() };
+    for r in rows.iter().filter(|r| r.ticked) {
+        sheet.ticked += 1;
+        sheet.gives += r.size;
+        crate::cleanup::add_to_drive(&mut sheet.drives, &r.path, r.size);
+    }
+    sheet.can_act = sheet.gives > 0 && !wait;
+    sheet.rows = rows;
+    sheet
+}
+
+/// Ticks a build folder, or unticks it.
+pub fn tick_build(path: &Path) {
+    update(|c| {
+        if let Some(b) = c.builds.iter_mut().find(|b| b.found.path == path) {
+            b.ticked = !b.ticked;
+        }
+    });
+}
+
+pub fn tick_all_builds(on: bool) {
+    update(|c| c.builds.iter_mut().for_each(|b| b.ticked = on));
+}
+
+/// Ticks a location with temporary files, or unticks it.
+pub fn tick_place(index: usize) {
+    update(|c| {
+        let elevated = c.elevated;
+        if let Some(r) = c.temp.get_mut(index).filter(|r| !r.blocked(elevated)) {
+            r.ticked = !r.ticked;
+        }
+    });
+}
+
+/// Ticks every location LostByte suggests, or unticks all of them.
+pub fn tick_all_places(on: bool) {
+    update(|c| c.temp.iter_mut().for_each(|r| r.ticked = on && (r.ticked || r.place.suggested())));
+}
+
 /// Measures the temp locations on a thread, then redraws.
 fn measure_temp() {
     let (jobs, generation) = with_ctl(|c| {
@@ -410,7 +527,7 @@ fn measure_temp() {
                     }
                 }
                 if std::mem::take(&mut c.auto_open) && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
-                    c.pending = Some(c.clean_request());
+                    c.pending = Some(Pending::CleanTemp(Scope::All));
                 }
             })
         });
@@ -429,12 +546,15 @@ impl Ctl {
         self.builds.iter().filter(|b| b.ticked).map(|b| &b.found)
     }
 
-    fn anything_ticked(&self) -> bool {
-        self.temp.iter().any(|r| r.will_clean(self.elevated)) || self.ticked_builds().next().is_some()
+    /// The ticked locations and build folders in `scope`.
+    fn chosen(&self, scope: Scope) -> (Vec<&TempRow>, Vec<&builds::Found>) {
+        let temp = self.temp.iter().filter(|r| scope != Scope::Builds && r.will_clean(self.elevated)).collect();
+        (temp, self.ticked_builds().filter(|_| scope != Scope::Temp).collect())
     }
 
-    fn clean_request(&self) -> Pending {
-        Pending::CleanTemp { builds: self.ticked_builds().next().is_some() }
+    fn anything_ticked(&self, scope: Scope) -> bool {
+        let (temp, builds) = self.chosen(scope);
+        !temp.is_empty() || !builds.is_empty()
     }
 }
 
@@ -528,11 +648,11 @@ fn accept() {
                 items: items.into_iter().map(|it| (it.path, it.size)).collect(),
                 log: temp::log_path(&crate::shrink_view::journal_path()),
             },
-            Pending::CleanTemp { .. } => {
-                let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
+            Pending::CleanTemp(scope) => {
+                let (rows, builds) = c.chosen(scope);
                 Op::CleanTemp {
-                    size: rows.iter().map(|r| r.removable()).sum::<u64>() + c.ticked_builds().map(|b| b.size).sum::<u64>(),
-                    builds: c.ticked_builds().map(|b| b.path.clone()).collect(),
+                    size: rows.iter().map(|r| r.removable()).chain(builds.iter().map(|b| b.size)).sum(),
+                    builds: builds.iter().map(|b| b.path.clone()).collect(),
                     places: rows.iter().filter_map(|r| Some((r.place, r.path.clone()?))).collect(),
                     log: temp::log_path(&crate::shrink_view::journal_path()),
                 }
@@ -913,9 +1033,8 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
                 "Delete permanently".into(),
             )
         }
-        Pending::CleanTemp { builds: true } => {
-            let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
-            let builds: Vec<&builds::Found> = c.ticked_builds().collect();
+        Pending::CleanTemp(scope) if !c.chosen(*scope).1.is_empty() => {
+            let (rows, builds) = c.chosen(*scope);
             let bytes: u64 = rows.iter().map(|r| r.removable()).chain(builds.iter().map(|b| b.size)).sum();
             const LISTED: usize = 12;
             let mut detail: Vec<String> = builds
@@ -943,8 +1062,8 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
             }
             (title, body, detail.join("\n"), "Delete for good".into())
         }
-        Pending::CleanTemp { builds: false } => {
-            let rows: Vec<&TempRow> = c.temp.iter().filter(|r| r.will_clean(c.elevated)).collect();
+        Pending::CleanTemp(scope) => {
+            let rows = c.chosen(*scope).0;
             let bytes: u64 = rows.iter().map(|r| r.removable()).sum();
             (
                 format!("Delete temporary files from {}?", plural(rows.len(), "location", "locations")),
@@ -1009,13 +1128,60 @@ mod tests {
             (Pending::TrashMany(vec![item()], warn(true)), false),
             (Pending::Uninstall("App".into(), "app.exe".into()), false),
             (Pending::Erase(vec![item()], None), true),
-            (Pending::CleanTemp { builds: false }, true),
-            (Pending::CleanTemp { builds: true }, true),
+            (Pending::CleanTemp(Scope::Temp), true),
+            (Pending::CleanTemp(Scope::All), true),
             (Pending::EmptyBin { bin: Bin::default(), originals: 0 }, true),
         ] {
             assert!(p.forced(), "{p:?}");
             assert_eq!(p.is_final(), is_final, "{p:?}");
         }
+    }
+
+    #[test]
+    fn cleaning_one_part_leaves_the_other_alone() {
+        let page = crate::list_scroll_tests::Page::empty();
+        let ui = &page.ui;
+        connect(ui);
+        let stats = Stats { files: 3, bytes: 1000, ..Stats::default() };
+        let row = |place, path: &str, ticked| TempRow { place, path: Some(path.into()), ticked, stats: Some(Ok(stats)) };
+        let build = |path: &str, ticked| BuildRow {
+            found: builds::Found { kind: builds::Kind::Cargo, path: path.into(), size: 5000, files: 9 },
+            ticked,
+        };
+        with_ctl(|c| {
+            c.temp = vec![row(Place::UserTemp, "/tmp/a", true), row(Place::Recent, "/tmp/recent", false)];
+            c.builds = vec![build("/code/one/target", true), build("/code/two/target", false)];
+        });
+        let s = ui.global::<TempFilesState>();
+        let asked = |scope| {
+            request_clean(scope);
+            assert!(s.get_confirm_open() && s.get_confirm_final() && s.get_confirm_always());
+            let text = (s.get_confirm_title().to_string(), s.get_confirm_detail().to_string());
+            s.invoke_confirm_cancel();
+            text
+        };
+        let (title, detail) = asked(Scope::Builds);
+        assert_eq!((title.as_str(), detail.as_str()), ("Delete 1 build folder?", "/code/one/target"));
+        let (title, detail) = asked(Scope::Temp);
+        assert_eq!((title.as_str(), detail.as_str()), ("Delete temporary files from 1 location?", "/tmp/a"));
+        assert!(asked(Scope::All).1.contains("/code/one/target\n/tmp/a"));
+
+        // What costs something is only ticked by hand, and "all" does not need it.
+        let (temp, builds) = (temp_sheet(), builds_sheet());
+        assert_eq!((temp.ticked, temp.gives, temp.all), (1, 1000, 2));
+        assert_eq!((builds.ticked, builds.gives, builds.all), (1, 5000, 1));
+        tick_all_places(true);
+        assert!(!temp_sheet().rows[1].ticked);
+        tick_place(1);
+        assert_eq!(temp_sheet().gives, 2000);
+        tick_all_places(false);
+        assert_eq!((temp_sheet().ticked, temp_sheet().all, temp_sheet().can_act), (0, 0, false));
+        request_clean(Scope::Temp);
+        assert!(!s.get_confirm_open(), "nothing is ticked");
+        tick_build(Path::new("/code/two/target"));
+        assert_eq!((builds_sheet().gives, builds_sheet().all), (10000, 2));
+        with_ctl(|c| c.temp_measuring = true);
+        assert!(builds_sheet().can_act && !temp_sheet().can_act, "only what is measured can go");
     }
 
     #[test]
