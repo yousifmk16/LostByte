@@ -13,6 +13,7 @@ mod crash;
 mod filetype;
 mod drop_files;
 mod finder;
+mod gain;
 mod folder_picker;
 mod history_view;
 mod lists;
@@ -23,6 +24,7 @@ mod list_scroll_tests;
 mod shell_tests;
 mod places;
 mod preview;
+mod recycle_bin;
 mod render;
 mod rows;
 mod scan_task;
@@ -374,6 +376,9 @@ fn main() -> Result<(), slint::PlatformError> {
     shrink_view::connect(&ui);
     updater::connect(&ui);
     temp_files_view::connect(&ui);
+    if new_ui {
+        gain::connect(&ui);
+    }
     analyze_actions::connect(&ui, &app, &view);
     shell_menu::connect(&ui);
     history_view::connect(&ui);

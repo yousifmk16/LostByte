@@ -80,13 +80,14 @@ pub fn rows_with_temp(entries: &[Entry], temp: &[TempLog], now: u64) -> Vec<Row>
 }
 
 pub use crate::temp_files_view::temp::LogEntry as TempLog;
-use crate::temp_files_view::temp::{BUILD, ERASED};
+use crate::temp_files_view::temp::{BIN, BUILD, ERASED};
 
 /// What was done, and what kind of files it was done to.
 fn deleted_what(t: &TempLog) -> (&'static str, &'static str) {
     match t.place.as_str() {
         ERASED => ("Deleted permanently", "For good"),
         BUILD => ("Deleted a build folder", "Build folder"),
+        BIN => ("Emptied the Recycle Bin", "Recycle Bin"),
         _ => ("Cleaned temporary files", "Temporary files"),
     }
 }

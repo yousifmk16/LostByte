@@ -1772,6 +1772,8 @@ fn on_event(serial: u64, e: QueueEvent) {
         with_ui(|ui| {
             crate::history_view::refresh(&ui);
             crate::updater::on_shrink_run_finished(&ui);
+            // The originals went to the Recycle Bin.
+            crate::temp_files_view::measure_bin();
         });
         if with_ctl(|c| c.quit_after_run) {
             let _ = slint::quit_event_loop();
@@ -1784,6 +1786,18 @@ fn on_event(serial: u64, e: QueueEvent) {
 
 fn refresh(ui: &AppWindow) {
     CTL.with(|c| render(ui, &c.borrow()));
+    crate::gain::changed();
+}
+
+/// The files of the plan, for the total of what can be freed.
+pub fn pieces() -> Vec<crate::gain::Piece> {
+    with_ctl(|c| {
+        let groups = c.groups.iter().filter(|g| g.unavailable.is_none());
+        groups
+            .flat_map(|g| g.items.iter().filter(move |i| i.saving() > 0 && g.takes(i)).map(move |i| (g, i)))
+            .map(|(g, i)| crate::gain::piece(&i.path, i.saving(), g.selected && i.selected, i.suggested()))
+            .collect()
+    })
 }
 
 /// Swatch colors of the file types, the same as on the map.

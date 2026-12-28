@@ -103,6 +103,12 @@ impl Place {
         }
     }
 
+    /// Counts in the total of what can be freed without a tick. The other two cost something:
+    /// the lists of recent files, and slower starts.
+    pub fn suggested(self) -> bool {
+        !matches!(self, Place::Recent | Place::Prefetch)
+    }
+
     pub fn ticked_by_default(self) -> bool {
         matches!(self, Place::UserTemp | Place::WindowsTemp)
     }
@@ -392,6 +398,7 @@ fn clean_dir(
 /// folder; otherwise it names the temporary-file folder.
 pub const ERASED: &str = "Deleted permanently";
 pub const BUILD: &str = "Build folder";
+pub const BIN: &str = "Recycle Bin";
 
 /// One temp clean, as listed in History (cannot be undone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

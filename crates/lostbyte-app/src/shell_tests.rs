@@ -5,7 +5,8 @@ use slint::{ComponentHandle, LogicalPosition};
 
 use crate::list_scroll_tests::Page;
 use crate::temp_files_view;
-use crate::{AppWindow, TempFilesState};
+use crate::recycle_bin::Bin;
+use crate::{AppWindow, GainState, TempFilesState};
 
 fn open() -> Page {
     let page = Page::empty();
@@ -83,4 +84,33 @@ fn enter_never_deletes_for_good() {
     assert!(ask.get_confirm_open() && ask.get_confirm_final());
     key(&page, Key::Return);
     assert!(!ask.get_confirm_open(), "Cancel has the keyboard");
+}
+
+#[test]
+fn emptying_the_bin_always_asks_and_the_total_follows() {
+    let page = open();
+    let ui = &page.ui;
+    temp_files_view::connect(ui);
+    crate::gain::connect(ui);
+    let (ask, gain) = (ui.global::<TempFilesState>(), ui.global::<GainState>());
+    // An empty bin asks nothing.
+    temp_files_view::set_only_bin(Bin::default());
+    page.wait(300);
+    assert!(!gain.get_any(), "{}", gain.get_total());
+    ask.invoke_bin_empty();
+    assert!(!ask.get_confirm_open());
+
+    temp_files_view::set_only_bin(Bin { bytes: 5 << 30, items: 12 });
+    page.wait(300);
+    assert_eq!(gain.get_total(), "5.0 GB");
+    assert_eq!(gain.get_bin().share, 1.0);
+    ui.global::<crate::Prefs>().set_confirm_before_delete(false);
+    ask.invoke_bin_empty();
+    assert!(ask.get_confirm_open() && ask.get_confirm_always() && ask.get_confirm_final());
+    assert!(ask.get_confirm_body().contains("12 items, 5.0 GB in all"), "{}", ask.get_confirm_body());
+    page.wait(300);
+    key(&page, Key::Return);
+    assert!(!ask.get_confirm_open() && !ask.get_busy(), "Cancel has the keyboard");
+    page.wait(300);
+    assert_eq!(gain.get_total(), "5.0 GB");
 }

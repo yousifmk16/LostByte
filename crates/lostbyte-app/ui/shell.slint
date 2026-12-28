@@ -320,6 +320,27 @@ export component TopBar inherits Rectangle {
     }
 }
 
+// What can be freed, the same numbers in both modes (src/gain.rs).
+export struct GainPart {
+    size: string,
+    // Of the total, 0 to 1.
+    share: float,
+    any: bool,
+    // What its button frees now.
+    ticked: string,
+    ticked-count: int,
+}
+
+export global GainState {
+    in property <string> total;
+    in property <bool> any;
+    in property <bool> measuring;
+    in property <GainPart> shrink;
+    in property <GainPart> builds;
+    in property <GainPart> temp;
+    in property <GainPart> bin;
+}
+
 component AppMenuRow inherits Rectangle {
     in property <string> text;
     in property <string> detail;
@@ -443,6 +464,14 @@ export component StatusLine inherits Rectangle {
             overflow: elide;
             vertical-alignment: center;
             color: Theme.text-muted;
+            font-size: Theme.font-small;
+            accessible-role: AccessibleRole.text;
+        }
+        if GainState.any: Text {
+            text: GainState.total + " you could free" + (GainState.measuring ? " so far" : "");
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: 600;
             font-size: Theme.font-small;
             accessible-role: AccessibleRole.text;
         }

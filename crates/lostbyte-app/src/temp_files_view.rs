@@ -28,6 +28,7 @@ use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, 
 
 use self::temp::{Place, Stats};
 use self::worker::{Control, Done, Op};
+use crate::recycle_bin::{self, Bin};
 use crate::{AppWindow, Prefs, TempFilesState, TempPlace};
 
 /// Index of this page in the window's tabs.
@@ -60,6 +61,8 @@ enum Pending {
     CleanTemp { builds: bool },
     /// Run a program's own uninstaller (name, command line).
     Uninstall(String, String),
+    /// Empty the Recycle Bin; `originals`: shrunk files whose original went there.
+    EmptyBin { bin: Bin, originals: usize },
 }
 
 /// What the confirmation dialog must say before an item that something needs is deleted.
@@ -79,13 +82,13 @@ impl Pending {
     fn forced(&self) -> bool {
         match self {
             Pending::Trash(_, w) | Pending::TrashMany(_, w) => w.as_ref().is_some_and(|w| w.danger),
-            Pending::Erase(..) | Pending::CleanTemp { .. } | Pending::Uninstall(..) => true,
+            Pending::Erase(..) | Pending::CleanTemp { .. } | Pending::Uninstall(..) | Pending::EmptyBin { .. } => true,
         }
     }
 
     /// Whether it cannot be undone.
     fn is_final(&self) -> bool {
-        matches!(self, Pending::Erase(..) | Pending::CleanTemp { .. })
+        matches!(self, Pending::Erase(..) | Pending::CleanTemp { .. } | Pending::EmptyBin { .. })
     }
 }
 
@@ -163,6 +166,9 @@ struct Ctl {
     builds: Vec<BuildRow>,
     builds_from: BuildsFrom,
     builds_generation: u64,
+    /// What is in the Recycle Bin; `None` until Windows has said it.
+    bin: Option<Bin>,
+    bin_generation: u64,
     /// Screenshot hook: keep the dialog even with that setting off, and open it
     /// once after the first measurement (`auto_open`).
     auto_confirm: bool,
@@ -231,7 +237,10 @@ pub fn connect(ui: &AppWindow) {
             }
         })
     });
-    s.on_temp_refresh(measure_temp);
+    s.on_temp_refresh(|| {
+        measure_temp();
+        measure_bin();
+    });
     s.on_temp_clean(|| {
         update(|c| {
             if !c.busy() && c.anything_ticked() {
@@ -246,6 +255,7 @@ pub fn connect(ui: &AppWindow) {
             }
         })
     });
+    s.on_bin_empty(request_empty_bin);
     s.on_temp_restart_admin(|| {
         with_ui(|ui| {
             let path = ui.get_path().trim().to_string();
@@ -300,6 +310,70 @@ pub fn page_opened() {
 pub fn open_temp(ui: &AppWindow) {
     ui.set_page(PAGE);
     measure_temp();
+}
+
+/// Measures what the total needs and is not known yet.
+pub fn measure_for_total() {
+    page_opened();
+    measure_bin();
+}
+
+/// A test's own Recycle Bin, without this PC's temporary files.
+#[cfg(test)]
+pub fn set_only_bin(bin: Bin) {
+    update(|c| {
+        c.temp.clear();
+        c.bin_generation += 1;
+        c.bin = Some(bin);
+    });
+}
+
+/// Asks Windows on a thread what is in the Recycle Bin.
+pub fn measure_bin() {
+    if !crate::gain::wanted() {
+        return;
+    }
+    let generation = with_ctl(|c| {
+        c.bin_generation += 1;
+        c.bin_generation
+    });
+    let spawned = std::thread::Builder::new().name("bin-measure".into()).spawn(move || {
+        let bin = recycle_bin::measure();
+        let _ = slint::invoke_from_event_loop(move || {
+            if with_ctl(|c| c.bin_generation == generation) {
+                with_ctl(|c| c.bin = bin);
+                with_ui(|ui| refresh_places(&ui));
+            }
+        });
+    });
+    if spawned.is_err() {
+        with_ctl(|c| c.bin = None);
+    }
+}
+
+/// Asks before emptying the Recycle Bin. The question is always shown.
+pub fn request_empty_bin() {
+    let Some(bin) = with_ctl(|c| c.bin).filter(|b| b.items > 0) else { return };
+    let originals = lostbyte_shrink::queue::open_journal(&crate::shrink_view::journal_path())
+        .and_then(|j| j.entries())
+        .map_or(0, |all| all.iter().filter(|e| e.state == lostbyte_shrink::journal::SwapState::OriginalRecycled).count());
+    ask(Pending::EmptyBin { bin, originals });
+}
+
+/// For the total of what can be freed: the temporary files, the build folders, the bytes in
+/// the Recycle Bin, and whether something is still being measured.
+pub fn pieces() -> (Vec<crate::gain::Piece>, Vec<crate::gain::Piece>, u64, bool) {
+    with_ctl(|c| {
+        let temp = c
+            .temp
+            .iter()
+            .filter(|r| !r.blocked(c.elevated))
+            .filter_map(|r| Some(crate::gain::piece(r.path.as_deref()?, r.removable(), r.will_clean(c.elevated), r.place.suggested())))
+            .collect();
+        let builds = c.builds.iter().map(|b| crate::gain::piece(&b.found.path, b.found.size, b.ticked, true)).collect();
+        let measuring = c.temp_measuring || c.builds_from == BuildsFrom::Looking;
+        (temp, builds, c.bin.map_or(0, |b| b.bytes), measuring)
+    })
 }
 
 /// Measures the temp locations on a thread, then redraws.
@@ -375,6 +449,7 @@ pub fn on_tree(ui: &AppWindow, tree: Option<Arc<lostbyte_core::tree::Tree>>) {
     refresh_places(ui);
     if let Some(tree) = tree {
         find_builds(tree);
+        measure_bin();
     }
 }
 
@@ -462,6 +537,7 @@ fn accept() {
                     log: temp::log_path(&crate::shrink_view::journal_path()),
                 }
             }
+            Pending::EmptyBin { bin, .. } => Op::EmptyBin { bin, log: temp::log_path(&crate::shrink_view::journal_path()) },
         })
     });
     match op {
@@ -547,7 +623,7 @@ fn op_done(done: Done) {
     let (was_temp, logged, paths) = with_ctl(|c| {
         let op = c.op.as_ref().map(|r| &r.op);
         let was_temp = matches!(op, Some(Op::CleanTemp { .. }));
-        (was_temp, was_temp || matches!(op, Some(Op::Erase { .. })), op.map(Op::paths).unwrap_or_default())
+        (was_temp, was_temp || matches!(op, Some(Op::Erase { .. } | Op::EmptyBin { .. })), op.map(Op::paths).unwrap_or_default())
     });
     with_ui(|ui| {
         if ui.get_page() == 0 {
@@ -565,6 +641,7 @@ fn op_done(done: Done) {
     if was_temp {
         measure_temp();
     }
+    measure_bin();
     if logged {
         with_ui(|ui| crate::history_view::refresh(&ui));
     }
@@ -694,7 +771,12 @@ fn refresh_places(ui: &AppWindow) {
         s.set_can_clean_temp(enabled && !c.temp_measuring);
         s.set_temp_summary(summary.into());
         s.set_temp_clean_text(text.into());
+        s.set_bin_known(c.bin.is_some());
+        s.set_bin_any(c.bin.is_some_and(|b| b.items > 0));
+        s.set_bin_size(c.bin.map(|b| format::bytes(b.bytes)).unwrap_or_default().into());
+        s.set_bin_detail(c.bin.map(|b| plural(b.items as usize, "item", "items")).unwrap_or_default().into());
     });
+    crate::gain::changed();
 }
 
 /// The clean button for `count` ticked locations holding `bytes` to delete: whether it is on,
@@ -725,6 +807,7 @@ fn refresh_status(ui: &AppWindow) {
                 s.set_op_label(run.op.label().into());
                 s.set_op_item(run.op.item().into());
                 let step = match &run.op {
+                    Op::EmptyBin { .. } => "Emptying the Recycle Bin…".to_string(),
                     Op::Trash { .. } | Op::TrashMany { .. } => "Moving to the Recycle Bin…".to_string(),
                     _ if run.control.cancel.load(Ordering::Relaxed) => "Stopping safely…".to_string(),
                     Op::Pack { .. } => format!("{} of {} done", format::bytes(done), format::bytes(total)),
@@ -876,6 +959,20 @@ fn confirm_text(c: &Ctl, p: &Pending) -> (String, String, String, String) {
                 "Delete temporary files".into(),
             )
         }
+        Pending::EmptyBin { bin, originals } => {
+            let mut body = format!(
+                "The Recycle Bin of all your drives holds {}, {} in all. LostByte deletes everything in it for good, including what you or other programs put there. This cannot be undone.",
+                plural(bin.items as usize, "item", "items"),
+                format::bytes(bin.bytes)
+            );
+            if *originals > 0 {
+                body.push_str(&format!(
+                    " Originals of files you shrank are kept there too: Undo in History stops working for up to {}.",
+                    plural(*originals, "shrunk file", "shrunk files")
+                ));
+            }
+            ("Empty the Recycle Bin?".into(), body, String::new(), "Empty Recycle Bin".into())
+        }
         Pending::Uninstall(name, cmd) => (
             format!("Uninstall {name}?"),
             format!("LostByte starts {name}'s own uninstaller, the same one Windows' Installed apps uses. It removes the program with its shortcuts and registry entries; your own files made with it stay. Some uninstallers remove the program at once without asking again."),
@@ -914,6 +1011,7 @@ mod tests {
             (Pending::Erase(vec![item()], None), true),
             (Pending::CleanTemp { builds: false }, true),
             (Pending::CleanTemp { builds: true }, true),
+            (Pending::EmptyBin { bin: Bin::default(), originals: 0 }, true),
         ] {
             assert!(p.forced(), "{p:?}");
             assert_eq!(p.is_final(), is_final, "{p:?}");
