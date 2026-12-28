@@ -1398,7 +1398,7 @@ export component AppWindow inherits Window {
             }
             Rectangle {
                 visible: root.page == 0 && root.new-ui;
-                background: #0a2530;
+                background: Theme.canvas;
                 map := MapView {
                     x: 8px;
                     y: 0px;
@@ -1426,9 +1426,9 @@ export component AppWindow inherits Window {
                     spacing: 16px;
                     padding-top: 2px;
                     ThemedButton { width: 60px; height: 28px; text: "Up"; enabled: root.can-go-up; clicked => { root.go-up(); } }
-                    Text { text: root.focus-path; color: #e8f2f3; font-size: 14px; vertical-alignment: center; }
-                    Text { horizontal-stretch: 1; text: root.hover-name == "" ? "" : root.hover-name + ", " + root.hover-size; color: #c0d5da; font-size: 14px; vertical-alignment: center; overflow: elide; }
-                    Text { text: root.treemap-info; color: #c0d5da; font-size: 14px; vertical-alignment: center; }
+                    Text { text: root.focus-path; color: Theme.text; font-size: 14px; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: root.hover-name == "" ? "" : root.hover-name + ", " + root.hover-size; color: Theme.text-muted; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                    Text { text: root.treemap-info; color: Theme.text-muted; font-size: 14px; vertical-alignment: center; }
                 }
             }
             analyze := Rectangle {

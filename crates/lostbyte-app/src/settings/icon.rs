@@ -7,14 +7,14 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 fn png_bytes(palette_id: &str) -> &'static [u8] {
     match palette_id {
+        "graphite" => include_bytes!("../../assets/icons/graphite.png"),
         "midnight" => include_bytes!("../../assets/icons/midnight.png"),
         "nord" => include_bytes!("../../assets/icons/nord.png"),
         "ember" => include_bytes!("../../assets/icons/ember.png"),
         "neon" => include_bytes!("../../assets/icons/neon.png"),
         "forest" => include_bytes!("../../assets/icons/forest.png"),
-        "daylight" => include_bytes!("../../assets/icons/daylight.png"),
         "contrast" => include_bytes!("../../assets/icons/contrast.png"),
-        _ => include_bytes!("../../assets/icons/graphite.png"),
+        _ => include_bytes!("../../assets/icons/tide.png"),
     }
 }
 

@@ -198,14 +198,27 @@ fn main() -> Result<(), slint::PlatformError> {
         // SAFETY: still single-threaded; nothing else reads the environment yet.
         unsafe { std::env::set_var("SLINT_SCALE_FACTOR", f.to_string()) };
     }
-    settings::window::select_backend(&prefs.palette, settings::palette::palette(&prefs.palette).dark);
+    settings::window::select_backend(&prefs.palette, settings::view::title_theme(&prefs));
 
+    filetype::set_dark(prefs.dark());
     let ui = AppWindow::new()?;
     let drop_weak = ui.as_weak();
+    let view_slot: Rc<std::cell::OnceCell<Rc<View>>> = Rc::default();
+    let themed = view_slot.clone();
     size_guard::install(ui.window(), move |event| {
         let Some(ui) = drop_weak.upgrade() else { return };
         if let size_guard::DropEvent::Maximized(is_max) = event {
             ui.set_window_maximized(is_max);
+            return;
+        }
+        if let size_guard::DropEvent::ThemeChanged = event {
+            // Later: the window is still handling the change.
+            let view = themed.get().cloned();
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(view) = view {
+                    view.system_theme_changed(&ui);
+                }
+            });
             return;
         }
         if ui.get_page() != 1 {
@@ -215,7 +228,7 @@ fn main() -> Result<(), slint::PlatformError> {
             size_guard::DropEvent::Hover => shrink_view::on_drop_hover(&ui, true),
             size_guard::DropEvent::Cancel => shrink_view::on_drop_hover(&ui, false),
             size_guard::DropEvent::Drop(path) => shrink_view::on_file_dropped(&ui, path),
-            size_guard::DropEvent::Maximized(_) => {}
+            size_guard::DropEvent::Maximized(_) | size_guard::DropEvent::ThemeChanged => {}
         }
     });
     // Frameless integrated title bar controls (drag, double-click maximize, min/max/close, 8-way resize).
@@ -313,6 +326,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let view = settings::view::connect(&ui, Env { dir });
+    let _ = view_slot.set(view.clone());
 
     if let settings::store::LoadNote::Corrupt(p) = &load_note {
         ui.global::<Prefs>().set_save_note(
@@ -411,7 +425,7 @@ fn log_first_frame(ui: &AppWindow, launched: Instant) {
 }
 
 fn treemap_style(s: &Settings) -> render::Style {
-    let t = settings::palette::tokens(&s.palette, &s.accent);
+    let t = s.tokens();
     render::Style {
         cushion: s.treemap_style == settings::TreemapStyle::Cushion,
         frames: s.treemap_frames,
@@ -513,6 +527,7 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     view.on_change(move |ui, s| {
         let style = treemap_style(s);
         let hidden_changed = a.borrow().style.show_hidden != style.show_hidden;
+        let recolor = filetype::set_dark(s.dark());
         let restyle = {
             let mut app = a.borrow_mut();
             app.motion = s.motion_factor();
@@ -526,7 +541,11 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         if hidden_changed {
             show_hidden(ui, &a, style.show_hidden);
         }
-        if restyle {
+        if recolor {
+            show_kind_colors(ui, &a);
+        }
+        // The new map also shows the palette.
+        if restyle || recolor || ui.get_new_ui() {
             render_treemap(ui, &a, Zoom::None);
         }
         shrink_view::on_settings_changed(ui, s);
@@ -1146,6 +1165,19 @@ fn show_volume(ui: &AppWindow, app: &Shared) {
     ui.set_capacity(ModelRc::new(VecModel::from(capacity)));
 }
 
+/// The window turned light or dark: everything that shows kinds of files gets their new colors.
+fn show_kind_colors(ui: &AppWindow, app: &Shared) {
+    let (model, tree, show_hidden) = {
+        let a = app.borrow();
+        (a.model.clone(), a.tree.clone(), a.style.show_hidden)
+    };
+    model.recolor();
+    let Some(tree) = tree else { return };
+    fill_biggest(app, &tree, show_hidden);
+    show_volume(ui, app);
+    show_kinds(ui, app);
+}
+
 /// The By kind card and the hidden total.
 fn show_kinds(ui: &AppWindow, app: &Shared) {
     let a = app.borrow();
@@ -1304,7 +1336,7 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     let vis = a.visible_sizes.as_deref().map(Vec::as_slice);
     let (buffer, blocks, framed) = if ui.get_new_ui() {
         let vis = vis.filter(|_| !style.show_hidden);
-        let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &map::Look::default(), vis);
+        let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &map::Look::of(&settings::current().tokens()), vis);
         ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));
         let blocks = drawn
             .blocks

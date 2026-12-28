@@ -477,7 +477,7 @@ mod tests {
             );
         }
         // pagefile.sys (executable bucket) is one big block; its center
-        // pixel must be close to the orange base color, not the background.
+        // pixel must be close to the base color, not the background.
         let pf = blocks
             .iter()
             .find(|b| tree.name(b.node) == "pagefile.sys")
@@ -487,7 +487,9 @@ mod tests {
             (pf.rect.y + pf.rect.h / 2.0) as u32,
         );
         let px = pixmap.pixel(cx, cy).unwrap();
-        assert!(px.red() > 200 && px.blue() < 120, "pixel {px:?}");
+        let [r, g, b] = crate::filetype::Bucket::Executable.rgb();
+        let near = |a: u8, b: u8| a.abs_diff(b) < 40;
+        assert!(near(px.red(), r) && near(px.green(), g) && near(px.blue(), b), "pixel {px:?}");
 
         let out = std::env::temp_dir().join("lostbyte-treemap-test.png");
         pixmap.save_png(&out).unwrap();

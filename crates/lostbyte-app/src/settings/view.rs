@@ -1,6 +1,6 @@
 //! Settings page glue: pushes `Settings` into the `Theme` and `Prefs` globals and back.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use super::palette::{self, Rgb};
-use super::{Density, Font, Motion, Settings, TreemapColor, TreemapStyle, store, window};
+use super::{Appearance, Density, Font, Motion, Settings, TreemapColor, TreemapStyle, store, window};
 use crate::{AccentInfo, AppWindow, Icons, PaletteInfo, Prefs, Theme, ThemeColors};
 
 pub struct Env {
@@ -20,20 +20,22 @@ type Listener = Box<dyn Fn(&AppWindow, &Settings)>;
 pub struct View {
     env: Env,
     save_timer: Timer,
+    /// Whether the window is dark now; it can change with Windows.
+    dark: Cell<bool>,
     on_change: RefCell<Vec<Listener>>,
 }
 
 pub type Shared = Rc<View>;
 
 pub fn connect(ui: &AppWindow, env: Env) -> Shared {
+    let s = super::current();
     let view = Rc::new(View {
         env,
         save_timer: Timer::default(),
+        dark: Cell::new(s.dark()),
         on_change: RefCell::new(Vec::new()),
     });
     let prefs = ui.global::<Prefs>();
-    prefs.set_palettes(ModelRc::new(VecModel::from(palette_infos())));
-    prefs.set_accents(ModelRc::new(VecModel::from(accent_infos())));
     prefs.set_settings_path(
         view.env
             .dir
@@ -44,7 +46,6 @@ pub fn connect(ui: &AppWindow, env: Env) -> Shared {
     );
     ui.global::<Icons>().set_font(icon_font().into());
 
-    let s = super::current();
     write_prefs(ui, &s);
     apply_theme(ui, &s);
 
@@ -84,25 +85,40 @@ impl View {
             return;
         }
         super::set_current(s.clone());
-        let theme_changed = old.palette != s.palette
+        self.show(ui, &old, &s);
+        self.schedule_save(ui);
+    }
+
+    /// Windows switched between light and dark.
+    pub fn system_theme_changed(&self, ui: &AppWindow) {
+        let s = super::current();
+        if s.dark() != self.dark.get() {
+            self.show(ui, &s, &s);
+        }
+    }
+
+    /// Brings the window from `old` to `s`.
+    fn show(&self, ui: &AppWindow, old: &Settings, s: &Settings) {
+        let dark = s.dark();
+        let dark_changed = self.dark.replace(dark) != dark;
+        let theme_changed = dark_changed
+            || old.palette != s.palette
             || old.accent != s.accent
             || old.motion != s.motion
             || (old.animation_speed - s.animation_speed).abs() > f32::EPSILON
             || old.density != s.density;
         if theme_changed {
-            apply_theme(ui, &s);
+            apply_theme(ui, s);
         }
-        let dark = palette::palette(&s.palette).dark;
-        if palette::palette(&old.palette).dark != dark {
-            window::apply_title_theme(ui.window(), dark);
+        if dark_changed || old.appearance != s.appearance {
+            window::apply_title_theme(ui.window(), title_theme(s));
         }
         if old.palette != s.palette {
             window::apply_window_icon(ui.window(), &s.palette);
         }
         for f in self.on_change.borrow().iter() {
-            f(ui, &s);
+            f(ui, s);
         }
-        self.schedule_save(ui);
     }
 
     fn schedule_save(&self, ui: &AppWindow) {
@@ -141,6 +157,12 @@ impl View {
     }
 }
 
+/// The title bar's fixed theme; `None` lets it follow Windows, which then also tells LostByte
+/// about a change.
+pub fn title_theme(s: &Settings) -> Option<bool> {
+    (s.appearance != Appearance::System).then(|| s.dark())
+}
+
 fn icon_font() -> &'static str {
     #[cfg(windows)]
     if window::windows_build().is_some_and(|b| b >= 22000) {
@@ -154,7 +176,7 @@ fn color(c: Rgb) -> slint::Color {
 }
 
 pub fn theme_colors(s: &Settings) -> ThemeColors {
-    let t = palette::tokens(&s.palette, &s.accent);
+    let t = s.tokens();
     ThemeColors {
         dark: t.dark,
         canvas: color(t.canvas),
@@ -190,6 +212,12 @@ pub fn theme_colors(s: &Settings) -> ThemeColors {
         tag_danger_bg: color(t.tag_danger_bg),
         tag_danger_fg: color(t.tag_danger_fg),
         popover_border: color(t.popover_border),
+        free: color(t.free),
+        free_dull: color(t.free_dull),
+        free_soft: color(t.free_soft),
+        on_free: color(t.on_free),
+        shell: color(t.shells[0]),
+        ink: color(t.ink),
     }
 }
 
@@ -202,6 +230,9 @@ fn apply_theme(ui: &AppWindow, s: &Settings) {
     let colors = theme_colors(s);
     let dark = colors.dark;
     theme.set_c(colors);
+    let prefs = ui.global::<Prefs>();
+    prefs.set_palettes(ModelRc::new(VecModel::from(palette_infos(dark))));
+    prefs.set_accents(ModelRc::new(VecModel::from(accent_infos(dark))));
     let px = (48.0 * window::effective_scale(ui.window())).round().clamp(44.0, 192.0) as u32;
     theme.set_app_icon(super::icon::slint_image(&s.palette, px));
     theme.set_wordmark(super::icon::wordmark_slint_image(dark, wordmark_height_px(ui, s)));
@@ -209,15 +240,14 @@ fn apply_theme(ui: &AppWindow, s: &Settings) {
     theme.set_row_height(s.row_height());
 }
 
-fn palette_infos() -> Vec<PaletteInfo> {
+fn palette_infos(dark: bool) -> Vec<PaletteInfo> {
     palette::PALETTES
         .iter()
         .map(|p| {
-            let t = palette::tokens(p.id, palette::PALETTE_ACCENT);
+            let t = palette::tokens(p.id, palette::PALETTE_ACCENT, dark);
             PaletteInfo {
                 id: p.id.into(),
                 name: p.name.into(),
-                dark: p.dark,
                 canvas: color(t.canvas),
                 surface: color(t.chrome),
                 panel: color(t.panel),
@@ -230,7 +260,7 @@ fn palette_infos() -> Vec<PaletteInfo> {
         .collect()
 }
 
-fn accent_infos() -> Vec<AccentInfo> {
+fn accent_infos(dark: bool) -> Vec<AccentInfo> {
     std::iter::once(AccentInfo {
         id: palette::PALETTE_ACCENT.into(),
         name: "Palette default".into(),
@@ -239,7 +269,7 @@ fn accent_infos() -> Vec<AccentInfo> {
     .chain(palette::ACCENTS.iter().map(|a| AccentInfo {
         id: a.id.into(),
         name: a.name.into(),
-        color: color(a.dark),
+        color: color(if dark { a.dark } else { a.light }),
     }))
     .collect()
 }
@@ -247,6 +277,11 @@ fn accent_infos() -> Vec<AccentInfo> {
 pub fn write_prefs(ui: &AppWindow, s: &Settings) {
     let p = ui.global::<Prefs>();
     p.set_palette(s.palette.clone().into());
+    p.set_appearance(match s.appearance {
+        Appearance::System => 0,
+        Appearance::Light => 1,
+        Appearance::Dark => 2,
+    });
     p.set_accent(s.accent.clone().into());
     p.set_motion(match s.motion {
         Motion::Full => 0,
@@ -287,6 +322,11 @@ pub fn read_prefs(ui: &AppWindow, base: &Settings) -> Settings {
     let p = ui.global::<Prefs>();
     Settings {
         palette: p.get_palette().to_string(),
+        appearance: match p.get_appearance() {
+            1 => Appearance::Light,
+            2 => Appearance::Dark,
+            _ => Appearance::System,
+        },
         accent: p.get_accent().to_string(),
         motion: match p.get_motion() {
             1 => Motion::Reduced,
@@ -360,16 +400,17 @@ mod tests {
 
     #[test]
     fn palette_and_accent_lists() {
-        assert_eq!(palette_infos().len(), palette::PALETTES.len());
-        let a = accent_infos();
+        assert_eq!(palette_infos(true).len(), palette::PALETTES.len());
+        let a = accent_infos(true);
         assert_eq!(a.len(), palette::ACCENTS.len() + 1);
         assert_eq!(a[0].id.as_str(), palette::PALETTE_ACCENT);
     }
 
     #[test]
-    fn theme_colors_follow_palette() {
+    fn theme_colors_follow_light_and_dark() {
         let s = Settings {
-            palette: "daylight".into(),
+            palette: "graphite".into(),
+            appearance: Appearance::Light,
             ..Settings::default()
         };
         let c = theme_colors(&s);

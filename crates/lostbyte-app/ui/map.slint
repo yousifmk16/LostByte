@@ -81,7 +81,7 @@ export component MapView inherits Rectangle {
             font-family: root.faces[l.face];
             font-size: l.size * 1px;
             font-weight: l.weight;
-            color: l.on-shell ? #e8f2f3 : #0a2530;
+            color: l.on-shell ? Theme.text : Theme.ink;
         }
     }
     if root.has-hover && root.zoom-t >= 1: Rectangle {
@@ -91,7 +91,7 @@ export component MapView inherits Rectangle {
         height: parent.height * root.hover.h;
         border-width: 2px;
         border-radius: 3px;
-        border-color: #ffffff;
+        border-color: Theme.text;
     }
     touch := TouchArea {
         mouse-cursor: pointer;

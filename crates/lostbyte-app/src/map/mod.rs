@@ -19,25 +19,10 @@ pub struct Look {
     pub kinds: [[u8; 3]; crate::filetype::BUCKETS],
 }
 
-impl Default for Look {
-    fn default() -> Self {
-        Look {
-            ground: [0x0a, 0x25, 0x30],
-            shells: [[0x12, 0x38, 0x45], [0x1a, 0x47, 0x55], [0x23, 0x56, 0x66], [0x28, 0x5d, 0x6d]],
-            // In the order of `Bucket::ALL`.
-            kinds: [
-                [0xf7, 0x91, 0x79],
-                [0x93, 0xd6, 0xa3],
-                [0xf3, 0xac, 0xd2],
-                [0xdf, 0xb4, 0x8c],
-                [0xe6, 0xe4, 0xdc],
-                [0xba, 0xaa, 0xf4],
-                [0x5f, 0xca, 0xc5],
-                [0x8e, 0xc6, 0xef],
-                [0xa3, 0xb4, 0xbf],
-                [0x8f, 0xa9, 0xa5],
-            ],
-        }
+impl Look {
+    pub fn of(t: &crate::settings::palette::Tokens) -> Look {
+        let rgb = |c: crate::settings::palette::Rgb| [c.0, c.1, c.2];
+        Look { ground: rgb(t.canvas), shells: t.shells.map(rgb), kinds: Bucket::ALL.map(|b| b.rgb_in(t.dark)) }
     }
 }
 
@@ -194,6 +179,10 @@ mod tests {
         entry_hidden(name, parent, size, is_dir, false)
     }
 
+    fn look() -> Look {
+        Look::of(&crate::settings::Settings::default().tokens())
+    }
+
     fn sample() -> Tree {
         let mut v = vec![entry("C:\\", NO_PARENT, 0, true), entry("Videos", 0, 0, true), entry("Steam", 0, 0, true), entry("common", 2, 0, true)];
         v.push(entry("trip.mp4", 1, 5_000_000, false));
@@ -211,7 +200,7 @@ mod tests {
         let kinds = folder_kinds(&tree);
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for (w, h) in [(1u32, 1u32), (7, 300), (300, 7), (1060, 500), (2560, 1300)] {
-                let d = draw(&tree, &kinds, tree.root(), w, h, scale, &Look::default(), None);
+                let d = draw(&tree, &kinds, tree.root(), w, h, scale, &look(), None);
                 assert_eq!((d.image.width(), d.image.height()), (w, h));
                 for l in &d.lines {
                     assert!(l.x >= 0.0 && l.y >= 0.0 && l.w > 0.0, "{l:?}");
@@ -224,7 +213,7 @@ mod tests {
     #[test]
     fn names_a_run_of_folders_and_the_small_items() {
         let tree = sample();
-        let d = draw(&tree, &folder_kinds(&tree), tree.root(), 1200, 700, 1.0, &Look::default(), None);
+        let d = draw(&tree, &folder_kinds(&tree), tree.root(), 1200, 700, 1.0, &look(), None);
         assert!(d.lines.iter().any(|l| l.text == "Steam › common" && l.on_shell));
         assert!(d.lines.iter().any(|l| l.text == "trip.mp4" || l.text == "trip") && d.lines.iter().any(|l| l.size > 40.0));
         assert!(d.blocks.iter().any(|b| b.rest == 4000));
@@ -247,7 +236,7 @@ mod tests {
             let t = std::time::Instant::now();
             let mut n = (0, 0);
             for _ in 0..10 {
-                let d = draw(&tree, &kinds, tree.root(), w, h, 1.0, &Look::default(), None);
+                let d = draw(&tree, &kinds, tree.root(), w, h, 1.0, &look(), None);
                 n = (d.blocks.len(), d.lines.len());
             }
             println!("{w}x{h}: {:.1} ms, {} blocks, {} lines", t.elapsed().as_secs_f64() * 100.0, n.0, n.1);
