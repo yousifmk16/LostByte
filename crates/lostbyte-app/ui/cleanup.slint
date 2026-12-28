@@ -3,8 +3,8 @@
 // Rust side: src/cleanup.rs. Yellow means space you can get back, and nothing else.
 
 import { ListView } from "std-widgets.slint";
-import { Theme, ThemedButton, FocusRing, ShareBar } from "theme.slint";
-import { Glyph, BarButton, GainPart, GainState } from "shell.slint";
+import { Theme, ThemedButton, FocusRing, ShareBar, Again } from "theme.slint";
+import { Glyph, BarButton, GainPart, GainShown, GainState } from "shell.slint";
 import { ListSel } from "lists.slint";
 import { TempFilesState } from "temp_files.slint";
 import { ShrinkState } from "shrink.slint";
@@ -82,6 +82,7 @@ component Slab inherits Rectangle {
     in property <string> title;
     in property <string> note;
     in property <GainPart> part;
+    in property <GainShown> shown;
     // Nothing is known about this part before a scan.
     in property <bool> unknown;
     in property <int> index;
@@ -90,7 +91,9 @@ component Slab inherits Rectangle {
     property <color> ink: !root.part.any ? Theme.text-soft : root.on ? Theme.on-free : Theme.text;
     x: 0px;
     // The chosen one reaches the sheet.
-    width: root.room - (root.on ? 0px : 14px);
+    property <float> reach: on ? 1 : 0;
+    animate reach { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    width: root.room - (1 - root.reach) * 14px;
     border-top-left-radius: 8px;
     border-bottom-left-radius: 8px;
     border-top-right-radius: root.on ? 0px : 8px;
@@ -102,9 +105,8 @@ component Slab inherits Rectangle {
         : ta.has-hover ? Theme.free-soft.mix(Theme.free, 0.6) : Theme.free-soft;
     clip: true;
     animate background { duration: Theme.anim-fast; }
-    animate height { duration: 500ms * Theme.motion; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     accessible-role: tab;
-    accessible-label: root.title + ", " + amount.text;
+    accessible-label: root.title + ", " + (root.unknown ? "Scan first" : root.part.size);
     accessible-description: root.note;
     accessible-item-selected: root.on;
     accessible-action-default => { CleanState.slab-chosen(root.index); }
@@ -134,7 +136,7 @@ component Slab inherits Rectangle {
         x: parent.width - self.width - 16px;
         y: 10px;
         height: 28px;
-        text: root.unknown ? "Scan first" : root.part.size;
+        text: root.unknown ? "Scan first" : root.shown.size;
         font-size: root.unknown ? Theme.font-body : root.height > 110px ? 30px : Theme.font-large;
         font-weight: root.unknown ? 500 : 750;
         color: root.ink;
@@ -166,10 +168,10 @@ component Stack inherits Rectangle {
     property <length> least: 48px;
     property <length> gap: 4px;
     property <length> extra: max(0px, root.height - 4 * root.least - 3 * root.gap);
-    property <length> h0: root.least + root.extra * GainState.shrink.share;
-    property <length> h1: root.least + root.extra * GainState.builds.share;
-    property <length> h2: root.least + root.extra * GainState.temp.share;
-    property <length> h3: root.least + root.extra * GainState.bin.share;
+    property <length> h0: root.least + root.extra * GainState.shown[0].share;
+    property <length> h1: root.least + root.extra * GainState.shown[1].share;
+    property <length> h2: root.least + root.extra * GainState.shown[2].share;
+    property <length> h3: root.least + root.extra * GainState.shown[3].share;
     accessible-role: tab-list;
     accessible-label: "What you can get back";
     Slab {
@@ -181,6 +183,7 @@ component Stack inherits Rectangle {
         unknown: !root.has-tree;
         note: "Files get smaller and stay where they are.";
         part: GainState.shrink;
+        shown: GainState.shown[0];
     }
     Slab {
         index: 1;
@@ -191,6 +194,7 @@ component Stack inherits Rectangle {
         unknown: !root.has-tree;
         note: "Your build tools make them again.";
         part: GainState.builds;
+        shown: GainState.shown[1];
     }
     Slab {
         index: 2;
@@ -200,6 +204,7 @@ component Stack inherits Rectangle {
         title: "Temporary files";
         note: "Programs make them again.";
         part: GainState.temp;
+        shown: GainState.shown[2];
     }
     Slab {
         index: 3;
@@ -209,6 +214,7 @@ component Stack inherits Rectangle {
         title: "Recycle Bin";
         note: "Already deleted, but still taking up space.";
         part: GainState.bin;
+        shown: GainState.shown[3];
     }
 }
 
@@ -468,12 +474,15 @@ component Sheet inherits Rectangle {
         }
     }
 
+    // Another part: its words and rows come in anew.
+    again := Again { of: root.slab; }
     // The yellow edge that joins the chosen part to its sheet.
     Rectangle { x: 0px; width: 6px; background: root.has-part ? Theme.free : Theme.line; }
 
     VerticalLayout {
         padding-left: 6px;
         VerticalLayout {
+            opacity: again.here;
             padding-left: 20px;
             padding-right: 20px;
             padding-top: 16px;
@@ -573,6 +582,8 @@ component Sheet inherits Rectangle {
             }
             rows := ListView {
                 x: 8px;
+                y: (1 - again.here) * 10px;
+                opacity: again.here;
                 width: parent.width - 16px;
                 height: parent.height;
                 visible: root.slab != 3;
@@ -780,7 +791,7 @@ export component CleanUp inherits Rectangle {
         x: 16px;
         y: 0px;
         height: root.tight ? 58px : 72px;
-        text: GainState.any ? GainState.number : GainState.measuring ? "…" : "0";
+        text: GainState.any ? GainState.shown-number : GainState.measuring ? "…" : "0";
         font-size: root.tight ? 52px : 64px;
         font-weight: 750;
         color: Theme.text;
@@ -791,7 +802,7 @@ export component CleanUp inherits Rectangle {
     Text {
         x: big.x + big.width + 8px;
         y: big.y + big.height - self.height - (root.tight ? 8px : 11px);
-        text: GainState.any ? GainState.unit : "";
+        text: GainState.any ? GainState.shown-unit : "";
         font-size: root.tight ? 26px : 32px;
         font-weight: 700;
         color: Theme.text;

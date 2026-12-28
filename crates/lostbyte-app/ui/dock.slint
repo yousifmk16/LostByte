@@ -1,7 +1,7 @@
 // The row below the map: what could be freed, or what is selected and what can be done with it.
-import { Theme, ThemedButton, FocusRing } from "theme.slint";
+import { Theme, ThemedButton, FocusRing, Enter, Again } from "theme.slint";
 import { Tag } from "widgets.slint";
-import { Glyph, BarButton, GainPart, GainState } from "shell.slint";
+import { Glyph, BarButton, GainPart, GainShown, GainState } from "shell.slint";
 import { TempFilesState } from "temp_files.slint";
 import { Prefs } from "settings.slint";
 
@@ -30,6 +30,7 @@ export struct PickFacts {
 component Tile inherits Rectangle {
     in property <string> title;
     in property <GainPart> part;
+    in property <GainShown> shown;
     in property <bool> on;
     callback clicked();
     horizontal-stretch: 1;
@@ -65,7 +66,7 @@ component Tile inherits Rectangle {
         background: root.on ? Theme.on-free.with-alpha(0.2) : Theme.track;
         Rectangle {
             x: 0;
-            width: parent.width * clamp(root.part.share, 0, 1);
+            width: parent.width * clamp(root.shown.share, 0, 1);
             border-radius: 1.5px;
             background: root.on ? Theme.on-free : Theme.free;
         }
@@ -76,7 +77,7 @@ component Tile inherits Rectangle {
         padding-right: 8px;
         alignment: start;
         Text { text: root.title; color: root.on ? Theme.on-free : Theme.text-soft; font-size: Theme.font-small; overflow: elide; }
-        Text { text: root.part.size; color: root.on ? Theme.on-free : Theme.text; font-weight: 700; overflow: elide; }
+        Text { text: root.shown.size; color: root.on ? Theme.on-free : Theme.text; font-weight: 700; overflow: elide; }
     }
     FocusRing { visible: fs.has-focus; radius: 11px; }
 }
@@ -90,6 +91,10 @@ component DockButton inherits VerticalLayout {
     callback clicked();
     alignment: center;
     horizontal-stretch: 0;
+    property <float> here: 0;
+    init => { here = 1; }
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    opacity: Theme.animate ? root.here : 1;
     ThemedButton {
         width: self.min-width;
         text: root.text;
@@ -109,6 +114,10 @@ component DockIcon inherits VerticalLayout {
     callback clicked(length, length);
     alignment: center;
     horizontal-stretch: 0;
+    property <float> here: 0;
+    init => { here = 1; }
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    opacity: Theme.animate ? root.here : 1;
     b := BarButton {
         width: 36px;
         label: root.label;
@@ -156,246 +165,261 @@ export component Dock inherits Rectangle {
     property <int> state: scanning ? 1 : !has-tree ? 0 : pick.count > 0 ? 3 : 2;
     height: 88px;
     background: Theme.canvas;
+    clip: true;
+    lens-again := Again { of: root.lens; }
 
-    if root.state == 0: HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        spacing: 16px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 4px;
-            Text { text: "Nothing scanned yet"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
-            Text { text: "Pick a drive, or scan them all. A scan only reads. It changes nothing."; color: Theme.text-soft; font-size: Theme.font-small; overflow: elide; }
+    if root.state == 0: Enter {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 16px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 4px;
+                Text { text: "Nothing scanned yet"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                Text { text: "Pick a drive, or scan them all. A scan only reads. It changes nothing."; color: Theme.text-soft; font-size: Theme.font-small; overflow: elide; }
+            }
+            DockButton { text: "Scan all drives"; primary: true; clicked => { root.scan-all(); } }
         }
-        DockButton { text: "Scan all drives"; primary: true; clicked => { root.scan-all(); } }
     }
-    if root.state == 1: HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 16px;
-        spacing: 24px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            alignment: center;
-            spacing: 10px;
-            HorizontalLayout {
+    if root.state == 1: Enter {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 16px;
+            spacing: 24px;
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
                 spacing: 10px;
-                alignment: start;
-                Text { text: "Scanning"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
-                Text { text: root.scan-text; color: Theme.text-soft; vertical-alignment: center; }
-            }
-            Rectangle {
-                height: 6px;
-                border-radius: 3px;
-                background: Theme.track;
-                clip: true;
-                if root.scan-share >= 0: Rectangle {
-                    x: 0px;
-                    width: parent.width * root.scan-share;
-                    border-radius: 3px;
-                    background: Theme.text;
-                    opacity: 0.7;
-                    animate width { duration: Theme.animate ? 140ms : 0ms; }
+                HorizontalLayout {
+                    spacing: 10px;
+                    alignment: start;
+                    Text { text: "Scanning"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+                    Text { text: root.scan-text; color: Theme.text-soft; vertical-alignment: center; }
                 }
-                if root.scan-share < 0: Rectangle {
-                    x: Theme.animate ? (parent.width + self.width) * mod(animation-tick() / 1600ms, 1) - self.width : 0px;
-                    width: Theme.animate ? parent.width * 0.3 : parent.width;
+                Rectangle {
+                    height: 6px;
                     border-radius: 3px;
-                    background: Theme.text;
-                    opacity: 0.7;
+                    background: Theme.track;
+                    clip: true;
+                    if root.scan-share >= 0: Rectangle {
+                        x: 0px;
+                        width: parent.width * root.scan-share;
+                        border-radius: 3px;
+                        background: Theme.text;
+                        opacity: 0.7;
+                        animate width { duration: Theme.animate ? 140ms : 0ms; }
+                    }
+                    if root.scan-share < 0: Rectangle {
+                        x: Theme.animate ? (parent.width + self.width) * mod(animation-tick() / 1600ms, 1) - self.width : 0px;
+                        width: Theme.animate ? parent.width * 0.3 : parent.width;
+                        border-radius: 3px;
+                        background: Theme.text;
+                        opacity: 0.7;
+                    }
                 }
             }
         }
     }
-    if root.state == 2: HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 12px;
-        spacing: root.tight ? 12px : 24px;
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            width: max(sum.preferred-width, sum-label.preferred-width + 18px);
-            sum := Text {
-                text: GainState.any ? GainState.total : GainState.measuring ? "…" : "0 B";
-                font-size: root.tight ? 30px : 36px;
-                font-weight: 800;
-                color: Theme.dark ? Theme.free : Theme.text;
-            }
-            HorizontalLayout {
-                spacing: 7px;
-                Path {
-                    width: 10px;
-                    height: 10px;
-                    y: 4px;
-                    viewbox-width: 10;
-                    viewbox-height: 10;
-                    commands: "M10 0 L10 10 L0 10 Z";
-                    fill: Theme.free;
+    if root.state == 2: Enter {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 12px;
+            spacing: root.tight ? 12px : 24px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                width: max(sum-end.preferred-width, sum-label.preferred-width + 18px);
+                sum-end := Text { visible: false; height: 0px; text: GainState.any ? GainState.total : "0 B"; font-size: root.tight ? 30px : 36px; font-weight: 800; }
+                Text {
+                    text: GainState.any ? GainState.shown-total : GainState.measuring ? "…" : "0 B";
+                    font-size: root.tight ? 30px : 36px;
+                    font-weight: 800;
+                    color: Theme.dark ? Theme.free : Theme.text;
                 }
-                sum-label := Text { text: GainState.measuring ? "you could free so far" : "you could free"; font-size: Theme.font-small; color: Theme.text-soft; }
-            }
-        }
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            width: min(root.tight ? 460px : 620px, root.width - (root.tight ? 560px : 720px));
-            HorizontalLayout {
-                spacing: 8px;
-                Tile { title: "Shrink media"; part: GainState.shrink; on: root.lens == 1; clicked => { root.lens-chosen(1); } }
-                Tile { title: "Build folders"; part: GainState.builds; on: root.lens == 2; clicked => { root.lens-chosen(2); } }
-                Tile { title: "Temporary files"; part: GainState.temp; on: root.lens == 3; clicked => { root.lens-chosen(3); } }
-                Tile { title: "Recycle Bin"; part: GainState.bin; on: root.lens == 4; clicked => { root.lens-chosen(4); } }
-            }
-        }
-        Rectangle { horizontal-stretch: 1; }
-        if root.lens > 0 && !root.tight: VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            Text {
-                width: 230px;
-                text: root.lens == 1 ? "Videos, pictures and PDFs that can get smaller and stay where they are."
-                    : root.lens == 2 ? "Folders that your build tools make again when they need them."
-                    : root.lens == 3 ? "Files that Windows and apps left behind and make again."
-                    : "Already deleted. The space comes back when the bin is emptied.";
-                wrap: word-wrap;
-                font-size: Theme.font-small;
-                color: Theme.text-soft;
-            }
-        }
-        if root.lens > 0: DockButton {
-            text: root.lens == 1 ? "Open Shrink" : root.lens == 4 ? "Empty Recycle Bin…" : "Review and clean";
-            primary: true;
-            enabled: root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
-            clicked => {
-                if (root.lens == 4) { TempFilesState.bin-empty(); } else { root.open-page(root.lens == 1 ? 1 : 2); }
-            }
-        }
-        if root.lens > 0: DockIcon {
-            label: "Show the whole map again (Escape)";
-            commands: Icons-x.commands;
-            clicked => { root.lens-chosen(0); }
-        }
-        if root.lens == 0: VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 0;
-            BarButton {
-                height: 60px;
-                width: root.tight ? 132px : 178px;
-                label: root.lens-kind == "" ? (Prefs.treemap-color == 1 ? "Colors: age. Show the kinds of file" : "Colors: kinds of file. Show them") : "Only " + root.lens-kind + " is lit. Show the kinds of file";
-                clicked => { root.open-kinds(); }
-                VerticalLayout {
-                    padding-left: 12px;
-                    padding-right: 12px;
-                    alignment: center;
+                HorizontalLayout {
                     spacing: 7px;
-                    bar := Rectangle {
-                        height: 8px;
-                        border-radius: 2px;
-                        clip: true;
-                        HorizontalLayout {
-                            spacing: 1px;
-                            for k in root.kinds: Rectangle {
-                                horizontal-stretch: 0;
-                                width: max(1px, (bar.width - root.kinds.length * 1px) * k.share);
-                                background: root.lens-kind != "" && root.lens-kind != k.label ? k.color.with-alpha(0.2) : k.color;
+                    Path {
+                        width: 10px;
+                        height: 10px;
+                        y: 4px;
+                        viewbox-width: 10;
+                        viewbox-height: 10;
+                        commands: "M10 0 L10 10 L0 10 Z";
+                        fill: Theme.free;
+                    }
+                    sum-label := Text { text: GainState.measuring ? "you could free so far" : "you could free"; font-size: Theme.font-small; color: Theme.text-soft; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                width: min(root.tight ? 460px : 620px, root.width - (root.tight ? 560px : 720px));
+                HorizontalLayout {
+                    spacing: 8px;
+                    Tile { title: "Shrink media"; part: GainState.shrink; shown: GainState.shown[0]; on: root.lens == 1; clicked => { root.lens-chosen(1); } }
+                    Tile { title: "Build folders"; part: GainState.builds; shown: GainState.shown[1]; on: root.lens == 2; clicked => { root.lens-chosen(2); } }
+                    Tile { title: "Temporary files"; part: GainState.temp; shown: GainState.shown[2]; on: root.lens == 3; clicked => { root.lens-chosen(3); } }
+                    Tile { title: "Recycle Bin"; part: GainState.bin; shown: GainState.shown[3]; on: root.lens == 4; clicked => { root.lens-chosen(4); } }
+                }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            if root.lens > 0 && !root.tight: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                property <float> here: 0;
+                init => { here = 1; }
+                animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+                opacity: Theme.animate ? min(self.here, lens-again.here) : 1;
+                Text {
+                    width: 230px;
+                    text: root.lens == 1 ? "Videos, pictures and PDFs that can get smaller and stay where they are."
+                        : root.lens == 2 ? "Folders that your build tools make again when they need them."
+                        : root.lens == 3 ? "Files that Windows and apps left behind and make again."
+                        : "Already deleted. The space comes back when the bin is emptied.";
+                    wrap: word-wrap;
+                    font-size: Theme.font-small;
+                    color: Theme.text-soft;
+                }
+            }
+            if root.lens > 0: DockButton {
+                text: root.lens == 1 ? "Open Shrink" : root.lens == 4 ? "Empty Recycle Bin…" : "Review and clean";
+                primary: true;
+                enabled: root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
+                clicked => {
+                    if (root.lens == 4) { TempFilesState.bin-empty(); } else { root.open-page(root.lens == 1 ? 1 : 2); }
+                }
+            }
+            if root.lens > 0: DockIcon {
+                label: "Show the whole map again (Escape)";
+                commands: Icons-x.commands;
+                clicked => { root.lens-chosen(0); }
+            }
+            if root.lens == 0: VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 0;
+                BarButton {
+                    height: 60px;
+                    width: root.tight ? 132px : 178px;
+                    label: root.lens-kind == "" ? (Prefs.treemap-color == 1 ? "Colors: age. Show the kinds of file" : "Colors: kinds of file. Show them") : "Only " + root.lens-kind + " is lit. Show the kinds of file";
+                    clicked => { root.open-kinds(); }
+                    VerticalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        alignment: center;
+                        spacing: 7px;
+                        bar := Rectangle {
+                            height: 8px;
+                            border-radius: 2px;
+                            clip: true;
+                            HorizontalLayout {
+                                spacing: 1px;
+                                for k in root.kinds: Rectangle {
+                                    horizontal-stretch: 0;
+                                    width: max(1px, (bar.width - root.kinds.length * 1px) * k.share);
+                                    background: root.lens-kind != "" && root.lens-kind != k.label ? k.color.with-alpha(0.2) : k.color;
+                                }
                             }
                         }
+                        Text {
+                            text: root.lens-kind != "" ? "Only " + root.lens-kind : Prefs.treemap-color == 1 ? "Colors: age" : root.tight ? "Kinds of file" : "Colors: kinds of file";
+                            font-size: Theme.font-small;
+                            color: Theme.text-soft;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.state == 3: Enter {
+        HorizontalLayout {
+            padding-left: 16px;
+            padding-right: 12px;
+            spacing: 8px;
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                spacing: 2px;
+                HorizontalLayout {
+                    spacing: 10px;
+                    if root.pick.count == 1: VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 12px; height: 12px; border-radius: 2px; background: root.pick.swatch; }
                     }
                     Text {
-                        text: root.lens-kind != "" ? "Only " + root.lens-kind : Prefs.treemap-color == 1 ? "Colors: age" : root.tight ? "Kinds of file" : "Colors: kinds of file";
+                        text: root.pick.count == 1 ? root.pick.name : root.pick.count + " selected";
+                        font-size: Theme.font-large;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                        accessible-role: AccessibleRole.text;
+                    }
+                    Text { text: root.pick.size; font-size: Theme.font-large; color: Theme.text; horizontal-stretch: 0; }
+                    if root.tag != "" && root.pick.count == 1: VerticalLayout {
+                        alignment: center;
+                        Tag { text: root.tag; kind: root.tag-kind == 1 ? 3 : root.tag-kind == 2 ? 0 : root.tag-kind == 4 ? 1 : 2; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        min-width: 0px;
+                        text: root.pick.count == 1 && !root.tight ? root.pick.meta : "";
                         font-size: Theme.font-small;
                         color: Theme.text-soft;
                         overflow: elide;
+                        vertical-alignment: center;
                     }
                 }
-            }
-        }
-    }
-    if root.state == 3: HorizontalLayout {
-        padding-left: 16px;
-        padding-right: 12px;
-        spacing: 8px;
-        VerticalLayout {
-            alignment: center;
-            horizontal-stretch: 1;
-            spacing: 2px;
-            HorizontalLayout {
-                spacing: 10px;
-                if root.pick.count == 1: VerticalLayout {
-                    alignment: center;
-                    Rectangle { width: 12px; height: 12px; border-radius: 2px; background: root.pick.swatch; }
-                }
                 Text {
-                    text: root.pick.count == 1 ? root.pick.name : root.pick.count + " selected";
-                    font-size: Theme.font-large;
-                    font-weight: 700;
-                    color: Theme.text;
+                    // Two lines: this says what a delete would break.
+                    height: 42px;
+                    text: root.pick.whole ? "A whole drive or the whole scan cannot be deleted. Pick something inside it to act on."
+                        : root.pick.count > 1 ? root.pick.meta
+                        : root.what == "" ? (root.tight ? root.pick.meta : root.pick.is-dir ? "Nothing special is known about this folder." : "")
+                        : root.breaks == "" ? root.what : root.what + " " + root.breaks;
+                    wrap: word-wrap;
                     overflow: elide;
+                    font-size: Theme.font-small;
+                    color: root.tag-kind == 1 && root.pick.count == 1 ? Theme.danger : Theme.text-soft;
                     accessible-role: AccessibleRole.text;
                 }
-                Text { text: root.pick.size; font-size: Theme.font-large; color: Theme.text; horizontal-stretch: 0; }
-                if root.tag != "" && root.pick.count == 1: VerticalLayout {
-                    alignment: center;
-                    Tag { text: root.tag; kind: root.tag-kind == 1 ? 3 : root.tag-kind == 2 ? 0 : root.tag-kind == 4 ? 1 : 2; }
-                }
-                Text {
-                    horizontal-stretch: 1;
-                    min-width: 0px;
-                    text: root.pick.count == 1 && !root.tight ? root.pick.meta : "";
-                    font-size: Theme.font-small;
-                    color: Theme.text-soft;
-                    overflow: elide;
-                    vertical-alignment: center;
-                }
             }
-            Text {
-                // Two lines: this says what a delete would break.
-                height: 42px;
-                text: root.pick.whole ? "A whole drive or the whole scan cannot be deleted. Pick something inside it to act on."
-                    : root.pick.count > 1 ? root.pick.meta
-                    : root.what == "" ? (root.tight ? root.pick.meta : root.pick.is-dir ? "Nothing special is known about this folder." : "")
-                    : root.breaks == "" ? root.what : root.what + " " + root.breaks;
-                wrap: word-wrap;
-                overflow: elide;
-                font-size: Theme.font-small;
-                color: root.tag-kind == 1 && root.pick.count == 1 ? Theme.danger : Theme.text-soft;
-                accessible-role: AccessibleRole.text;
+            if root.can-uninstall && root.pick.count == 1: DockButton {
+                text: "Uninstall…";
+                hint: "Run the selected program's own uninstaller";
+                primary: true;
+                enabled: !TempFilesState.busy;
+                clicked => { root.uninstall(); }
             }
-        }
-        if root.can-uninstall && root.pick.count == 1: DockButton {
-            text: "Uninstall…";
-            hint: "Run the selected program's own uninstaller";
-            primary: true;
-            enabled: !TempFilesState.busy;
-            clicked => { root.uninstall(); }
-        }
-        if root.fix-text != "" && root.pick.count == 1: DockButton { text: root.fix-text; primary: !root.can-uninstall; clicked => { root.fix(); } }
-        if root.pick.can-shrink && !root.pick.whole: DockButton {
-            text: "Add to Shrink";
-            primary: !root.can-uninstall && root.fix-text == "";
-            clicked => { root.act("shrink-list", 0px, 0px); }
-        }
-        if root.pick.count == 1: DockButton {
-            text: root.pick.is-dir ? "Go in" : "Preview";
-            clicked => { root.act(root.pick.is-dir ? "enter" : "preview", 0px, 0px); }
-        }
-        if !root.tight: DockButton { text: "Open in Explorer"; clicked => { root.act("explorer", 0px, 0px); } }
-        if !root.pick.whole: DockButton {
-            text: "Recycle Bin…";
-            hint: "Move the selection to the Recycle Bin";
-            danger: true;
-            enabled: !TempFilesState.busy;
-            clicked => { root.recycle(); }
-        }
-        DockIcon {
-            label: "More actions";
-            dots: true;
-            clicked(x, y) => { root.act("menu", x, y); }
-        }
-        DockIcon {
-            label: "Clear the selection (Escape)";
-            commands: Icons-x.commands;
-            clicked => { root.act("clear", 0px, 0px); }
+            if root.fix-text != "" && root.pick.count == 1: DockButton { text: root.fix-text; primary: !root.can-uninstall; clicked => { root.fix(); } }
+            if root.pick.can-shrink && !root.pick.whole: DockButton {
+                text: "Add to Shrink";
+                primary: !root.can-uninstall && root.fix-text == "";
+                clicked => { root.act("shrink-list", 0px, 0px); }
+            }
+            if root.pick.count == 1: DockButton {
+                text: root.pick.is-dir ? "Go in" : "Preview";
+                clicked => { root.act(root.pick.is-dir ? "enter" : "preview", 0px, 0px); }
+            }
+            if !root.tight: DockButton { text: "Open in Explorer"; clicked => { root.act("explorer", 0px, 0px); } }
+            if !root.pick.whole: DockButton {
+                text: "Recycle Bin…";
+                hint: "Move the selection to the Recycle Bin";
+                danger: true;
+                enabled: !TempFilesState.busy;
+                clicked => { root.recycle(); }
+            }
+            DockIcon {
+                label: "More actions";
+                dots: true;
+                clicked(x, y) => { root.act("menu", x, y); }
+            }
+            DockIcon {
+                label: "Clear the selection (Escape)";
+                commands: Icons-x.commands;
+                clicked => { root.act("clear", 0px, 0px); }
+            }
         }
     }
 }

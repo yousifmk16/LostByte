@@ -275,6 +275,9 @@ pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
     };
     ui.set_lens(lens.tile());
     ui.set_lens_kind(if let Lens::Kind(k) = lens { k.label().into() } else { Default::default() });
+    if let Ok(tile @ 1..=4) = usize::try_from(lens.tile()) {
+        crate::gain::count_again(ui, tile - 1);
+    }
     if lens != Lens::None {
         lists::clear(TREE);
         app.borrow_mut().map.at = None;

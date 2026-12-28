@@ -208,12 +208,12 @@ component ChangeRow inherits Rectangle {
 }
 
 component PendingCard inherits Card {
-    property <bool> shown;
+    property <float> here: 0;
     vertical-stretch: 0;
     clip: true;
-    opacity: shown ? 1 : 0;
-    animate opacity { duration: Theme.anim; easing: ease-out; }
-    init => { shown = true; }
+    opacity: here;
+    animate here { duration: Theme.anim; easing: ease-out; }
+    init => { here = 1; }
     Rectangle {
         x: 0;
         width: 3px;

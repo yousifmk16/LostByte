@@ -39,15 +39,18 @@ export component Chevron inherits Path {
     LineTo { x: 6 - 2 * cos(a) - 4 * sin(a); y: 6 - 2 * sin(a) + 4 * cos(a); }
 }
 
-// Popup body: panel color, crisp edge, and a fast drop-in without CPU blur or opacity layers.
+// Popup body: panel color, crisp edge, and a fast drop-in.
 export component PopBody inherits Rectangle {
-    property <bool> shown;
-    init => { shown = true; }
+    // Where it comes from: above its place, or below for one that opens upwards.
+    in property <length> lift: -10px;
+    property <float> here: 0;
+    init => { here = 1; }
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     Rectangle {
-        y: root.shown || Theme.motion == 0 ? 0px : -6px;
+        y: Theme.animate ? (1 - root.here) * root.lift : 0px;
         width: parent.width;
         height: parent.height;
-        animate y { duration: Theme.anim-enter; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+        opacity: Theme.animate ? root.here : 1;
         background: Theme.c.panel;
         border-radius: 12px;
         border-width: 1px;
@@ -452,6 +455,12 @@ export struct GainPart {
     ticked-count: int,
 }
 
+// A part as it is on show: while numbers count, on the way to the real one.
+export struct GainShown {
+    size: string,
+    share: float,
+}
+
 export global GainState {
     in property <string> total;
     // The same in two pieces, for the large type.
@@ -463,6 +472,11 @@ export global GainState {
     in property <GainPart> builds;
     in property <GainPart> temp;
     in property <GainPart> bin;
+    // The same for the eye. What is read aloud and what buttons do goes by the ones above.
+    in property <string> shown-total;
+    in property <string> shown-number;
+    in property <string> shown-unit;
+    in property <[GainShown]> shown: [{}, {}, {}, {}];
 }
 
 component AppMenuRow inherits Rectangle {
@@ -594,7 +608,7 @@ export component StatusLine inherits Rectangle {
             accessible-role: AccessibleRole.text;
         }
         if GainState.any && root.show-total: Text {
-            text: GainState.total + " you could free" + (GainState.measuring ? " so far" : "");
+            text: GainState.shown-total + " you could free" + (GainState.measuring ? " so far" : "");
             vertical-alignment: center;
             color: Theme.text;
             font-weight: 600;

@@ -367,10 +367,12 @@ export component OpStrip inherits Card {
 }
 
 export component ConfirmDialog inherits Rectangle {
-    property <bool> shown;
+    // From 0 to 1. Set, not bound: a binding first read after `init` would start at its end.
+    property <float> here: 0;
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     // Dim the page and swallow clicks behind the dialog.
-    background: Theme.c.canvas.with-alpha(shown ? 0.72 : 0);
-    animate background { duration: Theme.anim-fast; }
+    // Dim at once: fading the whole window would cost a full picture every time.
+    background: Theme.c.canvas.with-alpha(0.72);
     TouchArea { }
     keys := FocusScope {
         key-pressed(e) => {
@@ -381,8 +383,8 @@ export component ConfirmDialog inherits Rectangle {
             width: min(520px, root.width - 48px);
             height: body.preferred-height;
             x: (root.width - self.width) / 2;
-            y: (root.height - self.height) / 2 + (root.shown ? 0px : 10px);
-            animate y { duration: Theme.anim-fast; easing: ease-out; }
+            y: (root.height - self.height) / 2 + (1 - root.here) * 14px;
+            opacity: root.here;
             background: Theme.c.panel;
             border-radius: Theme.radius-card + 2px;
             border-width: 1px;
@@ -476,7 +478,7 @@ export component ConfirmDialog inherits Rectangle {
         }
     }
     init => {
-        shown = true;
+        here = 1;
         cancel-btn.focus();
     }
 }
