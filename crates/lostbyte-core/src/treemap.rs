@@ -233,6 +233,127 @@ pub fn hit(blocks: &[Block], x: f32, y: f32) -> Option<&Block> {
     blocks.iter().filter(|b| b.rect.contains(x, y)).max_by_key(|b| b.depth)
 }
 
+/// Sizes of [`layout_nested`], all in the pixels of `bounds`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nest {
+    /// Space on each side of the blocks at the top, and of those further in.
+    pub gap_top: f32,
+    pub gap: f32,
+    /// Height of the name strip of an opened folder at the top, and further in.
+    pub head_top: f32,
+    pub head: f32,
+    /// Space between an opened folder's edge and what is in it.
+    pub inset: f32,
+    /// A folder block smaller than this is not opened.
+    pub open_w: f32,
+    pub open_h: f32,
+    /// Items that would get less area than this share one block.
+    pub min_area: f32,
+}
+
+/// One rectangle of [`layout_nested`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Nested {
+    pub rect: Rect,
+    /// The item, or for a block of small items the folder they are in.
+    pub node: NodeId,
+    /// The folder whose contents are shown: `node`, or the last of a run of folders that each
+    /// hold nothing but the next one.
+    pub end: NodeId,
+    pub depth: u16,
+    /// Drawn as a frame with a name strip of this height and its contents below it.
+    pub head: Option<f32>,
+    /// How many small items share this block; 0 for an item with its own block.
+    pub rest: u32,
+    pub size: u64,
+}
+
+/// Lays out `focus` as nested frames: every folder that is big enough shows its name above its
+/// own contents. Items too small to see share one block per folder, so the number of blocks
+/// depends on the area, not on the number of files. `focus` itself gets no block.
+/// `vis` as in [`layout_with_visible`].
+pub fn layout_nested(tree: &Tree, focus: NodeId, bounds: Rect, nest: &Nest, vis: Option<&[u64]>) -> Vec<Nested> {
+    let mut out = Vec::new();
+    if tree.is_empty() || bounds.w <= 0.0 || bounds.h <= 0.0 || (vis.is_some() && tree.node(focus).hidden) {
+        return out;
+    }
+    // The gap of the outermost blocks falls outside, so that they touch the edges.
+    let g = nest.gap_top;
+    let r = Rect { x: bounds.x - g, y: bounds.y - g, w: bounds.w + 2.0 * g, h: bounds.h + 2.0 * g };
+    nest_into(tree, focus, r, 0, nest, vis, &mut out);
+    out
+}
+
+fn nest_into(tree: &Tree, folder: NodeId, r: Rect, depth: u16, nest: &Nest, vis: Option<&[u64]>, out: &mut Vec<Nested>) {
+    let size_of = |id: NodeId| vis.map_or_else(|| tree.node(id).size, |v| node_visible_size(tree, v, id));
+    let mut items: Vec<(NodeId, u64)> =
+        tree.shown_children(folder, vis.is_none()).map(|c| (c, size_of(c))).filter(|c| c.1 > 0).collect();
+    if items.is_empty() {
+        return;
+    }
+    if vis.is_some() {
+        items.sort_unstable_by_key(|c| std::cmp::Reverse(c.1));
+    }
+    let total: f64 = items.iter().map(|c| c.1 as f64).sum();
+    let per_byte = r.w as f64 * r.h as f64 / total;
+    let own = items.partition_point(|c| c.1 as f64 * per_byte >= f64::from(nest.min_area));
+    // One small item alone keeps its own block.
+    let own = if items.len() - own == 1 { items.len() } else { own };
+    let rest = (items.len() - own) as u32;
+    if rest > 0 {
+        let size = items[own..].iter().fold(0u64, |s, c| s.saturating_add(c.1));
+        items.truncate(own);
+        items.push((folder, size));
+    }
+    let areas: Vec<f64> = items.iter().map(|c| c.1 as f64 * per_byte).collect();
+    let g = if depth == 0 { nest.gap_top } else { nest.gap };
+    for (b, i) in squarify(&areas, r) {
+        let rect = Rect { x: b.x + g, y: b.y + g, w: b.w - 2.0 * g, h: b.h - 2.0 * g };
+        if rect.w <= 0.0 || rect.h <= 0.0 {
+            continue;
+        }
+        let (node, size) = items[i];
+        if rest > 0 && i == own {
+            out.push(Nested { rect, node, end: node, depth, head: None, rest, size });
+            continue;
+        }
+        let end = last_of_run(tree, node, vis);
+        let head = if depth == 0 { nest.head_top } else { nest.head };
+        let open = tree.node(end).is_dir
+            && rect.w >= nest.open_w
+            && rect.h >= nest.open_h
+            && tree.shown_children(end, vis.is_none()).any(|c| size_of(c) > 0);
+        out.push(Nested { rect, node, end, depth, head: open.then_some(head), rest: 0, size });
+        if open {
+            let inner = Rect {
+                x: rect.x + nest.inset,
+                y: rect.y + head,
+                w: rect.w - 2.0 * nest.inset,
+                h: rect.h - head - nest.inset,
+            };
+            nest_into(tree, end, inner, depth + 1, nest, vis, out);
+        }
+    }
+}
+
+/// Follows folders that hold nothing but one other folder; see [`Nested::end`].
+pub fn last_of_run(tree: &Tree, mut id: NodeId, vis: Option<&[u64]>) -> NodeId {
+    while tree.node(id).is_dir {
+        let mut kids = tree.shown_children(id, vis.is_none());
+        match (kids.next(), kids.next()) {
+            (Some(only), None) if tree.node(only).is_dir => id = only,
+            _ => break,
+        }
+    }
+    id
+}
+
+/// The block at a pixel position (the innermost one), if any.
+pub fn hit_nested(blocks: &[Nested], x: f32, y: f32) -> Option<&Nested> {
+    // A folder comes before what is in it, and blocks beside each other do not overlap.
+    blocks.iter().rev().find(|b| b.rect.contains(x, y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -318,5 +439,89 @@ mod tests {
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].node, 1);
         assert!(blocks[0].leaf);
+    }
+
+    const NEST: Nest =
+        Nest { gap_top: 3.0, gap: 1.0, head_top: 30.0, head: 22.0, inset: 2.0, open_w: 96.0, open_h: 62.0, min_area: 300.0 };
+
+    /// A folder tree with `n` files in each of some nested folders.
+    fn nested_tree(n: u32) -> Tree {
+        let mut v = vec![entry("C:\\", NO_PARENT, 0, true, false)];
+        for (name, parent) in [("Users", 0), ("me", 1), ("Videos", 2), ("Games", 0), ("Windows", 0), ("Temp", 5)] {
+            v.push(entry(name, parent, 0, true, false));
+        }
+        for i in 0..n {
+            for parent in [2, 3, 4, 5, 6] {
+                v.push(entry(&format!("f{i}.bin"), parent, u64::from(i * i % 977 + 1) * u64::from(parent), false, i % 7 == 0));
+            }
+        }
+        Tree::build(v, 0)
+    }
+
+    #[test]
+    fn nested_blocks_stay_inside_and_apart() {
+        for n in [1u32, 5, 60, 3000] {
+            let tree = nested_tree(n);
+            let vis = visible_sizes(&tree, tree.root());
+            for (w, h) in [(1440.0, 760.0), (500.0, 700.0), (120.0, 90.0), (20.0, 9.0)] {
+                for vis in [None, Some(vis.as_slice())] {
+                    let r = Rect { x: 0.0, y: 0.0, w, h };
+                    let blocks = layout_nested(&tree, tree.root(), r, &NEST, vis);
+                    // The frames open around the block being checked.
+                    let mut open: Vec<usize> = Vec::new();
+                    for (i, b) in blocks.iter().enumerate() {
+                        open.truncate(b.depth as usize);
+                        let outer = open.last().map_or(r, |&p| {
+                            let f = &blocks[p];
+                            let head = f.head.expect("only frames hold blocks");
+                            Rect { x: f.rect.x, y: f.rect.y + head, w: f.rect.w, h: f.rect.h - head }
+                        });
+                        let (a, o) = (b.rect, outer);
+                        assert!(a.x >= o.x - 0.02 && a.y >= o.y - 0.02, "{a:?} in {o:?}");
+                        assert!(a.x + a.w <= o.x + o.w + 0.02 && a.y + a.h <= o.y + o.h + 0.02, "{a:?} in {o:?}");
+                        for c in blocks[..i].iter().filter(|c| c.depth == b.depth) {
+                            let apart = a.x + a.w <= c.rect.x + 0.02
+                                || c.rect.x + c.rect.w <= a.x + 0.02
+                                || a.y + a.h <= c.rect.y + 0.02
+                                || c.rect.y + c.rect.h <= a.y + 0.02;
+                            assert!(apart, "{a:?} over {:?}", c.rect);
+                        }
+                        if b.head.is_some() {
+                            open.push(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn small_items_share_a_block_and_nothing_is_lost() {
+        let tree = nested_tree(20_000);
+        let blocks = layout_nested(&tree, tree.root(), Rect { x: 0.0, y: 0.0, w: 1440.0, h: 760.0 }, &NEST, None);
+        assert!(blocks.len() < 1440 * 760 / 300 * 2, "{} blocks", blocks.len());
+        let top: u64 = blocks.iter().filter(|b| b.depth == 0).map(|b| b.size).sum();
+        assert_eq!(top, tree.node(tree.root()).size);
+        let shared = blocks.iter().find(|b| b.rest > 0).expect("a block of small items");
+        assert!(shared.rest > 1 && tree.node(shared.node).is_dir);
+    }
+
+    #[test]
+    fn a_run_of_single_folders_is_one_block() {
+        let tree = Tree::build(
+            vec![
+                entry("D:\\", NO_PARENT, 0, true, false),
+                entry("SteamLibrary", 0, 0, true, false),
+                entry("steamapps", 1, 0, true, false),
+                entry("a.pak", 2, 900, false, false),
+                entry("b.pak", 2, 100, false, false),
+            ],
+            0,
+        );
+        let blocks = layout_nested(&tree, tree.root(), Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 }, &NEST, None);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!((blocks[0].node, blocks[0].end), (1, 2));
+        assert_eq!(tree.name(hit_nested(&blocks, 20.0, 200.0).unwrap().node), "a.pak");
+        assert_eq!(hit_nested(&blocks, 20.0, 10.0).unwrap().node, 1);
     }
 }

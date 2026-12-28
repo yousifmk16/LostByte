@@ -2698,6 +2698,7 @@ dependencies = [
  "slint-build",
  "tempfile",
  "tiny-skia 0.12.0",
+ "ttf-parser",
  "windows",
  "windows-sys 0.61.2",
 ]

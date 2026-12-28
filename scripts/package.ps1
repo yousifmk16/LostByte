@@ -3,7 +3,7 @@
 #   dist\LostByte\lostbyte.exe
 #   dist\LostByte\qpdf\qpdf.exe + its DLLs          (found by the app in its "qpdf" subfolder)
 #   dist\LostByte\ffmpeg\ffmpeg.exe, ffprobe.exe    (bundled by default; omitted with -Slim)
-#   dist\LostByte\licenses\...                      (LostByte, qpdf, and FFmpeg licenses)
+#   dist\LostByte\licenses\...                      (LostByte, font, qpdf, and FFmpeg licenses)
 # Usage: powershell -ExecutionPolicy Bypass -File scripts\package.ps1 [-Zip] [-SkipBuild] [-Slim]
 #        [-FfmpegDir <folder with ffmpeg.exe>] [-QpdfDir <folder with qpdf.exe>]
 param(
@@ -73,6 +73,7 @@ if ($bundleFfmpeg) {
 $qpLicense = Join-Path (Split-Path -Parent $qpDir) 'share\doc\qpdf\manual-html\_sources\license.rst.txt'
 if (Test-Path $qpLicense) { Copy-Item $qpLicense "$out\licenses\qpdf-LICENSE.txt" }
 Copy-Item (Join-Path $PSScriptRoot 'licenses\Apache-2.0.txt') "$out\licenses\Apache-2.0.txt"
+Copy-Item (Join-Path $root 'crates\lostbyte-app\ui\fonts\OFL-*.txt') "$out\licenses"
 
 $qpVersion = (& "$qpDir\qpdf.exe" --version 2>$null | Select-Object -First 1)
 if ($bundleFfmpeg) {

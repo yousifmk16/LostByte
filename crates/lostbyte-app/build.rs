@@ -3,6 +3,8 @@ fn main() {
     let config = slint_build::CompilerConfiguration::new().with_style("fluent".into());
     slint_build::compile_with_config("ui/app.slint", config).expect("Slint UI failed to compile");
 
+    write_letter_widths();
+
     println!("cargo:rerun-if-changed=assets/lostbyte.ico");
     println!("cargo:rerun-if-changed=assets/lostbyte.rc");
 
@@ -24,6 +26,39 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=-mwindows");
         }
     }
+}
+
+/// Letter widths of the fonts that name the map's blocks, for `src/map/labels.rs`: the names
+/// are fitted into their blocks without asking the window for text sizes.
+fn write_letter_widths() {
+    use std::fmt::Write;
+    const FONTS: [&str; 6] = ["Expanded-ExtraBold", "SemiExpanded-ExtraBold", "-ExtraBold", "SemiCondensed-ExtraBold", "Condensed-ExtraBold", ""];
+    let mut out = String::new();
+    let chars: Vec<char> = ('\u{20}'..='\u{24f}').chain('\u{2010}'..='\u{203a}').collect();
+    let _ = writeln!(out, "/// In thousandths of the font size; 0 = not in the font.\npub static LETTERS: [(char, [u16; 6]); {}] = [", chars.len());
+    let files = FONTS.map(|f| {
+        let path = format!("ui/fonts/MonaSans{f}.ttf");
+        println!("cargo:rerun-if-changed={path}");
+        std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
+    });
+    let mut faces: Vec<ttf_parser::Face> = files.iter().map(|d| ttf_parser::Face::parse(d, 0).expect("font file")).collect();
+    // The text font has every weight in one file; bold is its widest on the map.
+    let text = faces.last_mut().expect("a text font");
+    text.set_variation(ttf_parser::Tag::from_bytes(b"wght"), 700.0).expect("weights");
+    for c in chars {
+        let w: Vec<u16> = faces
+            .iter()
+            .map(|f| {
+                let units = f32::from(f.units_per_em());
+                let adv = f.glyph_index(c).and_then(|g| f.glyph_hor_advance(g)).unwrap_or(0);
+                (f32::from(adv) / units * 1000.0).ceil() as u16
+            })
+            .collect();
+        let _ = writeln!(out, "    ({c:?}, {w:?}),");
+    }
+    out.push_str("];\n");
+    let dir = std::env::var("OUT_DIR").expect("OUT_DIR");
+    std::fs::write(std::path::Path::new(&dir).join("letters.rs"), out).expect("write letters.rs");
 }
 
 fn embed_windows_icon(target_env: &str) {

@@ -7,6 +7,7 @@ import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
+import { MapView, MapLine, Frac } from "map.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
@@ -75,13 +76,6 @@ export struct PlaceItem {
     detail: string,
     value: string,
     kind: int,
-}
-
-export struct Frac {
-    l: float,
-    t: float,
-    w: float,
-    h: float,
 }
 
 global Metrics {
@@ -630,8 +624,11 @@ export component AppWindow inherits Window {
     in property <string> treemap-info;
     // Size of what Windows marks hidden in this scan, for the Show hidden files switch.
     in property <string> hidden-text;
-    out property <length> treemap-width: tm-area.width;
-    out property <length> treemap-height: tm-area.height;
+    // The two-mode interface, shown instead of the Analyze page while it is being built.
+    in property <bool> new-ui;
+    in property <[MapLine]> map-lines;
+    out property <length> treemap-width: new-ui ? map.width : tm-area.width;
+    out property <length> treemap-height: new-ui ? map.height : tm-area.height;
     out property <length> frame-header: Metrics.frame-header;
 
     in property <[TypeRow]> types;
@@ -1399,8 +1396,43 @@ export component AppWindow inherits Window {
                     about => { about-popup.show(); }
                 }
             }
+            Rectangle {
+                visible: root.page == 0 && root.new-ui;
+                background: #0a2530;
+                map := MapView {
+                    x: 8px;
+                    y: 0px;
+                    width: parent.width - 16px;
+                    height: parent.height - 36px;
+                    picture: root.treemap-image;
+                    previous: root.treemap-prev;
+                    lines: root.map-lines;
+                    zoom-t: root.zoom-t;
+                    zoom-out: root.zoom-out;
+                    zoom-from: root.zoom-from;
+                    hover: root.hover-block;
+                    has-hover: root.has-hover-block;
+                    changed width => { if (root.new-ui) { root.treemap-resized(); } }
+                    changed height => { if (root.new-ui) { root.treemap-resized(); } }
+                    moved(x, y) => { root.treemap-hover(x, y); }
+                    left => { root.treemap-left(); }
+                    clicked(x, y) => { root.treemap-clicked(x, y); }
+                }
+                HorizontalLayout {
+                    x: 16px;
+                    y: parent.height - 34px;
+                    width: parent.width - 32px;
+                    height: 32px;
+                    spacing: 16px;
+                    padding-top: 2px;
+                    ThemedButton { width: 60px; height: 28px; text: "Up"; enabled: root.can-go-up; clicked => { root.go-up(); } }
+                    Text { text: root.focus-path; color: #e8f2f3; font-size: 14px; vertical-alignment: center; }
+                    Text { horizontal-stretch: 1; text: root.hover-name == "" ? "" : root.hover-name + ", " + root.hover-size; color: #c0d5da; font-size: 14px; vertical-alignment: center; overflow: elide; }
+                    Text { text: root.treemap-info; color: #c0d5da; font-size: 14px; vertical-alignment: center; }
+                }
+            }
             analyze := Rectangle {
-                visible: root.page == 0;
+                visible: root.page == 0 && !root.new-ui;
                 VerticalLayout {
                     padding-left: 30px;
                     padding-right: 30px;
@@ -1973,8 +2005,8 @@ export component AppWindow inherits Window {
                                     background: Theme.canvas;
                                     border-radius: 8px;
                                     clip: true;
-                                    changed width => { root.treemap-resized(); }
-                                    changed height => { root.treemap-resized(); }
+                                    changed width => { if (!root.new-ui) { root.treemap-resized(); } }
+                                    changed height => { if (!root.new-ui) { root.treemap-resized(); } }
                                     // Zoom IN: static previous snapshot underneath, new snapshot expanding on top (both opaque — no full-panel alpha blend).
                                     if root.zoom-t < 1 && !root.zoom-out: Image {
                                         x: 0px;

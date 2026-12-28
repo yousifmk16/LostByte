@@ -1,0 +1,104 @@
+// The map's picture and the names on it. Rust draws the blocks and fits the names
+// (src/map); zooming scales pictures only, and the names come back when it ends.
+import { Theme } from "theme.slint";
+import "fonts/MonaSans.ttf";
+import "fonts/MonaSansExpanded-ExtraBold.ttf";
+import "fonts/MonaSansSemiExpanded-ExtraBold.ttf";
+import "fonts/MonaSans-ExtraBold.ttf";
+import "fonts/MonaSansSemiCondensed-ExtraBold.ttf";
+import "fonts/MonaSansCondensed-ExtraBold.ttf";
+
+// A line of text on the map, in logical pixels.
+export struct MapLine {
+    x: float,
+    y: float,
+    w: float,
+    text: string,
+    size: float,
+    // See `WIDTHS` and `TEXT` in src/map/labels.rs.
+    face: int,
+    weight: int,
+    on-shell: bool,
+}
+
+// A rectangle in shares of the map.
+export struct Frac {
+    l: float,
+    t: float,
+    w: float,
+    h: float,
+}
+
+export component MapView inherits Rectangle {
+    in property <image> picture;
+    in property <image> previous;
+    in property <[MapLine]> lines;
+    in property <float> zoom-t: 1;
+    in property <bool> zoom-out;
+    in property <Frac> zoom-from;
+    in property <Frac> hover;
+    in property <bool> has-hover;
+    callback moved(float, float);
+    callback left();
+    callback clicked(float, float);
+
+    private property <[string]> faces: [
+        "Mona Sans Expanded", "Mona Sans SemiExpanded", "Mona Sans", "Mona Sans SemiCondensed", "Mona Sans Condensed", "Mona Sans VF"
+    ];
+    clip: true;
+
+    if root.zoom-t < 1 && !root.zoom-out: Image {
+        width: parent.width;
+        height: parent.height;
+        source: root.previous;
+        image-fit: fill;
+    }
+    Image {
+        x: root.zoom-out ? 0px : parent.width * root.zoom-from.l * (1 - root.zoom-t);
+        y: root.zoom-out ? 0px : parent.height * root.zoom-from.t * (1 - root.zoom-t);
+        width: root.zoom-out ? parent.width : parent.width * (root.zoom-from.w + (1 - root.zoom-from.w) * root.zoom-t);
+        height: root.zoom-out ? parent.height : parent.height * (root.zoom-from.h + (1 - root.zoom-from.h) * root.zoom-t);
+        source: root.picture;
+        image-fit: fill;
+    }
+    if root.zoom-t < 1 && root.zoom-out: Image {
+        x: parent.width * root.zoom-from.l * root.zoom-t;
+        y: parent.height * root.zoom-from.t * root.zoom-t;
+        width: parent.width * (1 - (1 - root.zoom-from.w) * root.zoom-t);
+        height: parent.height * (1 - (1 - root.zoom-from.h) * root.zoom-t);
+        source: root.previous;
+        image-fit: fill;
+    }
+    if root.zoom-t >= 1: Rectangle {
+        for l in root.lines: Text {
+            x: l.x * 1px;
+            y: (l.y - l.size * 0.12) * 1px;
+            width: l.w * 1px;
+            height: l.size * 1.28px;
+            vertical-alignment: center;
+            text: l.text;
+            overflow: elide;
+            font-family: root.faces[l.face];
+            font-size: l.size * 1px;
+            font-weight: l.weight;
+            color: l.on-shell ? #e8f2f3 : #0a2530;
+        }
+    }
+    if root.has-hover && root.zoom-t >= 1: Rectangle {
+        x: parent.width * root.hover.l;
+        y: parent.height * root.hover.t;
+        width: parent.width * root.hover.w;
+        height: parent.height * root.hover.h;
+        border-width: 2px;
+        border-radius: 3px;
+        border-color: #ffffff;
+    }
+    touch := TouchArea {
+        mouse-cursor: pointer;
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.move) { root.moved(self.mouse-x / 1px, self.mouse-y / 1px); }
+        }
+        changed has-hover => { if (!self.has-hover) { root.left(); } }
+        clicked => { root.clicked(self.mouse-x / 1px, self.mouse-y / 1px); }
+    }
+}
