@@ -13,7 +13,7 @@ use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 use super::light::{Lens, Light};
 use super::moves::{self, Dir};
 use crate::filetype::Bucket;
-use crate::lists::{self, TREE};
+use crate::lists::{self, BIGGEST, TREE};
 use crate::{AppWindow, Crumb, Frac, MapTip, Shared, Zoom, frac_of, render_treemap};
 
 /// How long the pointer rests on a block before the note shows.
@@ -193,8 +193,8 @@ fn rise(ui: &AppWindow, app: &Shared) {
     if duration < 1.0 {
         return;
     }
-    let look = super::Look::of(&crate::settings::current().tokens());
     let at = move |ui: &AppWindow, a: &crate::App, t: f32| {
+        let look = super::Look::of(&crate::settings::current().tokens());
         let (w, h) = ((ui.get_treemap_width() * a.scale).round() as u32, (ui.get_treemap_height() * a.scale).round() as u32);
         let image = super::paint(&a.map.blocks, &a.map.coats, w, h, a.scale, &look, 1.0 - (1.0 - t).powi(4));
         ui.set_treemap_image(slint::Image::from_rgba8(image));
@@ -402,9 +402,42 @@ fn show_facts(ui: &AppWindow, app: &Shared) {
     ui.set_pick(facts);
 }
 
+/// The biggest files show what is selected on the map, as far as they have it.
+fn show_in_biggest(app: &Shared) {
+    let picks: Vec<u64> = {
+        let a = app.borrow();
+        a.biggest.iter().map(|&id| u64::from(id)).filter(|&k| lists::is_selected(TREE, k)).collect()
+    };
+    if lists::selected_keys(BIGGEST) != picks {
+        lists::select_keys(BIGGEST, &picks);
+    }
+}
+
+/// The person selected `keys` in the biggest files: the map shows and acts on the same ones.
+pub fn biggest_picked(ui: &AppWindow, keys: &[u64]) {
+    let Some(app) = APP.with(|a| a.borrow().upgrade()) else { return };
+    let mut now = lists::selected_keys(TREE);
+    let mut wanted = keys.to_vec();
+    now.sort_unstable();
+    wanted.sort_unstable();
+    if now == wanted {
+        return;
+    }
+    let ids: Vec<NodeId> = keys.iter().filter_map(|&k| NodeId::try_from(k).ok()).collect();
+    let model = app.borrow().model.clone();
+    for &id in &ids {
+        model.reveal(id);
+    }
+    lists::select_keys(TREE, keys);
+    if let [id] = ids[..] {
+        follow(ui, &app, id);
+    }
+}
+
 /// Frames the selected blocks. A selected item without a block of its own has no frame.
 pub fn show_picks(ui: &AppWindow, app: &Shared) {
     show_facts(ui, app);
+    show_in_biggest(app);
     let a = app.borrow();
     let picks: Vec<Frac> = match a.tree.as_ref() {
         Some(tree) if lists::selected_count(TREE) > 0 => {

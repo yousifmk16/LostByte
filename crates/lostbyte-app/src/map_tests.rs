@@ -319,3 +319,37 @@ fn the_row_says_what_is_selected() {
     ui.invoke_pick_act("clear".into(), 0.0, 0.0);
     assert_eq!(ui.get_pick().count, 0);
 }
+
+#[test]
+fn the_biggest_files_and_the_map_share_one_selection() {
+    let s = open();
+    let ui = &s.page.ui;
+    let list = ui.global::<ListSel>();
+    let big = lists::BIGGEST;
+    let sorted = |l: i32| {
+        let mut v = s.selected(l);
+        v.sort();
+        v
+    };
+    list.invoke_clicked(big, 0, false, false);
+    s.page.wait(500);
+    assert_eq!((sorted(big).len(), ui.get_pick().count), (1, 1));
+    assert_eq!(sorted(big), sorted(TREE));
+    list.invoke_clicked(big, 2, true, false);
+    assert_eq!((sorted(big).len(), ui.get_pick().count), (2, 2));
+    assert_eq!(sorted(big), sorted(TREE));
+    list.invoke_clicked(big, 4, false, true);
+    assert_eq!(sorted(big), sorted(TREE));
+    assert!(list.invoke_key(big, "down".into(), false, false));
+    assert_eq!((sorted(big).len(), sorted(big)), (1, sorted(TREE)));
+    assert!(list.invoke_key(big, "esc".into(), false, false));
+    assert_eq!((sorted(big).len(), sorted(TREE).len(), ui.get_pick().count), (0, 0, 0));
+    // And the other way: a folder is no file of that list.
+    list.invoke_clicked(big, 1, false, false);
+    s.page.wait(500);
+    lists::clear(TREE);
+    assert_eq!(sorted(big).len(), 0);
+    list.invoke_clicked(big, 1, false, false);
+    view::select(ui, &s.app, id_of(&s, "two"), false);
+    assert_eq!((sorted(big).len(), sorted(TREE)), (0, vec!["two".to_string()]));
+}

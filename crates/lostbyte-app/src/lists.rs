@@ -260,6 +260,13 @@ pub fn select_keys(id: i32, wanted: &[u64]) {
     });
 }
 
+/// Keys of the selected rows that are in the list, top to bottom.
+pub fn selected_keys(id: i32) -> Vec<u64> {
+    let Some(l) = list(id) else { return Vec::new() };
+    let keys = l.keys();
+    sel_of(id).indices(&keys).into_iter().map(|i| keys[i]).collect()
+}
+
 /// The selected items, top to bottom.
 pub fn selection(id: i32) -> Vec<Item> {
     let Some(l) = list(id) else { return Vec::new() };
@@ -308,12 +315,14 @@ pub fn connect(ui: &AppWindow) {
             l.clicked(row);
             click_menu(id, row, &*l);
         }
+        shared(id);
     });
     s.on_dragged(|id, from, y, h| {
         cancel_menu_estimate();
         no_click_menu();
         let Some(to) = list(id).map(|l| l.row_at(y, h)) else { return };
         change(id, |s, keys| s.drag(keys, i64::from(from), to));
+        shared(id);
     });
     s.on_row_span(|id, row, h| {
         let (top, height) = list(id).map_or((0.0, 0.0), |l| l.row_span(row.max(0) as usize, h));
@@ -326,9 +335,19 @@ pub fn connect(ui: &AppWindow) {
             preview(id);
         }
     });
-    s.on_key(key);
-    s.on_page(page);
-    s.on_menu(|id, row, x, y| open_menu(id, row.max(0) as usize, x, y));
+    s.on_key(|id, name, ctrl, shift| {
+        let done = key(id, name, ctrl, shift);
+        shared(id);
+        done
+    });
+    s.on_page(|id, down, shift, view, h| {
+        page(id, down, shift, view, h);
+        shared(id);
+    });
+    s.on_menu(|id, row, x, y| {
+        open_menu(id, row.max(0) as usize, x, y);
+        shared(id);
+    });
     s.on_menu_closed(|| {
         cancel_menu_estimate();
         with(|l| l.menu = None);
@@ -344,6 +363,16 @@ pub fn connect(ui: &AppWindow) {
         };
         run(id, what.as_str(), &items);
     });
+}
+
+/// With the map, the folder list and the biggest files show one selection. After the person
+/// changed it in the biggest files, the folder list, which the map follows, takes it over.
+fn shared(id: i32) {
+    if id == BIGGEST
+        && let Some(ui) = ui().filter(|ui| ui.get_new_ui())
+    {
+        crate::map::view::biggest_picked(&ui, &selected_keys(BIGGEST));
+    }
 }
 
 fn no_click_menu() {
