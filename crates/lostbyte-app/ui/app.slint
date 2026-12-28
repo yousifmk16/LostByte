@@ -11,6 +11,7 @@ import { MapView, MapLine, MapTip, Frac } from "map.slint";
 import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainState } from "shell.slint";
 import { Dock, TypeRow, PickFacts } from "dock.slint";
 import { CleanUp, CleanState, CleanRow, CleanDrive, CleanTile } from "cleanup.slint";
+import { ChooseMode } from "choose.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
@@ -607,7 +608,7 @@ export component AppWindow inherits Window {
         root.page-changed(root.page);
     }
     // Something that has the keyboard covers the page.
-    property <bool> covered: TempFilesState.confirm-open || PreviewState.open;
+    property <bool> covered: TempFilesState.confirm-open || PreviewState.open || root.choosing;
     changed covered => {
         if (!root.covered) {
             keys.focus();
@@ -652,6 +653,8 @@ export component AppWindow inherits Window {
     in property <bool> new-ui;
     // The Clean up mode in place of the Map.
     in property <bool> clean;
+    // The first open asks which mode, over everything else.
+    in-out property <bool> choosing;
     // Clean up shows the map: "Explore all folders".
     in-out property <bool> explore;
     property <bool> on-list: root.clean && !root.explore;
@@ -2431,6 +2434,19 @@ export component AppWindow inherits Window {
         background: transparent;
     }
     // 8-direction resize handles for the frameless window (disabled while maximized).
+    if root.choosing: ChooseMode {
+        maximized: root.window-maximized;
+        chosen(m) => {
+            Prefs.mode = m;
+            Prefs.changed();
+            root.choosing = false;
+            root.keys-to-tree();
+        }
+        drag => { root.window-drag(); }
+        minimize => { root.window-minimize(); }
+        toggle-maximize => { root.window-toggle-maximize(); }
+        close => { root.window-close(); }
+    }
     if !root.window-maximized: TouchArea {
         x: 10px; y: 0; width: max(0px, parent.width - 154px); height: 4px;
         mouse-cursor: ns-resize;

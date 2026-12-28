@@ -447,3 +447,37 @@ fn only_you_can_decide_ticks_nothing_and_asks() {
     c.invoke_explored(-1);
     assert_eq!(s.app.borrow().focus, tree.root());
 }
+
+#[test]
+fn the_first_open_asks_once_and_settings_switch_the_mode() {
+    use crate::settings::{self, Mode, Settings, view};
+    let s = open();
+    let ui = &s.page.ui;
+    settings::set_current(Settings::default());
+    let v = view::connect(ui, view::Env { dir: None });
+    crate::connect_settings(ui, &s.app, &v);
+    crate::cleanup::connect(ui);
+
+    crate::open_mode(ui, &v, "");
+    assert!(ui.get_choosing() && !ui.get_clean());
+    assert_eq!(settings::current().mode, Mode::Map, "closing now counts as asked");
+    s.page.wait(100);
+    s.page.hold(slint::platform::Key::Return);
+    s.page.let_go(slint::platform::Key::Return);
+    assert!(ui.get_choosing(), "nothing is chosen in advance");
+
+    let prefs = ui.global::<crate::Prefs>();
+    prefs.set_mode(2);
+    prefs.invoke_changed();
+    assert!(ui.get_clean());
+    ui.set_explore(true);
+    crate::open_mode(ui, &v, "");
+    assert!(!ui.get_choosing(), "asked once");
+    assert!(ui.get_clean());
+
+    prefs.invoke_reset();
+    assert_eq!((settings::current().mode, ui.get_clean()), (Mode::CleanUp, true), "a reset keeps the mode");
+    prefs.set_mode(1);
+    prefs.invoke_changed();
+    assert!(!ui.get_clean() && !ui.get_explore());
+}

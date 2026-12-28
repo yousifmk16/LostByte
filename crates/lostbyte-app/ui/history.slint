@@ -431,10 +431,10 @@ export component HistoryPage inherits Rectangle {
                             padding-left: 18px;
                             padding-right: 16px;
                             spacing: Cols.gap;
-                            ColumnHeader { text: "FILE AND CHANGE"; horizontal-stretch: 1; }
-                            ColumnHeader { text: "SIZE"; width: Cols.size; horizontal-alignment: right; }
-                            ColumnHeader { text: "WHEN"; width: Cols.when; }
-                            ColumnHeader { text: "STATE"; width: Cols.state; }
+                            ColumnHeader { text: Theme.modern ? "File and change" : "FILE AND CHANGE"; horizontal-stretch: 1; }
+                            ColumnHeader { text: Theme.modern ? "Size" : "SIZE"; width: Cols.size; horizontal-alignment: right; }
+                            ColumnHeader { text: Theme.modern ? "When" : "WHEN"; width: Cols.when; }
+                            ColumnHeader { text: Theme.modern ? "State" : "STATE"; width: Cols.state; }
                             Rectangle { width: Cols.action; }
                         }
                         Divider { y: parent.height - 1px; width: parent.width; }

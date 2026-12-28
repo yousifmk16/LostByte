@@ -23,6 +23,8 @@ export global Prefs {
     in property <[PaletteInfo]> palettes;
     in property <[AccentInfo]> accents;
     in-out property <string> palette: "tide";
+    // The main screen: 0 not asked yet, 1 Map, 2 Clean up.
+    in-out property <int> mode: 0;
     // 0 follow Windows, 1 light, 2 dark; every palette has both.
     in-out property <int> appearance: 0;
     in-out property <string> accent: "palette";
@@ -269,11 +271,11 @@ export component Segmented inherits Rectangle {
 
 component SectionTitle inherits Text {
     in property <string> title;
-    text: root.title.to-uppercase();
-    font-size: Theme.font-small;
+    text: Theme.modern ? root.title : root.title.to-uppercase();
+    font-size: Theme.modern ? Theme.font-title : Theme.font-small;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    color: Theme.text-muted;
+    letter-spacing: Theme.modern ? 0px : 0.8px;
+    color: Theme.modern ? Theme.text : Theme.text-muted;
 }
 
 component Row inherits Rectangle {
@@ -449,13 +451,16 @@ export component SettingsPage inherits Rectangle {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 4px;
-                        Text {
+                        // The top bar names the page in the new look.
+                        if !Theme.modern: Text {
                             text: "Settings";
                             font-size: Theme.font-heading + 6px;
                             font-weight: 700;
                             color: Theme.text;
                         }
                         Text {
+                            vertical-stretch: 1;
+                            vertical-alignment: center;
                             text: Prefs.save-note != "" ? Prefs.save-note : "Changes apply right away and are saved automatically.";
                             color: Theme.text-muted;
                             font-size: Theme.font-body;
@@ -484,6 +489,22 @@ export component SettingsPage inherits Rectangle {
                         VerticalLayout {
                             padding: 20px;
                             spacing: 12px;
+                            if Theme.modern: SectionTitle { title: "Main screen"; }
+                            if Theme.modern: Row {
+                                title: "What LostByte opens with";
+                                hint: Prefs.mode == 2 ? "The space you can get back, with ticks and one button." : "Everything on your drive as blocks.";
+                                Segmented {
+                                    width: 360px;
+                                    options: ["Map", "Clean up"];
+                                    accessible-name: "Main screen";
+                                    index: Prefs.mode - 1;
+                                    picked(i) => {
+                                        Prefs.mode = i + 1;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            if Theme.modern: Divider { }
                             SectionTitle { title: "Colors"; }
                             Row {
                                 title: "Light or dark";

@@ -8,7 +8,7 @@ use std::time::Duration;
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
 use super::palette::{self, Rgb};
-use super::{Appearance, Density, Font, Motion, Settings, TreemapColor, TreemapStyle, store, window};
+use super::{Appearance, Density, Font, Mode, Motion, Settings, TreemapColor, TreemapStyle, store, window};
 use crate::{AccentInfo, AppWindow, Icons, PaletteInfo, Prefs, Theme, ThemeColors};
 
 pub struct Env {
@@ -59,7 +59,8 @@ pub fn connect(ui: &AppWindow, env: Env) -> Shared {
     let (w, v) = (ui.as_weak(), view.clone());
     prefs.on_reset(move || {
         let Some(ui) = w.upgrade() else { return };
-        let s = Settings::default();
+        // The mode stays: without it the window would ask again.
+        let s = Settings { mode: super::current().mode, ..Settings::default() };
         write_prefs(&ui, &s);
         v.apply(&ui, s);
     });
@@ -277,6 +278,11 @@ fn accent_infos(dark: bool) -> Vec<AccentInfo> {
 pub fn write_prefs(ui: &AppWindow, s: &Settings) {
     let p = ui.global::<Prefs>();
     p.set_palette(s.palette.clone().into());
+    p.set_mode(match s.mode {
+        Mode::Unset => 0,
+        Mode::Map => 1,
+        Mode::CleanUp => 2,
+    });
     p.set_appearance(match s.appearance {
         Appearance::System => 0,
         Appearance::Light => 1,
@@ -322,6 +328,11 @@ pub fn read_prefs(ui: &AppWindow, base: &Settings) -> Settings {
     let p = ui.global::<Prefs>();
     Settings {
         palette: p.get_palette().to_string(),
+        mode: match p.get_mode() {
+            1 => Mode::Map,
+            2 => Mode::CleanUp,
+            _ => Mode::Unset,
+        },
         appearance: match p.get_appearance() {
             1 => Appearance::Light,
             2 => Appearance::Dark,

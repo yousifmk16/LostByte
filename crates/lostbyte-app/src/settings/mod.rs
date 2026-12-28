@@ -78,6 +78,15 @@ pub enum TreemapColor {
     Age,
 }
 
+/// Which of the two main screens opens. `Unset` until the window has asked, which it does once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    Unset,
+    Map,
+    CleanUp,
+}
+
 /// Light or dark, whatever the palette. `System` follows the app mode chosen in Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -94,6 +103,7 @@ pub enum Appearance {
 #[serde(rename_all = "kebab-case")]
 pub struct Settings {
     pub version: u32,
+    pub mode: Mode,
     pub palette: String,
     pub appearance: Appearance,
     pub accent: String,
@@ -140,6 +150,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             version: VERSION,
+            mode: Mode::Unset,
             palette: palette::DEFAULT_PALETTE.into(),
             appearance: Appearance::System,
             accent: palette::PALETTE_ACCENT.into(),
@@ -206,6 +217,7 @@ impl Settings {
                 *out = parsed;
             }
         }
+        take(map, "mode", &mut s.mode);
         take(map, "palette", &mut s.palette);
         take(map, "appearance", &mut s.appearance);
         take(map, "accent", &mut s.accent);
@@ -323,6 +335,15 @@ pub fn set_current(s: Settings) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_mode_is_unset_until_chosen_and_survives_a_bad_value() {
+        let mode = |v| Settings::from_value(v).mode;
+        assert_eq!(mode(json!({"version": 3, "palette": "nord"})), Mode::Unset, "an update asks once");
+        assert_eq!(mode(json!({"version": 3, "mode": "clean-up"})), Mode::CleanUp);
+        assert_eq!(mode(json!({"version": 3, "mode": "map"})), Mode::Map);
+        assert_eq!(mode(json!({"version": 3, "mode": "other"})), Mode::Unset);
+    }
 
     #[test]
     fn defaults_round_trip() {

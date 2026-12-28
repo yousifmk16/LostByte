@@ -56,7 +56,7 @@ use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, Vec
 use crate::filetype::{Bucket, bucket_for_ext};
 use crate::rows::TreeModel;
 use crate::scan_task::{Derived, Outcome, Running};
-use crate::settings::Settings;
+use crate::settings::{Mode, Settings};
 use crate::settings::view::{Env, View};
 
 struct App {
@@ -325,11 +325,10 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     // The two-mode interface is not finished: only test programs ask for it.
-    // 1 opens the Map, 2 opens Clean up.
-    let mode = std::env::var("LOSTBYTE_NEW_UI").unwrap_or_default();
-    let new_ui = matches!(mode.as_str(), "1" | "2");
+    // 1 opens the Map, 2 opens Clean up, anything else what the settings say.
+    let asked = std::env::var("LOSTBYTE_NEW_UI").unwrap_or_default();
+    let new_ui = !asked.is_empty();
     ui.set_new_ui(new_ui);
-    ui.set_clean(mode == "2");
     ui.global::<Theme>().set_modern(new_ui);
     let model = Rc::new(TreeModel::default());
     model.set_show_hidden(prefs.show_hidden);
@@ -391,6 +390,7 @@ fn main() -> Result<(), slint::PlatformError> {
         map::view::connect(&ui, &app);
         gain::connect(&ui);
         cleanup::connect(&ui);
+        open_mode(&ui, &view, &asked);
     }
     analyze_actions::connect(&ui, &app, &view);
     shell_menu::connect(&ui);
@@ -550,6 +550,23 @@ fn settle_rows(app: &Shared) {
     a.fresh_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || m.settle());
 }
 
+/// Opens the chosen mode, or asks for it the first time. The question counts as asked once it
+/// shows: closing the window without an answer keeps the Map.
+fn open_mode(ui: &AppWindow, view: &View, asked: &str) {
+    let s = settings::current();
+    let mode = match asked {
+        "1" => Mode::Map,
+        "2" => Mode::CleanUp,
+        _ => s.mode,
+    };
+    ui.set_choosing(mode == Mode::Unset);
+    let mode = if mode == Mode::Unset { Mode::Map } else { mode };
+    ui.set_clean(mode == Mode::CleanUp);
+    let s = Settings { mode, ..s };
+    settings::view::write_prefs(ui, &s);
+    view.apply(ui, s);
+}
+
 fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     let a = app.clone();
     view.on_change(move |ui, s| {
@@ -571,6 +588,12 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         }
         if recolor {
             show_kind_colors(ui, &a);
+        }
+        let clean = s.mode == Mode::CleanUp;
+        if ui.get_new_ui() && ui.get_clean() != clean {
+            ui.set_clean(clean);
+            ui.set_explore(false);
+            cleanup::refresh(ui);
         }
         // The new map also shows the palette.
         if restyle || recolor || ui.get_new_ui() {

@@ -356,7 +356,7 @@ fn show_around(ui: &AppWindow) {
         .collect();
     let rest = whole.saturating_sub(sum(&largest));
     if !tiles.is_empty() && rest > 0 {
-        tiles.push(CleanTile { name: "The rest".into(), size: format::bytes(rest).into(), share: share(rest, whole), rest: true, ..Default::default() });
+        tiles.push(CleanTile { name: "Other".into(), size: format::bytes(rest).into(), share: share(rest, whole), rest: true, ..Default::default() });
     }
     let old: Vec<CleanTile> = s.get_largest().iter().collect();
     if old != tiles {
