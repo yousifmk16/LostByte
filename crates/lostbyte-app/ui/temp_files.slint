@@ -70,8 +70,10 @@ export global TempFilesState {
     // Deep scan warning for the item (red), and for part of Windows a box to tick first.
     in property <string> confirm-warning;
     in property <bool> confirm-danger;
-    // Asked even with "Confirm before deleting" off.
+    // Asked even with "Ask before moving files to the Recycle Bin" off.
     in property <bool> confirm-always;
+    // It cannot be undone: the button is red.
+    in property <bool> confirm-final;
     in property <string> confirm-ack-text;
     in-out property <bool> confirm-ack;
 
@@ -238,7 +240,7 @@ component TempSection inherits Card {
                 clicked => { TempFilesState.temp-refresh(); }
             }
             ThemedButton {
-                text: Prefs.confirm-before-delete ? TempFilesState.temp-clean-text + "…" : TempFilesState.temp-clean-text;
+                text: TempFilesState.temp-clean-text + "…";
                 primary: true;
                 enabled: TempFilesState.can-clean-temp && !TempFilesState.busy;
                 clicked => { TempFilesState.temp-clean(); }
@@ -403,7 +405,7 @@ export component ConfirmDialog inherits Rectangle {
                     }
                 }
                 if !TempFilesState.confirm-always: Text {
-                    text: "You can turn this question off in Settings (Confirm before deleting or moving files).";
+                    text: "You can turn this question off in Settings (Ask before moving files to the Recycle Bin).";
                     color: Theme.text-muted;
                     font-size: Theme.font-small;
                     wrap: word-wrap;
@@ -419,6 +421,7 @@ export component ConfirmDialog inherits Rectangle {
                     ThemedButton {
                         text: TempFilesState.confirm-action;
                         primary: true;
+                        danger: TempFilesState.confirm-final;
                         enabled: !TempFilesState.confirm-danger || TempFilesState.confirm-ack;
                         clicked => { TempFilesState.confirm-accept(); }
                     }

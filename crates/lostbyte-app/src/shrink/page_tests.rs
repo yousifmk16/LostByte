@@ -187,7 +187,7 @@ fn the_cpu_limit_changes_the_time_estimate() {
     let mut prefs = crate::settings::current();
     prefs.cpu_percent = 10;
     crate::settings::set_current(prefs.clone());
-    on_settings_changed(&s.page.ui, &prefs);
+    on_settings_changed(&s.page.ui, &prefs, false);
     assert_ne!(s.state().get_est_time(), before);
 }
 

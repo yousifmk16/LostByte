@@ -141,6 +141,7 @@ export global ShrinkState {
     in property <string> video-time;
     in property <bool> video-checked;
     in property <bool> video-available;
+    in property <color> video-swatch;
     in property <bool> video-expandable;
     in property <bool> video-expanded;
     in property <string> video-note;
@@ -623,7 +624,7 @@ component VideoHeroCard inherits Card {
                     width: 10px;
                     height: 10px;
                     border-radius: 3px;
-                    background: ShrinkState.video-available ? #e2655f : #e2655f66;
+                    background: ShrinkState.video-available ? ShrinkState.video-swatch : ShrinkState.video-swatch.with-alpha(0.4);
                 }
             }
             VerticalLayout {

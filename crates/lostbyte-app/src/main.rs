@@ -19,6 +19,8 @@ mod lists;
 mod map;
 #[cfg(test)]
 mod list_scroll_tests;
+#[cfg(test)]
+mod shell_tests;
 mod places;
 mod preview;
 mod render;
@@ -313,7 +315,9 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     // The two-mode interface is not finished: only test programs ask for it.
-    ui.set_new_ui(std::env::var("LOSTBYTE_NEW_UI").as_deref() == Ok("1"));
+    let new_ui = std::env::var("LOSTBYTE_NEW_UI").as_deref() == Ok("1");
+    ui.set_new_ui(new_ui);
+    ui.global::<Theme>().set_modern(new_ui);
     let model = Rc::new(TreeModel::default());
     model.set_show_hidden(prefs.show_hidden);
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
@@ -548,7 +552,7 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         if restyle || recolor || ui.get_new_ui() {
             render_treemap(ui, &a, Zoom::None);
         }
-        shrink_view::on_settings_changed(ui, s);
+        shrink_view::on_settings_changed(ui, s, recolor);
     });
     let (w, v) = (ui.as_weak(), view.clone());
     ui.on_page_changed(move |page| {
@@ -1119,13 +1123,15 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
             rows::modified_text(at, now_secs())
         );
     }
-    status.push_str(&format!(
-        " · memory {} · types {:.0} ms · labels {:.0} ms{}",
-        format::bytes(tree.approx_bytes() as u64),
-        derived.breakdown_ms,
-        derived.labels_timing.ms,
-        if derived.labels_timing.from_cache { " (saved)" } else { "" },
-    ));
+    if !ui.get_new_ui() {
+        status.push_str(&format!(
+            " · memory {} · types {:.0} ms · labels {:.0} ms{}",
+            format::bytes(tree.approx_bytes() as u64),
+            derived.breakdown_ms,
+            derived.labels_timing.ms,
+            if derived.labels_timing.from_cache { " (saved)" } else { "" },
+        ));
+    }
     ui.set_status(status.into());
 
     {
@@ -1162,6 +1168,7 @@ fn show_volume(ui: &AppWindow, app: &Shared) {
     let (volume_text, scanned_text, capacity) = volume_summary(&a.breakdown, scanned, &path);
     ui.set_volume_text(volume_text.into());
     ui.set_scanned_text(scanned_text.into());
+    ui.set_place_size(if a.tree.is_some() { format::bytes(scanned).into() } else { Default::default() });
     ui.set_capacity(ModelRc::new(VecModel::from(capacity)));
 }
 

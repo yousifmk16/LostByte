@@ -41,6 +41,7 @@ use slint::{Color, ComponentHandle, FilterModel, Model, ModelRc, SharedString, T
 
 use self::options::VideoSettings;
 use self::plan::{Capabilities, Group};
+use crate::filetype::Bucket;
 use crate::analyze_lists::norm_path;
 use crate::{AppWindow, lists, RunFile, RunGroup, ShrinkFile, ShrinkGroup, ShrinkState, VideoCodecCard};
 
@@ -999,8 +1000,9 @@ fn change_option(f: impl FnOnce(&mut options::Options)) {
     })
 }
 
-/// A setting changed: expert mode and the CPU limit change the estimates.
-pub fn on_settings_changed(ui: &AppWindow, s: &crate::settings::Settings) {
+/// A setting changed: expert mode and the CPU limit change the estimates. `recolored`: the
+/// kinds of files have other colors now.
+pub fn on_settings_changed(ui: &AppWindow, s: &crate::settings::Settings, recolored: bool) {
     let now = (s.shrink_expert, s.cpu_percent);
     let changed = with_ctl(|c| {
         let changed = c.estimated_with != now;
@@ -1010,7 +1012,7 @@ pub fn on_settings_changed(ui: &AppWindow, s: &crate::settings::Settings) {
         }
         changed
     });
-    if changed {
+    if changed || recolored {
         refresh(ui);
     }
 }
@@ -1452,7 +1454,7 @@ impl Run {
             name: name.into(),
             folder: folder.into(),
             size: format::bytes(job.size).into(),
-            swatch: swatch(Some(job.kind)),
+            swatch: swatch(job.kind),
             ..RunFile::default()
         };
         match view {
@@ -1556,7 +1558,7 @@ impl Run {
                     title: title.into(),
                     detail: format!("{} of {} done", format::count(done as u64), format::count(ids.len() as u64)).into(),
                     saved: format::bytes(saved).into(),
-                    swatch: swatch(Some(kind)),
+                    swatch: swatch(kind),
                 })
             })
             .collect()
@@ -1784,14 +1786,15 @@ fn refresh(ui: &AppWindow) {
     CTL.with(|c| render(ui, &c.borrow()));
 }
 
-/// Swatch colors of the file types (the mockup's `--type-*` tokens).
-fn swatch(kind: Option<Kind>) -> Color {
-    match kind {
-        Some(Kind::Video) => Color::from_rgb_u8(0xe2, 0x65, 0x5f),
-        Some(Kind::Jpeg | Kind::Png) => Color::from_rgb_u8(0x4f, 0xb4, 0x77),
-        Some(Kind::Pdf) => Color::from_rgb_u8(0xc9, 0x6b, 0xd8),
-        None => Color::from_rgb_u8(0xe0, 0xa3, 0x3a),
+/// Swatch colors of the file types, the same as on the map.
+fn swatch(kind: Kind) -> Color {
+    let [r, g, b] = match kind {
+        Kind::Video => Bucket::Video,
+        Kind::Jpeg | Kind::Png => Bucket::Image,
+        Kind::Pdf => Bucket::Document,
     }
+    .rgb();
+    Color::from_rgb_u8(r, g, b)
 }
 
 fn strings(items: &[&str]) -> ModelRc<SharedString> {
@@ -1995,6 +1998,7 @@ fn render(ui: &AppWindow, c: &Ctl) {
             format!("~{}", short_duration(secs)).into()
         });
         s.set_video_checked(vg.selected && n > 0);
+        s.set_video_swatch(swatch(Kind::Video));
         s.set_video_available(vg.unavailable.is_none() && n > 0);
         s.set_video_expandable(n > 0);
         s.set_video_expanded(c.expanded == Some(0) && n > 0);
@@ -2206,7 +2210,7 @@ fn group_row(c: &Ctl, i: usize, g: &Group) -> ShrinkGroup {
             )
             .into()
         },
-        swatch: swatch(Some(g.kind)),
+        swatch: swatch(g.kind),
         checked: g.selected && n > 0,
         available: g.unavailable.is_none() && n > 0,
         expandable: n > 0,
