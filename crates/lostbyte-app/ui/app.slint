@@ -11,7 +11,6 @@ import { MapView, MapLine, MapTip, Frac } from "map.slint";
 import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainShown, GainState } from "shell.slint";
 import { Dock, TypeRow, PickFacts } from "dock.slint";
 import { CleanUp, CleanState, CleanRow, CleanDrive, CleanTile } from "cleanup.slint";
-import { ChooseMode } from "choose.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
@@ -513,7 +512,7 @@ export component AppWindow inherits Window {
         root.page-changed(root.page);
     }
     // Something that has the keyboard covers the page.
-    property <bool> covered: TempFilesState.confirm-open || PreviewState.open || ShrinkState.ask || root.choosing;
+    property <bool> covered: TempFilesState.confirm-open || PreviewState.open || ShrinkState.ask;
     changed covered => {
         if (!root.covered) {
             keys.focus();
@@ -546,13 +545,11 @@ export component AppWindow inherits Window {
     in property <bool> has-hover-block;
     // Size of what Windows marks hidden in this scan, for the Show hidden files switch.
     in property <string> hidden-text;
-    // The Clean up mode in place of the Map.
-    in property <bool> clean;
-    // The first open asks which mode, over everything else.
-    in-out property <bool> choosing;
-    // Clean up shows the map: "Explore all folders".
+    // The two halves of page 0: Explore (the map) or Free up (the list).
     in-out property <bool> explore;
-    property <bool> on-list: root.clean && !root.explore;
+    callback explore-changed(bool);
+    changed explore => { root.explore-changed(root.explore); }
+    property <bool> on-list: !root.explore;
     in property <[MapLine]> map-lines;
     in property <[Frac]> map-picks;
     in property <MapTip> map-tip;
@@ -1081,8 +1078,12 @@ export component AppWindow inherits Window {
             open-search => { root.open-search(); }
             list-open: root.list-open;
             has-list: !root.on-list;
-            exploring: root.clean && root.explore;
-            leave-explore => { root.explore = false; root.keys-to-tree(); }
+            exploring: root.explore;
+            main-chosen(explore) => {
+                root.explore = explore;
+                root.page = 0;
+                root.keys-to-tree();
+            }
             toggle-list => {
                 root.list-open = !root.list-open;
                 if (!root.list-open) { root.keys-to-tree(); }
@@ -1336,14 +1337,10 @@ export component AppWindow inherits Window {
                     lens-chosen(i) => { root.lens-chosen(i); root.keys-to-tree(); }
                     open-kinds => { kinds-popup.show(); }
                     open-page(i) => {
-                        if (root.clean) {
-                            // Its own list, with the ticks.
-                            CleanState.slab-chosen(root.lens - 1);
-                            root.explore = false;
-                            root.keys-to-tree();
-                        } else {
-                            root.page = i;
-                        }
+                        // Its own list, with the ticks.
+                        CleanState.slab-chosen(root.lens - 1);
+                        root.explore = false;
+                        root.keys-to-tree();
                     }
                     act(what, x, y) => { root.pick-act(what, x / 1px, y / 1px); }
                     uninstall => { root.selection-uninstall(); }
@@ -1386,19 +1383,6 @@ export component AppWindow inherits Window {
         background: transparent;
     }
     // 8-direction resize handles for the frameless window (disabled while maximized).
-    if root.choosing: ChooseMode {
-        maximized: root.window-maximized;
-        chosen(m) => {
-            Prefs.mode = m;
-            Prefs.changed();
-            root.choosing = false;
-            root.keys-to-tree();
-        }
-        drag => { root.window-drag(); }
-        minimize => { root.window-minimize(); }
-        toggle-maximize => { root.window-toggle-maximize(); }
-        close => { root.window-close(); }
-    }
     if !root.window-maximized: TouchArea {
         x: 10px; y: 0; width: max(0px, parent.width - 154px); height: 4px;
         mouse-cursor: ns-resize;

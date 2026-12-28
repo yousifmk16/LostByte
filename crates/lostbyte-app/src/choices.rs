@@ -1,5 +1,5 @@
 //! What only the person can decide (old games, big old files), and the largest things of a scan
-//! by name, for the Clean up mode. Nothing here counts in the total of what can be freed.
+//! by name, for the Free up page. Nothing here counts in the total of what can be freed.
 
 use lostbyte_core::classify::{Label, Labels, OwnerKind};
 use lostbyte_core::tree::{NO_PARENT, NodeId, Tree};

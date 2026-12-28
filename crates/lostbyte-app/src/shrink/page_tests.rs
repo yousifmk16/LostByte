@@ -473,7 +473,6 @@ fn clean_up_asks_how_to_shrink_and_the_second_press_starts() {
     let s = shown();
     let ui = &s.page.ui;
     ui.show().unwrap();
-    ui.set_clean(true);
     crate::cleanup::connect(ui);
     let started = Rc::new(std::cell::Cell::new(0));
     let n = started.clone();
@@ -513,7 +512,6 @@ fn one_click_is_enough_for_a_switch_and_to_close_the_question() {
     let s = shown();
     let ui = &s.page.ui;
     ui.show().unwrap();
-    ui.set_clean(true);
     crate::cleanup::connect(ui);
     s.state().set_ask(true);
     s.page.wait(300);

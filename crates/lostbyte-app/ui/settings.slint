@@ -23,8 +23,6 @@ export global Prefs {
     in property <[PaletteInfo]> palettes;
     in property <[AccentInfo]> accents;
     in-out property <string> palette: "tide";
-    // The main screen: 0 not asked yet, 1 Map, 2 Clean up.
-    in-out property <int> mode: 0;
     // 0 follow Windows, 1 light, 2 dark; every palette has both.
     in-out property <int> appearance: 0;
     in-out property <string> accent: "palette";
@@ -483,22 +481,6 @@ export component SettingsPage inherits Rectangle {
                         VerticalLayout {
                             padding: 20px;
                             spacing: 12px;
-                            SectionTitle { title: "Main screen"; }
-                            Row {
-                                title: "What LostByte opens with";
-                                hint: Prefs.mode == 2 ? "The space you can get back, with ticks and one button." : "Everything on your drive as blocks.";
-                                Segmented {
-                                    width: 360px;
-                                    options: ["Map", "Clean up"];
-                                    accessible-name: "Main screen";
-                                    index: Prefs.mode - 1;
-                                    picked(i) => {
-                                        Prefs.mode = i + 1;
-                                        Prefs.changed();
-                                    }
-                                }
-                            }
-                            Divider { }
                             SectionTitle { title: "Colors"; }
                             Row {
                                 title: "Light or dark";

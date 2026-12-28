@@ -46,6 +46,7 @@ impl Scanned {
     /// With the list open beside the map.
     fn listed() -> Scanned {
         let s = Scanned::open();
+        s.page.ui.set_explore(true);
         s.page.ui.set_list_open(true);
         s.page.wait(500);
         s

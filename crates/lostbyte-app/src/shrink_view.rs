@@ -1253,7 +1253,7 @@ fn resume_saved() {
 
 fn after_launch(started: Option<bool>) {
     with_ui(|ui| {
-        // Clean up's question is answered; what refused to start says why in it.
+        // Free up's question is answered; what refused to start says why in it.
         if started.is_some() {
             ui.global::<ShrinkState>().set_ask(false);
         }
@@ -1806,13 +1806,13 @@ pub fn pieces() -> Vec<crate::gain::Piece> {
     })
 }
 
-/// What the Clean up mode lists and ticks: files that shrink, in groups that can run here.
+/// What the Free up page lists and ticks: files that shrink, in groups that can run here.
 fn listed(c: &Ctl) -> impl Iterator<Item = (&Group, &plan::Item)> {
     let groups = c.groups.iter().filter(|g| g.unavailable.is_none());
     groups.flat_map(|g| g.items.iter().filter(move |i| i.saving() > 0 && g.takes(i)).map(move |i| (g, i)))
 }
 
-/// The plan for the Clean up mode, the `limit` files with the most to give listed.
+/// The plan for the Free up page, the `limit` files with the most to give listed.
 pub fn sheet(limit: usize) -> crate::cleanup::Sheet {
     with_ctl(|c| {
         let (running, saved) = (c.running(), c.saved.is_some());

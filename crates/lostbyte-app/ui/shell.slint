@@ -1,4 +1,4 @@
-// What both modes and every page share: the top bar, its menu and the status line.
+// What every page shares: the top bar, its menu and the status line.
 
 import { Theme, FocusRing, Enter } from "theme.slint";
 import { ShrinkState, RunBar } from "shrink.slint";
@@ -141,6 +141,66 @@ export component BarButton inherits Rectangle {
     FocusRing { visible: fs.has-focus; radius: Theme.radius-large + 3px; }
 }
 
+// The two main pages, in the middle of the top bar. On another page neither is marked, and a press
+// goes to the one chosen.
+component PageSwitch inherits Rectangle {
+    // 0 Free up, 1 Explore, -1 neither.
+    in property <int> current;
+    callback chosen(int);
+    property <length> each: 98px * Theme.zoom;
+    property <int> last;
+    changed current => { if (root.current >= 0) { root.last = root.current; } }
+    init => { root.last = max(0, root.current); }
+    width: 2 * root.each + 6px;
+    height: 38px;
+    border-radius: 11px;
+    background: Theme.track;
+    accessible-role: tab-list;
+    accessible-label: "Page";
+    forward-focus: fs;
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) { root.chosen(0); return accept; }
+            if (e.text == Key.RightArrow) { root.chosen(1); return accept; }
+            if (e.text == " " || e.text == "\n") { root.chosen(root.current < 0 ? root.last : 1 - root.current); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: 3px + root.last * root.each;
+        y: 3px;
+        width: root.each;
+        height: parent.height - 6px;
+        border-radius: 8px;
+        background: Theme.accent-fill;
+        border-width: 1px;
+        border-color: Theme.accent-ring;
+        opacity: root.current < 0 ? 0 : 1;
+        animate x { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+        animate opacity { duration: Theme.anim-fast; }
+    }
+    for name[i] in ["Free up", "Explore"]: Rectangle {
+        x: 3px + i * root.each;
+        y: 3px;
+        width: root.each;
+        height: parent.height - 6px;
+        accessible-role: tab;
+        accessible-label: name;
+        accessible-item-selected: i == root.current;
+        accessible-action-default => { root.chosen(i); }
+        ta := TouchArea { mouse-cursor: pointer; clicked => { root.chosen(i); } }
+        Text {
+            text: name;
+            font-weight: 600;
+            color: i == root.current || ta.has-hover ? Theme.text : Theme.text-soft;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    FocusRing { visible: fs.has-focus; radius: 14px; }
+}
+
 // A folder on the way to the one on show.
 export struct Crumb {
     id: int,
@@ -178,8 +238,14 @@ export component TopBar inherits Rectangle {
     in property <string> here;
     in property <string> here-size;
     callback crumb-chosen(int);
+    // The page switch is in the middle; each side has this much.
+    property <length> side: (self.width - switch.width) / 2 - 12px;
+    // Of the left side, what the logo leaves.
+    property <length> room: root.side - 16px - 28px * Theme.zoom * Theme.wordmark-aspect - 20px;
+    property <length> search-width: clamp(root.side - (root.tight ? 286px : 404px) * Theme.zoom, 110px, 330px);
     // The first folder is always there, then as many of the last ones as fit.
-    property <int> last-crumbs: root.tight ? 0 : 1;
+    property <int> last-crumbs: root.room > 560px ? 1 : 0;
+    property <length> crumb-most: root.last-crumbs > 0 ? 130px : 90px;
     property <bool> inside: root.page == 0 && root.crumbs.length > 0;
     callback drag();
     callback back();
@@ -187,11 +253,11 @@ export component TopBar inherits Rectangle {
     callback rescan();
     callback open-search();
     in property <bool> list-open;
-    // The Map has a list beside it.
+    // Explore has a list beside the map.
     in property <bool> has-list: true;
-    // Exploring in Clean up: the way back, with what can be freed.
+    // Which main page is on: Explore, or Free up.
     in property <bool> exploring;
-    callback leave-explore();
+    callback main-chosen(bool);
     callback toggle-list();
     callback open-menu();
     callback minimize();
@@ -213,10 +279,11 @@ export component TopBar inherits Rectangle {
         // Placed by hand, so that `tight` does not depend on itself.
         x: 0px;
         y: 0px;
-        width: parent.width;
+        width: root.side;
         height: parent.height;
         padding-left: 16px;
         spacing: 8px;
+        alignment: start;
         VerticalLayout {
             alignment: center;
             Image {
@@ -229,22 +296,6 @@ export component TopBar inherits Rectangle {
             }
         }
         Rectangle { width: 4px; }
-        if root.exploring && root.page == 0: VerticalLayout {
-            alignment: center;
-            BarButton {
-                boxed: true;
-                width: leave-row.preferred-width;
-                label: "Back to Clean up";
-                clicked => { root.leave-explore(); }
-                leave-row := HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: root.tight ? 10px : 12px;
-                    spacing: 6px;
-                    VerticalLayout { alignment: center; Glyph { size: 18px; commands: "M19 12 L5.5 12 M11.5 6 L5.5 12 L11.5 18"; tone: Theme.text; } }
-                    if !root.tight: Text { text: "Clean up"; font-weight: 600; color: Theme.text; vertical-alignment: center; }
-                }
-            }
-        }
         VerticalLayout {
             alignment: center;
             place-btn := BarButton {
@@ -258,7 +309,7 @@ export component TopBar inherits Rectangle {
                     padding-right: 8px;
                     spacing: 8px;
                     Text {
-                        max-width: (root.tight ? 200px : 420px) - (root.exploring ? (root.tight ? 50px : 126px) : 0px);
+                        max-width: max(60px, root.room - 140px);
                         text: root.has-place ? root.place : "Choose what to scan";
                         font-size: Theme.font-title;
                         font-weight: 700;
@@ -292,7 +343,7 @@ export component TopBar inherits Rectangle {
                     Glyph { x: 8px; y: 8px; size: 20px; commands: "M12 19 L12 5.5 M6 11.5 L12 5.5 L18 11.5"; tone: Theme.text; }
                 }
                 CrumbButton {
-                    most: root.tight ? 100px : 180px;
+                    most: root.crumb-most;
                     text: root.crumbs[0].name;
                     label: "Out to " + self.text;
                     clicked => { root.crumb-chosen(root.crumbs[0].id); }
@@ -305,6 +356,7 @@ export component TopBar inherits Rectangle {
                 }
                 if root.crumbs.length > root.last-crumbs + 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
                 if root.last-crumbs > 0 && root.crumbs.length > 1: CrumbButton {
+                    most: root.crumb-most;
                     text: root.crumbs[root.crumbs.length - 1].name;
                     label: "Out to " + self.text;
                     clicked => { root.crumb-chosen(root.crumbs[root.crumbs.length - 1].id); }
@@ -312,7 +364,7 @@ export component TopBar inherits Rectangle {
                 if root.last-crumbs > 0 && root.crumbs.length > 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
                 Rectangle { width: 6px; }
                 Text {
-                    max-width: root.tight ? (root.exploring ? 100px : 150px) : 300px;
+                    max-width: max(60px, root.room - (root.tight ? 170px : root.last-crumbs > 0 ? 450px : 280px));
                     text: root.here;
                     font-size: Theme.font-title;
                     font-weight: 700;
@@ -320,8 +372,8 @@ export component TopBar inherits Rectangle {
                     overflow: elide;
                     vertical-alignment: center;
                 }
-                Rectangle { width: 6px; }
-                Text {
+                if !root.tight: Rectangle { width: 6px; }
+                if !root.tight: Text {
                     text: root.here-size;
                     font-size: Theme.font-title;
                     color: Theme.text-soft;
@@ -347,7 +399,14 @@ export component TopBar inherits Rectangle {
                 }
             }
         }
-        Rectangle { horizontal-stretch: 1; }
+    }
+    HorizontalLayout {
+        x: parent.width - self.width;
+        y: 0px;
+        width: root.side;
+        height: parent.height;
+        spacing: 8px;
+        alignment: end;
         if root.page == 0: VerticalLayout {
             alignment: center;
             BarButton {
@@ -356,8 +415,8 @@ export component TopBar inherits Rectangle {
                 label: root.scanning ? "Scanning" : root.has-tree ? "Rescan" : "Scan";
                 clicked => { root.rescan(); }
                 scan-row := HorizontalLayout {
-                    padding-left: 10px;
-                    padding-right: 12px;
+                    padding-left: root.tight ? 8px : 10px;
+                    padding-right: root.tight ? 8px : 12px;
                     spacing: 8px;
                     VerticalLayout {
                         alignment: center;
@@ -367,7 +426,7 @@ export component TopBar inherits Rectangle {
                             tone: root.scanning || !root.has-place ? Theme.text-faint : Theme.text;
                         }
                     }
-                    Text {
+                    if !root.tight: Text {
                         text: root.scanning ? "Scanning…" : root.has-tree ? "Rescan" : "Scan";
                         color: root.scanning || !root.has-place ? Theme.text-faint : Theme.text;
                         vertical-alignment: center;
@@ -378,7 +437,7 @@ export component TopBar inherits Rectangle {
         VerticalLayout {
             alignment: center;
             search := BarButton {
-                width: root.tight ? 180px : 330px;
+                width: root.search-width;
                 boxed: true;
                 enabled: root.has-tree;
                 label: "Search this scan, or type a command (Control K)";
@@ -393,12 +452,12 @@ export component TopBar inherits Rectangle {
                     }
                     Text {
                         horizontal-stretch: 1;
-                        text: root.tight ? "Search" : "Search or type a command";
+                        text: root.search-width < 310px ? "Search" : "Search or type a command";
                         color: root.has-tree ? Theme.text-muted : Theme.text-faint;
                         overflow: elide;
                         vertical-alignment: center;
                     }
-                    Text { text: "Ctrl K"; font-size: Theme.font-small; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; }
+                    if root.search-width > 160px: Text { text: "Ctrl K"; font-size: Theme.font-small; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; }
                 }
             }
         }
@@ -412,7 +471,7 @@ export component TopBar inherits Rectangle {
                 if root.list-open: Rectangle { border-radius: 8px; background: Theme.track; }
                 list-row := HorizontalLayout {
                     padding-left: 8px;
-                    padding-right: 10px;
+                    padding-right: root.tight ? 8px : 10px;
                     spacing: 7px;
                     VerticalLayout {
                         alignment: center;
@@ -442,9 +501,15 @@ export component TopBar inherits Rectangle {
             Rectangle { }
         }
     }
+    switch := PageSwitch {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        current: root.page != 0 ? -1 : root.exploring ? 1 : 0;
+        chosen(i) => { root.main-chosen(i == 1); }
+    }
 }
 
-// What can be freed, the same numbers in both modes (src/gain.rs).
+// What can be freed, the same numbers on both main pages (src/gain.rs).
 export struct GainPart {
     size: string,
     // Of the total, 0 to 1.
