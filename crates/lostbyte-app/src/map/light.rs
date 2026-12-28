@@ -74,6 +74,21 @@ impl Light {
         light
     }
 
+    /// Lights whole items: what the search found.
+    pub fn whole(tree: &Tree, ids: &[NodeId]) -> Light {
+        let mut light = Light::default();
+        for &id in ids {
+            // Something empty counts too.
+            let bytes = tree.node(id).size.max(1);
+            light.pieces.insert(id, bytes);
+            for a in std::iter::once(id).chain(tree.ancestors(id)) {
+                let sum = light.sums.entry(a).or_default();
+                *sum = sum.saturating_add(bytes);
+            }
+        }
+        light
+    }
+
     /// How much of `id` can be freed.
     pub fn within(&self, tree: &Tree, id: NodeId) -> u64 {
         let own = tree.node(id).size;

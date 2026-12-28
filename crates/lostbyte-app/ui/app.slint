@@ -739,6 +739,9 @@ export component AppWindow inherits Window {
     callback search-chosen(int);
     // Enter: the text, so that what was typed last counts; a command may act on every result.
     callback search-accepted(string);
+    callback search-closed();
+    property <bool> searching: search-popup.is-open;
+    changed searching => { if (!root.searching) { root.search-closed(); } }
     callback search-opened();
 
     // The tree or the map (9) gets the keyboard, once what has it now has closed.
@@ -1042,8 +1045,20 @@ export component AppWindow inherits Window {
                     on: root.side-tab == 0 && root.lens-kind == k.label;
                     clicked => { root.kind-chosen(k.label); root.keys-to-tree(); kinds-popup.close(); }
                 }
+                HorizontalLayout {
+                    spacing: 12px;
+                    padding-top: 6px;
+                    Text { text: "Color blocks by"; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
+                    Pills {
+                        options: ["File type", "Age"];
+                        selected: Prefs.treemap-color;
+                        label: "Color blocks by";
+                        seg-width: 96px;
+                        chosen(i) => { Prefs.treemap-color = i; Prefs.changed(); }
+                    }
+                }
                 Text {
-                    text: root.side-tab == 0 ? "Pick one to light only that kind on the map." : "The file extensions that take the most space.";
+                    text: Prefs.treemap-color == 1 ? "Changed lately is bright, untouched for years is dim." : root.side-tab == 0 ? "Pick one to light only that kind on the map." : "The file extensions that take the most space.";
                     color: Theme.text-muted;
                     font-size: Theme.font-small;
                     wrap: word-wrap;
@@ -1541,7 +1556,7 @@ export component AppWindow inherits Window {
                 visible: root.page == 0 && root.new-ui && !root.on-list;
                 background: Theme.canvas;
                 map := MapView {
-                    property <length> list-w: root.list-open && root.has-tree ? min(500px, parent.width * 0.42) : 0px;
+                    property <length> list-w: root.list-open && root.has-tree ? clamp(parent.width * Prefs.split-list, 300px, max(300px, parent.width - 420px)) : 0px;
                     x: 8px + (self.list-w > 0px ? self.list-w + 6px : 0px);
                     y: 0px;
                     width: parent.width - 8px - self.x;
@@ -1582,6 +1597,16 @@ export component AppWindow inherits Window {
                     multi: root.tree-multi;
                     biggest: root.biggest;
                     close => { root.list-open = false; root.keys-to-tree(); }
+                }
+                if root.list-open && root.has-tree: SplitHandle {
+                    vertical: true;
+                    x: 8px + map.list-w;
+                    y: 0px;
+                    width: 6px;
+                    height: map.height;
+                    moved-by(d) => { Prefs.split-list = clamp((map.list-w + d) / max(1px, parent.width), 0.2, 0.6); }
+                    ended => { root.treemap-resized(); Prefs.changed(); }
+                    reset => { Prefs.split-list = 0.36; Prefs.changed(); }
                 }
                 if !root.has-tree && !root.scanning: Rectangle {
                     x: 8px;

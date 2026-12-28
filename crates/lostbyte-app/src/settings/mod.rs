@@ -134,12 +134,15 @@ pub struct Settings {
     pub split_top: f32,
     pub split_tree: f32,
     pub split_side: f32,
+    /// Width of the list beside the map.
+    pub split_list: f32,
 }
 
 /// Default Analyze splits (see `Settings::split_top` and the two after it).
 pub const SPLIT_TOP: f32 = 0.8;
 pub const SPLIT_TREE: f32 = 0.66;
 pub const SPLIT_SIDE: f32 = 0.5;
+pub const SPLIT_LIST: f32 = 0.36;
 
 /// Logical processors of this PC.
 pub fn logical_cores() -> usize {
@@ -174,6 +177,7 @@ impl Default for Settings {
             split_top: SPLIT_TOP,
             split_tree: SPLIT_TREE,
             split_side: SPLIT_SIDE,
+            split_list: SPLIT_LIST,
         }
     }
 }
@@ -198,6 +202,7 @@ impl Settings {
         self.split_top = finite_clamp(self.split_top, 0.3, 0.92, d.split_top);
         self.split_tree = finite_clamp(self.split_tree, 0.3, 0.85, d.split_tree);
         self.split_side = finite_clamp(self.split_side, 0.15, 0.85, d.split_side);
+        self.split_list = finite_clamp(self.split_list, 0.2, 0.6, d.split_list);
         self.saved_folders.retain(|f| !f.trim().is_empty());
         self.saved_folders.truncate(crate::places::MAX_SAVED);
         self.version = VERSION;
@@ -241,6 +246,7 @@ impl Settings {
         take(map, "split-top", &mut s.split_top);
         take(map, "split-tree", &mut s.split_tree);
         take(map, "split-side", &mut s.split_side);
+        take(map, "split-list", &mut s.split_list);
         s.sanitized()
     }
 
