@@ -28,6 +28,12 @@ pub struct Look {
     pub free_dull: [u8; 3],
     /// Blocks that are not lit.
     pub unlit: [u8; 3],
+    /// Text on blocks.
+    ink: [u8; 3],
+    /// Shaded blocks, in place of flat ones.
+    pub cushion: bool,
+    /// The time to color blocks by age, in place of by kind.
+    pub age_at: Option<i64>,
 }
 
 impl Look {
@@ -42,8 +48,45 @@ impl Look {
             free: rgb(t.free),
             free_dull: rgb(t.free_dull),
             unlit: [between(0), between(1), between(2)],
+            ink: rgb(t.ink),
+            cushion: false,
+            age_at: None,
         }
     }
+
+    /// The colors with what the settings say about blocks.
+    pub fn with(s: &crate::settings::Settings, now: i64) -> Look {
+        use crate::settings::{TreemapColor, TreemapStyle};
+        let mut look = Look::of(&s.tokens());
+        look.cushion = s.treemap_style == TreemapStyle::Cushion;
+        look.age_at = (s.treemap_color == TreemapColor::Age).then_some(now);
+        if !s.treemap_frames {
+            look.shells = [look.ground; 4];
+        }
+        look
+    }
+
+    /// The color for something last changed at `modified`, light enough for the text on it.
+    fn aged(&self, modified: i64, now: i64) -> [u8; 3] {
+        let base = crate::filetype::age_rgb(modified, now);
+        (0..=20)
+            .map(|i| crate::filetype::mix(base, [255; 3], i as f32 / 20.0))
+            .find(|&c| contrast(c, self.ink) >= if self.cushion { 6.5 } else { 5.0 })
+            .unwrap_or([255; 3])
+    }
+}
+
+/// WCAG contrast ratio.
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let light = |c: [u8; 3]| {
+        let l = c.map(|v| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        });
+        0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2] + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
 }
 
 /// One line of text on the map, in logical pixels.
@@ -84,6 +127,8 @@ pub struct Lit<'a> {
     pub lens: light::Lens,
     /// Shrink, build folders, temporary files.
     pub parts: &'a [light::Light; 3],
+    /// What the search found: only that keeps its color.
+    pub found: Option<&'a light::Light>,
 }
 
 /// Least share of a block that must be free to get its corner marked.
@@ -135,13 +180,21 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
             Lens::Kind(k) if k != kind => Some(0),
             Lens::Kind(_) | Lens::None => None,
         };
+        let part = match lit.found {
+            Some(f) => (f.in_block(tree, b, &shown) == 0).then_some(0),
+            None => part,
+        };
         let coat = match part {
             Some(0) => Coat { color: look.unlit, lit: 0.0, corner: false },
             Some(f) => Coat { color: look.free_dull, lit: (f as f64 / b.size.max(1) as f64).min(1.0) as f32, corner: false },
             None => {
                 let some = (0..3).map(free).fold(0, u64::saturating_add);
                 let corner = lit.lens == Lens::None && b.rect.w.min(b.rect.h) >= 30.0 * scale && some as f64 >= b.size as f64 * CORNER_SHARE && some > 0;
-                Coat { color: look.kinds[kind as usize], lit: 0.0, corner }
+                let color = match (look.age_at, lit.lens) {
+                    (Some(now), Lens::None) => look.aged(tree.node(b.node).modified, now),
+                    _ => look.kinds[kind as usize],
+                };
+                Coat { color, lit: 0.0, corner }
             }
         };
         coats.push(coat);
@@ -166,6 +219,9 @@ pub fn paint(blocks: &[Nested], coats: &[Coat], w: u32, h: u32, scale: f32, look
         fill_block(px, pw, ph, &b.rect, radius, c.color, b.rect.y);
         if c.lit > 0.0 && rise > 0.0 {
             fill_block(px, pw, ph, &b.rect, radius, look.free, b.rect.y + b.rect.h * (1.0 - c.lit * rise));
+        }
+        if look.cushion && b.head.is_none() && c.color != look.unlit {
+            shade_block(px, pw, ph, &b.rect);
         }
         if c.corner {
             fill_corner(px, pw, ph, &b.rect, radius, 14.0 * scale, look.free);
@@ -265,6 +321,23 @@ fn fill_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, 
     }
 }
 
+/// Shades a block from the upper left to the lower right. Kept slight: names stand on it.
+fn shade_block(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect) {
+    let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
+    let (x0, y0) = (at(r.x, w), at(r.y, h));
+    let (x1, y1) = (at(r.x + r.w, w).max(x0), at(r.y + r.h, h).max(y0));
+    let (bw, bh) = ((x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32);
+    for y in y0..y1 {
+        let down = (y - y0) as u32 * 6144 / bh;
+        for (i, p) in px[y * w..][x0..x1].iter_mut().enumerate() {
+            // 65536 is the color itself; 1.04 to 0.85 of it from corner to corner.
+            let f = 68_096 - down - i as u32 * 6144 / bw;
+            let s = |v: u8| ((u32::from(v) * f + 32_768) >> 16).min(255) as u8;
+            *p = Rgba8Pixel { r: s(p.r), g: s(p.g), b: s(p.b), a: 255 };
+        }
+    }
+}
+
 /// Fills the lower right corner of a block, `side` along both edges.
 fn fill_corner(px: &mut [Rgba8Pixel], w: usize, h: usize, r: &Rect, radius: f32, side: f32, c: [u8; 3]) {
     let at = |v: f32, max: usize| (v.round().max(0.0) as usize).min(max);
@@ -295,7 +368,7 @@ mod tests {
     static NOTHING: std::sync::LazyLock<[light::Light; 3]> = std::sync::LazyLock::new(Default::default);
 
     fn dark() -> Lit<'static> {
-        Lit { lens: Lens::None, parts: &NOTHING }
+        Lit { lens: Lens::None, parts: &NOTHING, found: None }
     }
 
     fn look() -> Look {
@@ -350,7 +423,7 @@ mod tests {
         let parts = [light::Light::of(&tree, &[(at("trip.mp4"), 2_500_000)]), light::Light::default(), light::Light::default()];
         let look = look();
         let color_at = |lens, name: &str, share: f32| {
-            let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, None, Lit { lens, parts: &parts });
+            let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, None, Lit { lens, parts: &parts, found: None });
             let b = d.blocks.iter().find(|b| b.rest == 0 && tree.name(b.node) == name).unwrap().rect;
             let image = paint(&d.blocks, &d.coats, 1200, 700, 1.0, &look, 1.0);
             let p = image.as_slice()[(b.y + b.h * share) as usize * 1200 + (b.x + b.w / 2.0) as usize];
@@ -390,6 +463,61 @@ mod tests {
                 n = (d.blocks.len(), d.lines.len());
             }
             println!("{w}x{h}: {:.1} ms, {} blocks, {} lines", t.elapsed().as_secs_f64() * 100.0, n.0, n.1);
+        }
+    }
+
+    #[test]
+    fn text_is_readable_on_every_age_shaded_or_not() {
+        use crate::settings::palette::PALETTES;
+        use crate::settings::{Appearance, Settings, TreemapColor, TreemapStyle};
+        const DAY: i64 = 86_400;
+        let now = 1_800_000_000;
+        for p in PALETTES {
+            for appearance in [Appearance::Light, Appearance::Dark] {
+                for style in [TreemapStyle::Cushion, TreemapStyle::Flat] {
+                    let s = Settings { palette: p.id.into(), appearance, treemap_style: style, treemap_color: TreemapColor::Age, ..Settings::default() };
+                    let look = Look::with(&s, now);
+                    let darkest = if look.cushion { 218.0 / 256.0 } else { 1.0 };
+                    let ages = [0, 1, 30, 200, 400, 1500, 4000].map(|d| look.aged(now - d * DAY, now));
+                    for c in ages.into_iter().chain([look.aged(0, now)]).chain(look.kinds) {
+                        let c = c.map(|v| (f32::from(v) * darkest) as u8);
+                        assert!(contrast(c, look.ink) >= 4.0, "{} {appearance:?} {style:?} {c:?} {}", p.id, contrast(c, look.ink));
+                    }
+                    assert!(contrast(ages[0], look.ink) > contrast(ages[6], look.ink), "{}: old is dimmer", p.id);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn age_shading_and_outlines_change_the_picture() {
+        use crate::settings::{Settings, TreemapColor, TreemapStyle};
+        let tree = sample();
+        let kinds = folder_kinds(&tree);
+        let flat = Settings { treemap_style: TreemapStyle::Flat, ..Settings::default() };
+        let show = |s: &Settings| {
+            let look = Look::with(s, 1_800_000_000);
+            let d = draw(&tree, &kinds, tree.root(), 900, 600, 1.0, &look, None, dark());
+            paint(&d.blocks, &d.coats, 900, 600, 1.0, &look, 1.0).as_bytes().to_vec()
+        };
+        let base = show(&flat);
+        assert!(base == show(&flat));
+        assert!(base != show(&Settings { treemap_style: TreemapStyle::Cushion, ..flat.clone() }));
+        assert!(base != show(&Settings { treemap_color: TreemapColor::Age, ..flat.clone() }));
+        assert!(base != show(&Settings { treemap_frames: false, ..flat.clone() }));
+    }
+
+    #[test]
+    fn a_search_lights_only_what_it_found() {
+        let tree = sample();
+        let kinds = folder_kinds(&tree);
+        let trip = (0..tree.len() as NodeId).find(|&id| tree.name(id).starts_with("trip")).unwrap();
+        let found = light::Light::whole(&tree, &[trip]);
+        let lit = Lit { found: Some(&found), ..dark() };
+        let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look(), None, lit);
+        for (b, c) in d.blocks.iter().zip(&d.coats).filter(|(b, _)| b.head.is_none()) {
+            let has = b.rest == 0 && (b.node == trip || tree.ancestors(trip).any(|a| a == b.node));
+            assert_eq!(c.color != look().unlit, has, "{}", block_name(&tree, b));
         }
     }
 }

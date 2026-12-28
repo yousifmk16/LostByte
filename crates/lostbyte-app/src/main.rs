@@ -676,6 +676,13 @@ fn connect(ui: &AppWindow, app: &Shared) {
     });
 
     let (w, a) = (ui.as_weak(), app.clone());
+    ui.on_search_closed(move || {
+        if let Some(ui) = w.upgrade() {
+            map::view::light_found(&ui, &a, &[]);
+        }
+    });
+
+    let (w, a) = (ui.as_weak(), app.clone());
     ui.on_search_edited(move |text| {
         let (w, a2) = (w.clone(), a.clone());
         a.borrow().search_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || {
@@ -929,6 +936,7 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
         let all = found.all.then(|| found.ids.clone());
         found.ids.truncate(finder::MATCHES);
         show_found(ui, app, &tree, &found.ids);
+        map::view::light_found(ui, app, &found.ids);
         ui.set_search_current(0);
         ui.set_search_note(found.note.into());
         let mut a = app.borrow_mut();
@@ -948,6 +956,7 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
         String::new()
     };
     show_found(ui, app, &tree, &ids);
+    map::view::light_found(ui, app, &ids);
     ui.set_search_current(0);
     ui.set_search_note(note.into());
     let mut a = app.borrow_mut();
@@ -1400,11 +1409,12 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
         ..a.style
     };
     let parts = if ui.get_new_ui() { a.map.lights(&tree) } else { Default::default() };
+    let found = a.map.found.clone();
     let vis = a.visible_sizes.as_deref().map(Vec::as_slice);
     let (buffer, blocks, framed) = if ui.get_new_ui() {
         let vis = vis.filter(|_| !style.show_hidden);
-        let look = map::Look::of(&settings::current().tokens());
-        let lit = map::Lit { lens: a.map.lens, parts: &parts };
+        let look = map::Look::with(&settings::current(), now_secs());
+        let lit = map::Lit { lens: a.map.lens, parts: &parts, found: found.as_deref() };
         let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &look, vis, lit);
         let image = map::paint(&drawn.blocks, &drawn.coats, w, h, scale, &look, 1.0);
         ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));

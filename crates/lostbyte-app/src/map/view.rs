@@ -31,6 +31,8 @@ pub struct State {
     pub lens: Lens,
     /// Shrink, build folders and temporary files in this scan; empty until they are needed.
     lights: Option<std::rc::Rc<[Light; 3]>>,
+    /// What the open search found.
+    pub found: Option<std::rc::Rc<Light>>,
     rise: Timer,
     /// Block under the pointer.
     hover: Option<usize>,
@@ -56,6 +58,7 @@ impl State {
         self.coats = Vec::new();
         self.rise.stop();
         self.lights = None;
+        self.found = None;
         self.hover = None;
         self.at = None;
         self.wheel = 0.0;
@@ -174,6 +177,22 @@ pub fn lights_changed(ui: &AppWindow) {
     }
 }
 
+/// Lights what the search found, as long as some of it is in the folder on show.
+pub fn light_found(ui: &AppWindow, app: &Shared, ids: &[NodeId]) {
+    {
+        let mut a = app.borrow_mut();
+        let Some(tree) = a.tree.clone() else { return };
+        let light = Light::whole(&tree, ids);
+        let seen = !ids.is_empty() && light.within(&tree, a.focus) > 0;
+        if !seen && a.map.found.is_none() {
+            return;
+        }
+        a.map.found = seen.then(|| std::rc::Rc::new(light));
+        a.map.rise.stop();
+    }
+    render_treemap(ui, app, Zoom::None);
+}
+
 /// Lights `lens`, or shows the whole map again when it was lit already.
 pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
     let (lens, top) = {
@@ -214,7 +233,7 @@ fn rise(ui: &AppWindow, app: &Shared) {
         return;
     }
     let at = move |ui: &AppWindow, a: &crate::App, t: f32| {
-        let look = super::Look::of(&crate::settings::current().tokens());
+        let look = super::Look::with(&crate::settings::current(), crate::now_secs());
         let (w, h) = ((ui.get_treemap_width() * a.scale).round() as u32, (ui.get_treemap_height() * a.scale).round() as u32);
         let image = super::paint(&a.map.blocks, &a.map.coats, w, h, a.scale, &look, 1.0 - (1.0 - t).powi(4));
         ui.set_treemap_image(slint::Image::from_rgba8(image));

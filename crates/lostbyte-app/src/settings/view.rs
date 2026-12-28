@@ -322,6 +322,7 @@ pub fn write_prefs(ui: &AppWindow, s: &Settings) {
     p.set_split_top(s.split_top);
     p.set_split_tree(s.split_tree);
     p.set_split_side(s.split_side);
+    p.set_split_list(s.split_list);
 }
 
 pub fn read_prefs(ui: &AppWindow, base: &Settings) -> Settings {
@@ -373,6 +374,7 @@ pub fn read_prefs(ui: &AppWindow, base: &Settings) -> Settings {
         split_top: p.get_split_top(),
         split_tree: p.get_split_tree(),
         split_side: p.get_split_side(),
+        split_list: p.get_split_list(),
 
         ..base.clone()
     }

@@ -3,6 +3,7 @@ import { Theme, ThemedButton, FocusRing } from "theme.slint";
 import { Tag } from "widgets.slint";
 import { Glyph, BarButton, GainPart, GainState } from "shell.slint";
 import { TempFilesState } from "temp_files.slint";
+import { Prefs } from "settings.slint";
 
 // A kind of file, or a file extension, and its share of the scan.
 export struct TypeRow {
@@ -264,7 +265,7 @@ export component Dock inherits Rectangle {
             BarButton {
                 height: 60px;
                 width: root.tight ? 132px : 178px;
-                label: root.lens-kind == "" ? "Colors: kinds of file. Show them" : "Only " + root.lens-kind + " is lit. Show the kinds of file";
+                label: root.lens-kind == "" ? (Prefs.treemap-color == 1 ? "Colors: age. Show the kinds of file" : "Colors: kinds of file. Show them") : "Only " + root.lens-kind + " is lit. Show the kinds of file";
                 clicked => { root.open-kinds(); }
                 VerticalLayout {
                     padding-left: 12px;
@@ -285,7 +286,7 @@ export component Dock inherits Rectangle {
                         }
                     }
                     Text {
-                        text: root.lens-kind != "" ? "Only " + root.lens-kind : root.tight ? "Kinds of file" : "Colors: kinds of file";
+                        text: root.lens-kind != "" ? "Only " + root.lens-kind : Prefs.treemap-color == 1 ? "Colors: age" : root.tight ? "Kinds of file" : "Colors: kinds of file";
                         font-size: Theme.font-small;
                         color: Theme.text-soft;
                         overflow: elide;

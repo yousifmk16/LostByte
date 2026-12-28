@@ -481,3 +481,22 @@ fn the_first_open_asks_once_and_settings_switch_the_mode() {
     prefs.invoke_changed();
     assert!(!ui.get_clean() && !ui.get_explore());
 }
+
+#[test]
+fn an_open_search_lights_its_matches_and_the_light_goes_with_it() {
+    let s = open();
+    let ui = &s.page.ui;
+    let lit = || s.app.borrow().map.found.is_some();
+    ui.invoke_search_opened();
+    assert!(!lit());
+    ui.invoke_search_edited("bin".into());
+    s.page.wait(200);
+    assert!(ui.get_search_results().row_count() > 0 && lit());
+    ui.invoke_search_edited("no such name".into());
+    s.page.wait(200);
+    assert!(!lit(), "nothing found: the whole map stays in color");
+    ui.invoke_search_edited("bin".into());
+    s.page.wait(200);
+    ui.invoke_search_closed();
+    assert!(!lit());
+}
