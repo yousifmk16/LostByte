@@ -9,9 +9,12 @@ use crate::cache::VolumeCache;
 use crate::tree::Tree;
 
 pub mod changes;
+#[cfg(windows)]
+pub mod journal;
 pub mod mft;
 pub mod ntfs;
 pub mod records;
+pub mod relist;
 #[cfg(windows)]
 pub mod usn;
 pub mod walk;
@@ -126,8 +129,8 @@ pub struct CachedScan {
 }
 
 /// Scans `path` using the cache in the default folder ([`crate::cache::default_dir`]):
-/// for an elevated NTFS drive root, the cached scan is updated from the USN journal when it
-/// can be (a second or less); otherwise a full [`scan`] runs. The result is saved for next time.
+/// for the root of an NTFS drive, the cached scan is updated from the USN journal when it can be
+/// (a second or less); otherwise a full [`scan`] runs. The result is saved for next time.
 ///
 /// To show the last result right away at startup, call [`crate::cache::load_result`] first.
 pub fn scan_with_cache(path: &Path, progress: &Progress) -> Result<CachedScan, ScanError> {
@@ -224,8 +227,15 @@ static CACHE_SAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
 fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
     *CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     let res = std::thread::Builder::new().name("lostbyte-cache-save".into()).spawn(move || {
+        // Also when the save panics: the app waits for it when it closes.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                cache_save_done();
+            }
+        }
+        let _done = Done;
         job();
-        cache_save_done();
     });
     if res.is_err() {
         cache_save_done();
@@ -287,7 +297,11 @@ fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> R
 
     #[cfg(windows)]
     if let (Some(letter), Some(mut cache)) = (mft::drive_root_letter(path), cached) {
-        match usn::rescan(letter, &mut cache, progress) {
+        let updated = match cache.header.method {
+            Method::Walk if !crate::elevation::is_elevated() => journal::rescan(letter, &mut cache, progress),
+            _ => usn::rescan(letter, &mut cache, progress),
+        };
+        match updated {
             Ok(usn::RescanOutcome::Updated(r)) => {
                 progress.found.store(r.result.tree.len() as u64, Ordering::Relaxed);
                 let dir = cache_dir.to_path_buf();
@@ -310,9 +324,8 @@ fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> R
     Ok(CachedScan { timed, source: Source::FullScan, cache_note: join(notes) })
 }
 
-/// Like [`scan`], saving the cache to `cache_dir`: for an MFT scan with the record numbers
-/// and the journal position taken before the scan started, saved before `into_built()` moves
-/// record names into the tree (halving peak RAM).
+/// Like [`scan`], saving the cache to `cache_dir` in the background: for a whole NTFS drive with
+/// the record numbers and the journal position taken before the scan started.
 fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec<String>) -> Result<Timed, ScanError> {
     use std::sync::atomic::Ordering;
     let start = Instant::now();
@@ -340,6 +353,7 @@ fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec
                             skipped,
                         },
                         table,
+                        links: Vec::new(),
                     };
                     let built = cache.table.build();
                     let result = ScanResult { tree: built.tree, method: Method::Mft, skipped: built.skipped };
@@ -360,12 +374,19 @@ fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec
     }
     let _ = &notes;
 
-    let result = walk::scan(path, progress)?;
+    // The journal can only bring the scan of a whole NTFS drive up to date.
+    #[cfg(windows)]
+    let volume = mft::drive_root_letter(path)
+        .filter(|_| walk::is_ntfs(path))
+        .and_then(|letter| Some((usn::volume_serial(letter)?, journal::current_position(letter).ok()?)));
+    #[cfg(not(windows))]
+    let volume = None;
+    let (result, walked) = walk::scan_records(path, progress)?;
     if !progress.cancel.load(Ordering::Relaxed) {
-        let cache = VolumeCache::from_scan(path, &result);
-        if let Err(e) = cache.save(cache_dir) {
-            notes.push(e.to_string());
-        }
+        let (path, dir) = (path.to_path_buf(), cache_dir.to_path_buf());
+        spawn_cache_save(move || {
+            let _ = VolumeCache::from_walk(&path, walked, volume).save(&dir);
+        });
     }
     Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note })
 }
@@ -395,7 +416,7 @@ mod cache_tests {
         assert_eq!(header.method, Method::Walk);
         assert_eq!(cached.tree.node(cached.tree.root()).size, 300);
 
-        // A walk has no journal: the next call scans again and sees the change.
+        // The walk of a folder has no journal: the next call scans again and sees the change.
         std::fs::write(scanned.join("two.bin"), [0u8; 50]).unwrap();
         let second = scan_with_cache_in(&scanned, &Progress::default(), &cache_dir).unwrap();
         let t = &second.timed.result.tree;

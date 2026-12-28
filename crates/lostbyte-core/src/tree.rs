@@ -369,6 +369,30 @@ pub struct FlatEntries {
     pub names: Vec<u8>,
 }
 
+impl FlatEntries {
+    pub fn from_entries(entries: &[RawEntry]) -> FlatEntries {
+        let n = entries.len();
+        let mut parents = Vec::with_capacity(n);
+        let mut sizes = Vec::with_capacity(n);
+        let mut modified = Vec::with_capacity(n);
+        let mut flags = Vec::with_capacity(n);
+        let mut name_offs = Vec::with_capacity(n + 1);
+        let name_bytes: usize = entries.iter().map(|e| e.name.len().min(u16::MAX as usize)).sum();
+        let mut names = Vec::with_capacity(name_bytes);
+        for e in entries {
+            let s = clamp_name(&e.name);
+            name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
+            names.extend_from_slice(s.as_bytes());
+            parents.push(e.parent);
+            sizes.push(if e.is_dir { 0 } else { e.size });
+            modified.push(e.modified);
+            flags.push(u8::from(e.is_dir) | (u8::from(e.hidden) << 1));
+        }
+        name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
+        FlatEntries { parents, sizes, modified, flags, name_offs, names }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
     nodes: Vec<CompactNode>,
@@ -430,24 +454,7 @@ impl Tree {
         if n == 0 || (root as usize) >= n {
             return Tree::default();
         }
-        let mut parents = Vec::with_capacity(n);
-        let mut sizes = Vec::with_capacity(n);
-        let mut modified = Vec::with_capacity(n);
-        let mut flags = Vec::with_capacity(n);
-        let mut name_offs = Vec::with_capacity(n + 1);
-        let name_bytes: usize = entries.iter().map(|e| e.name.len().min(u16::MAX as usize)).sum();
-        let mut names = Vec::with_capacity(name_bytes);
-        for e in entries {
-            let s = clamp_name(&e.name);
-            name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
-            names.extend_from_slice(s.as_bytes());
-            parents.push(e.parent);
-            sizes.push(if e.is_dir { 0 } else { e.size });
-            modified.push(e.modified);
-            flags.push(u8::from(e.is_dir) | (u8::from(e.hidden) << 1));
-        }
-        name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
-        Self::build_flat(FlatEntries { parents, sizes, modified, flags, name_offs, names }, root)
+        Self::build_flat(FlatEntries::from_entries(&entries), root)
     }
 
     /// Builds a compact [`Tree`] directly from flat arrays (zero per-entry `Box<str>` allocations).
