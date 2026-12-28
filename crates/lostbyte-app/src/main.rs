@@ -16,6 +16,7 @@ mod finder;
 mod folder_picker;
 mod history_view;
 mod lists;
+mod map;
 #[cfg(test)]
 mod list_scroll_tests;
 mod places;
@@ -298,6 +299,8 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
+    // The two-mode interface is not finished: only test programs ask for it.
+    ui.set_new_ui(std::env::var("LOSTBYTE_NEW_UI").as_deref() == Ok("1"));
     let model = Rc::new(TreeModel::default());
     model.set_show_hidden(prefs.show_hidden);
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
@@ -1299,7 +1302,19 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
         ..a.style
     };
     let vis = a.visible_sizes.as_deref().map(Vec::as_slice);
-    let (buffer, blocks, framed) = render::render_with_vis(&tree, &kinds, a.focus, w, h, &style, vis);
+    let (buffer, blocks, framed) = if ui.get_new_ui() {
+        let vis = vis.filter(|_| !style.show_hidden);
+        let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &map::Look::default(), vis);
+        ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));
+        let blocks = drawn
+            .blocks
+            .iter()
+            .map(|b| Block { rect: b.rect, node: b.node, depth: b.depth + 1, leaf: b.head.is_none() })
+            .collect();
+        (drawn.image, blocks, Vec::new())
+    } else {
+        render::render_with_vis(&tree, &kinds, a.focus, w, h, &style, vis)
+    };
     let ms = t.elapsed().as_secs_f64() * 1000.0;
     a.last_render = Instant::now();
     a.last_treemap_size = (w, h);
@@ -1345,6 +1360,19 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     );
     a.blocks = blocks;
     a.scale = scale;
+}
+
+fn map_line(l: map::Line) -> MapLine {
+    MapLine {
+        x: l.x,
+        y: l.y,
+        w: l.w,
+        text: l.text.into(),
+        size: l.size,
+        face: l.face as i32,
+        weight: l.weight,
+        on_shell: l.on_shell,
+    }
 }
 
 fn now_secs() -> i64 {
