@@ -240,9 +240,9 @@ export component TopBar inherits Rectangle {
     callback crumb-chosen(int);
     // The page switch is in the middle; each side has this much.
     property <length> side: (self.width - switch.width) / 2 - 12px;
-    // Of the left side, what the logo leaves.
-    property <length> room: root.side - 16px - 28px * Theme.zoom * Theme.wordmark-aspect - 20px;
-    property <length> search-width: clamp(root.side - (root.tight ? 286px : 404px) * Theme.zoom, 110px, 330px);
+    // Of the left side, what the menu button leaves.
+    property <length> room: root.side - 8px - menu-btn.width - 12px;
+    property <length> search-width: clamp(root.side - (root.tight ? 242px : 360px) * Theme.zoom, 110px, 330px);
     // The first folder is always there, then as many of the last ones as fit.
     property <int> last-crumbs: root.room > 560px ? 1 : 0;
     property <length> crumb-most: root.last-crumbs > 0 ? 130px : 90px;
@@ -281,21 +281,21 @@ export component TopBar inherits Rectangle {
         y: 0px;
         width: root.side;
         height: parent.height;
-        padding-left: 16px;
+        padding-left: 8px;
         spacing: 8px;
         alignment: start;
         VerticalLayout {
             alignment: center;
-            Image {
-                height: 28px * Theme.zoom;
-                width: self.height * Theme.wordmark-aspect;
-                source: Theme.wordmark;
-                image-fit: contain;
-                accessible-role: text;
-                accessible-label: "LostByte";
+            menu-btn := BarButton {
+                width: 72px;
+                height: 52px;
+                label: "LostByte menu";
+                clicked => { root.open-menu(); }
+                // As many pixels as the picture has (settings/icon.rs), so that it stays sharp.
+                Image { x: 4px; y: 4px; width: 44px; height: 44px; source: Theme.app-icon; }
+                Chevron { x: 54px; y: 20px; turn: 1; tone: Theme.text-muted; }
             }
         }
-        Rectangle { width: 4px; }
         VerticalLayout {
             alignment: center;
             place-btn := BarButton {
@@ -482,15 +482,6 @@ export component TopBar inherits Rectangle {
             }
         }
         VerticalLayout {
-            alignment: center;
-            BarButton {
-                width: 36px;
-                label: "Menu";
-                clicked => { root.open-menu(); }
-                Glyph { size: 20px; commands: "M4 7 L20 7 M4 12 L20 12 M4 17 L20 17"; tone: Theme.text; }
-            }
-        }
-        VerticalLayout {
             CaptionButtons {
                 height: 40px;
                 maximized: root.maximized;
@@ -600,22 +591,21 @@ export component AppMenu inherits VerticalLayout {
     in property <string> hidden-text;
     callback open-page(int);
     callback export-csv();
-    callback about();
     callback done();
     property <int> current: -1;
+    property <int> last: root.can-export ? 5 : 4;
     function choose(i: int) {
         if (i >= 0 && i <= 3) { root.open-page(i + 1); root.done(); }
         if (i == 4) { Prefs.show-hidden = !Prefs.show-hidden; Prefs.changed(); }
         if (i == 5 && root.can-export) { root.export-csv(); root.done(); }
-        if (i == 6) { root.done(); root.about(); }
     }
     padding: 6px;
     FocusScope {
         height: 0px;
         init => { self.focus(); }
         key-pressed(e) => {
-            if (e.text == Key.DownArrow) { root.current = root.current >= 6 ? 0 : root.current == 4 && !root.can-export ? 6 : root.current + 1; return accept; }
-            if (e.text == Key.UpArrow) { root.current = root.current <= 0 ? 6 : root.current == 6 && !root.can-export ? 4 : root.current - 1; return accept; }
+            if (e.text == Key.DownArrow) { root.current = root.current >= root.last ? 0 : root.current + 1; return accept; }
+            if (e.text == Key.UpArrow) { root.current = root.current <= 0 ? root.last : root.current - 1; return accept; }
             if (e.text == "\n" || e.text == " ") { root.choose(root.current); return accept; }
             if (e.text == Key.Escape) { root.done(); return accept; }
             reject
@@ -636,8 +626,6 @@ export component AppMenu inherits VerticalLayout {
         chosen => { root.choose(4); }
     }
     AppMenuRow { text: "Export CSV to Documents"; enabled: root.can-export; current: root.current == 5; entered => { root.current = 5; } chosen => { root.choose(5); } }
-    Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.line; } }
-    AppMenuRow { text: "About LostByte"; current: root.current == 6; entered => { root.current = 6; } chosen => { root.choose(6); } }
 }
 
 // The line at the bottom of every page: what happened last, the drive, and a run that goes on.

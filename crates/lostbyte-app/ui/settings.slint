@@ -433,7 +433,7 @@ component AccentDot inherits Rectangle {
 
 export component SettingsPage inherits Rectangle {
     callback changed();
-    callback about();
+    in property <string> app-version;
 
     ScrollView {
         width: parent.width;
@@ -456,14 +456,6 @@ export component SettingsPage inherits Rectangle {
                             text: Prefs.save-note != "" ? Prefs.save-note : "Changes apply right away and are saved automatically.";
                             color: Theme.text-muted;
                             font-size: Theme.font-body;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        ThemedButton {
-                            text: "About LostByte";
-                            width: self.min-width;
-                            clicked => { root.about(); }
                         }
                     }
                     VerticalLayout {
@@ -778,7 +770,7 @@ export component SettingsPage inherits Rectangle {
                             }
                             Divider { }
                             Row {
-                                title: "Updates";
+                                title: "Updates · LostByte " + root.app-version;
                                 hint: UpdateState.status-text;
                                 ThemedButton {
                                     text: UpdateState.action-label;

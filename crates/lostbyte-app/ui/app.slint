@@ -1,4 +1,4 @@
-import { LineEdit, ListView, AboutSlint, Palette, ScrollView } from "std-widgets.slint";
+import { LineEdit, ListView, Palette, ScrollView } from "std-widgets.slint";
 import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, Enter, Stripes } from "theme.slint";
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
 import { ShrinkState, ShrinkPage, ShrinkAsk, CpuLimit, RunBar } from "shrink.slint";
@@ -829,8 +829,8 @@ export component AppWindow inherits Window {
 
 
     menu-popup := PopupWindow {
-        x: root.width - 152px - self.width;
-        y: 54px;
+        x: 8px;
+        y: 60px;
         width: 400px;
         height: menu-lines.preferred-height;
         close-policy: close-on-click-outside;
@@ -840,7 +840,6 @@ export component AppWindow inherits Window {
                 hidden-text: root.hidden-text;
                 open-page(p) => { root.page = p; }
                 export-csv => { root.export-csv(); }
-                about => { about-popup.show(); }
                 done => { menu-popup.close(); }
             }
         }
@@ -979,71 +978,6 @@ export component AppWindow inherits Window {
                         ListSel.page(ListSel.menu-list, name == "page-down", shift, ListSel.page-view, ListSel.page-row);
                     } else if (name != "esc") { ListSel.key(ListSel.menu-list, name, ctrl, shift); }
                 }
-            }
-        }
-    }
-
-    about-popup := PopupWindow {
-        x: (root.width - 440px) / 2;
-        y: 90px;
-        width: 440px;
-        height: about-body.preferred-height + 2px;
-        close-policy: close-on-click-outside;
-        PopBody {
-            about-body := VerticalLayout {
-                padding: 22px;
-                spacing: 12px;
-                HorizontalLayout {
-                    spacing: 12px;
-                    VerticalLayout {
-                        alignment: center;
-                        Image {
-                            width: 32px;
-                            height: 32px;
-                            source: Theme.app-icon;
-                            image-fit: contain;
-                        }
-                    }
-                    VerticalLayout {
-                        spacing: 2px;
-                        HorizontalLayout {
-                            spacing: 8px;
-                            alignment: start;
-                            Image {
-                                height: 28px;
-                                width: self.height * Theme.wordmark-aspect;
-                                source: Theme.wordmark;
-                                image-fit: contain;
-                                accessible-role: text;
-                                accessible-label: "LostByte";
-                            }
-                            Text {
-                                text: "v" + root.app-version;
-                                font-size: Theme.font-small;
-                                color: Theme.text-muted;
-                                vertical-alignment: bottom;
-                            }
-                        }
-                        Text {
-                            text: "Open source · GPL-3.0-or-later";
-                            font-size: Theme.font-small;
-                            color: Theme.text-muted;
-                        }
-                    }
-                }
-                Text {
-                    text: "Frees disk space by finding what takes room and shrinking files safely in place.";
-                    wrap: word-wrap;
-                    color: Theme.text-soft;
-                }
-                Text {
-                    text: "Built with Slint, FFmpeg, qpdf, oxipng, mozjpeg, and bundled OFL fonts (Mona Sans, Inter, Manrope, Geist, Figtree, IBM Plex Sans).";
-                    font-size: Theme.font-small;
-                    wrap: word-wrap;
-                    color: Theme.text-muted;
-                }
-                Rectangle { height: 1px; background: Theme.line; }
-                AboutSlint { }
             }
         }
     }
@@ -1211,7 +1145,7 @@ export component AppWindow inherits Window {
                 SettingsPage {
                     width: parent.width;
                     height: parent.height;
-                    about => { about-popup.show(); }
+                    app-version: root.app-version;
                 }
             }
             if root.page == 0 && root.on-list: CleanUp {

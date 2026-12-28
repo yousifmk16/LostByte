@@ -150,10 +150,8 @@ impl View {
 
     pub fn refresh_icon(&self, ui: &AppWindow) {
         let s = super::current();
-        let px = (48.0 * window::effective_scale(ui.window())).round().clamp(44.0, 192.0) as u32;
         let theme = ui.global::<Theme>();
-        theme.set_app_icon(super::icon::slint_image(&s.palette, px));
-        theme.set_wordmark(super::icon::wordmark_slint_image(theme_colors(&s).dark, wordmark_height_px(ui, &s)));
+        theme.set_app_icon(super::icon::slint_image(&s.palette, icon_px(ui)));
         window::apply_window_icon(ui.window(), &s.palette);
     }
 }
@@ -221,8 +219,9 @@ pub fn theme_colors(s: &Settings) -> ThemeColors {
     }
 }
 
-fn wordmark_height_px(ui: &AppWindow, s: &Settings) -> u32 {
-    (38.0 * window::effective_scale(ui.window()) * s.ui_scale).round().clamp(36.0, 160.0) as u32
+/// The icon in the top bar is 44 logical pixels large, and gets a picture of exactly that size.
+fn icon_px(ui: &AppWindow) -> u32 {
+    (44.0 * window::effective_scale(ui.window())).round() as u32
 }
 
 fn apply_theme(ui: &AppWindow, s: &Settings) {
@@ -233,9 +232,7 @@ fn apply_theme(ui: &AppWindow, s: &Settings) {
     let prefs = ui.global::<Prefs>();
     prefs.set_palettes(ModelRc::new(VecModel::from(palette_infos(dark))));
     prefs.set_accents(ModelRc::new(VecModel::from(accent_infos(dark))));
-    let px = (48.0 * window::effective_scale(ui.window())).round().clamp(44.0, 192.0) as u32;
-    theme.set_app_icon(super::icon::slint_image(&s.palette, px));
-    theme.set_wordmark(super::icon::wordmark_slint_image(dark, wordmark_height_px(ui, s)));
+    theme.set_app_icon(super::icon::slint_image(&s.palette, icon_px(ui)));
     theme.set_motion(s.motion_factor());
     theme.set_row_height(s.row_height());
 }
