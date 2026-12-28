@@ -2,7 +2,7 @@
 //! which block stands for an item.
 
 use lostbyte_core::tree::{NodeId, Tree};
-use lostbyte_core::treemap::Nested;
+use lostbyte_core::treemap::{Nested, Sizes};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -71,9 +71,9 @@ pub fn within(blocks: &[Nested], i: usize) -> Option<usize> {
 }
 
 /// Where going out of `focus` leads: the folder around it, past folders that hold nothing else.
-pub fn out_of(tree: &Tree, focus: NodeId, vis: Option<&[u64]>) -> Option<NodeId> {
+pub fn out_of(tree: &Tree, focus: NodeId, sizes: Sizes) -> Option<NodeId> {
     let mut to = tree.ancestors(focus).next()?;
-    while to != tree.root() && tree.shown_children(to, vis.is_none()).take(2).count() == 1 {
+    while to != tree.root() && sizes.children(tree, to).take(2).count() == 1 {
         to = tree.ancestors(to).next()?;
     }
     Some(to)
@@ -164,8 +164,8 @@ mod tests {
         let b = blocks(&t);
         let (steam, common) = (id(&t, "Steam"), id(&t, "common"));
         assert_eq!(block_of(&t, &b, steam), block_of(&t, &b, common));
-        assert_eq!(out_of(&t, common, None), Some(t.root()), "not to Steam, which holds only this");
-        assert_eq!(out_of(&t, t.root(), None), None);
+        assert_eq!(out_of(&t, common, Sizes::All), Some(t.root()), "not to Steam, which holds only this");
+        assert_eq!(out_of(&t, t.root(), Sizes::All), None);
         assert_eq!(block_near(&t, &b, id(&t, "y.pak")), block_of(&t, &b, id(&t, "y.pak")));
     }
 }

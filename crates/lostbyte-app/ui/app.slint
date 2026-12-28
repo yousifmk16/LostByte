@@ -605,6 +605,8 @@ export component AppWindow inherits Window {
     // The row below the map.
     in property <PickFacts> pick;
     in-out property <int> lens;
+    // The part that has the map to itself is not in this scan.
+    in property <bool> part-empty;
     in-out property <string> lens-kind;
     callback lens-chosen(int);
     callback kind-chosen(string);
@@ -1251,6 +1253,22 @@ export component AppWindow inherits Window {
                     menu(x, y, wx, wy) => { ListSel.keys-list = 9; root.map-menu(x, y, wx / 1px, wy / 1px); }
                     wheel(x, y, by) => { root.map-wheel(x, y, by); }
                     key(name, ctrl, shift) => { return root.map-key(name, ctrl, shift); }
+                }
+                if root.part-empty && root.has-tree: VerticalLayout {
+                    x: map.x;
+                    y: map.y;
+                    width: map.width;
+                    height: map.height;
+                    alignment: center;
+                    spacing: 6px;
+                    Text {
+                        text: root.lens == 1 ? "No media to shrink here" : root.lens == 2 ? "No build folders here" : "No temporary files here";
+                        font-size: Theme.font-large;
+                        font-weight: 700;
+                        color: Theme.text;
+                        horizontal-alignment: center;
+                    }
+                    Text { text: "Nothing of this is in the folders you scanned."; color: Theme.text-soft; horizontal-alignment: center; }
                 }
                 if root.list-open && (root.has-tree || root.scanning): ListPanel {
                     x: 8px - (1 - self.here) * 28px;

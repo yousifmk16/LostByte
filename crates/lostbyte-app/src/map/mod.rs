@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use lostbyte_core::format;
 use lostbyte_core::scan::live::REST;
 use lostbyte_core::tree::{NodeId, Tree};
-use lostbyte_core::treemap::{Nest, Nested, Rect, layout_nested};
+use lostbyte_core::treemap::{Nest, Nested, Rect, Sizes, layout_nested};
 use rayon::prelude::*;
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 
@@ -27,9 +27,8 @@ pub struct Look {
     /// Frames, by depth; deeper ones use the last.
     pub shells: [[u8; 3]; 4],
     pub kinds: [[u8; 3]; crate::filetype::BUCKETS],
-    /// Can be freed, and what stays of something that shrinks.
+    /// Marks what can be freed.
     pub free: [u8; 3],
-    pub free_dull: [u8; 3],
     /// Blocks that are not lit.
     pub unlit: [u8; 3],
     /// Text on blocks.
@@ -50,7 +49,6 @@ impl Look {
             shells,
             kinds: Bucket::ALL.map(|b| b.rgb_in(t.dark)),
             free: rgb(t.free),
-            free_dull: rgb(t.free_dull),
             unlit: [between(0), between(1), between(2)],
             ink: rgb(t.ink),
             cushion: false,
@@ -119,15 +117,13 @@ pub enum On {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Coat {
     color: [u8; 3],
-    /// Share of the block, from the bottom, that can be freed.
-    lit: f32,
     /// Marks a block of which a good part can be freed: 1, or less while the mark grows.
     corner: f32,
 }
 
 impl Coat {
     pub fn plain(color: [u8; 3]) -> Coat {
-        Coat { color, lit: 0.0, corner: 0.0 }
+        Coat { color, corner: 0.0 }
     }
 }
 
@@ -170,11 +166,11 @@ fn nest(scale: f32) -> Nest {
 }
 
 /// Lays `focus` out in `w` by `h` physical pixels; `scale` is physical pixels per logical one.
-/// `kinds` comes from [`crate::filetype::folder_kinds`], `vis` as in `layout_nested`.
+/// `kinds` comes from [`crate::filetype::folder_kinds`], `sizes` as in `layout_nested`.
 #[allow(clippy::too_many_arguments)]
-pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32, look: &Look, vis: Option<&[u64]>, lit: Lit) -> Drawn {
+pub fn draw<'a>(tree: &'a Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32, look: &Look, sizes: impl Into<Sizes<'a>>, lit: Lit) -> Drawn {
     let area = Rect { x: 0.0, y: 0.0, w: w.max(1) as f32, h: h.max(1) as f32 };
-    let blocks = layout_nested(tree, focus, area, &nest(scale), vis);
+    let blocks = layout_nested(tree, focus, area, &nest(scale), sizes);
     let shown: HashSet<NodeId> = blocks.iter().filter(|b| b.rest == 0).map(|b| b.node).collect();
     let mut lines = Vec::new();
     let mut line_on = Vec::new();
@@ -182,41 +178,38 @@ pub fn draw(tree: &Tree, kinds: &[u8], focus: NodeId, w: u32, h: u32, scale: f32
     for (i, b) in blocks.iter().enumerate() {
         line_on.resize(lines.len(), i.saturating_sub(1));
         if b.head.is_some() {
-            coats.push(Coat { color: look.shells[usize::from(b.depth).min(look.shells.len() - 1)], lit: 0.0, corner: 0.0 });
+            coats.push(Coat { color: look.shells[usize::from(b.depth).min(look.shells.len() - 1)], corner: 0.0 });
             write_name(tree, b, scale, On::Shell, None, &mut lines);
             continue;
         }
         let kind = kind_of(tree, kinds, b.node);
         let free = |i: usize| lit.parts[i].in_block(tree, b, &shown);
         let part = match lit.lens {
-            Lens::Shrink => Some(free(0)),
-            Lens::Builds => Some(free(1)),
-            Lens::Temp => Some(free(2)),
             Lens::Bin => Some(0),
             Lens::Kind(k) if k != kind => Some(0),
-            Lens::Kind(_) | Lens::None => None,
+            _ => None,
         };
         let part = match lit.found {
             Some(f) => (f.in_block(tree, b, &shown) == 0).then_some(0),
             None => part,
         };
         let coat = match part {
-            Some(0) => Coat { color: look.unlit, lit: 0.0, corner: 0.0 },
-            Some(f) => Coat { color: look.free_dull, lit: (f as f64 / b.size.max(1) as f64).min(1.0) as f32, corner: 0.0 },
-            None => {
+            Some(0) => Coat { color: look.unlit, corner: 0.0 },
+            _ => {
                 let some = (0..3).map(free).fold(0, u64::saturating_add);
                 let corner = lit.lens == Lens::None && b.rect.w.min(b.rect.h) >= 30.0 * scale && some as f64 >= b.size as f64 * CORNER_SHARE && some > 0;
                 let color = match (look.age_at, lit.lens) {
-                    (Some(now), Lens::None) => look.aged(tree.node(b.node).modified, now),
+                    (Some(now), l) if !matches!(l, Lens::Kind(_)) => look.aged(tree.node(b.node).modified, now),
                     _ => look.kinds[kind as usize],
                 };
-                Coat { color, lit: 0.0, corner: f32::from(corner) }
+                Coat { color, corner: f32::from(corner) }
             }
         };
         coats.push(coat);
         let on = if part == Some(0) { On::Unlit } else { On::Block };
-        // Says how much of it goes when a part stays.
-        let of = part.filter(|&f| f > 0 && coat.lit < 0.98);
+        // The map of a part says so when some of a file stays.
+        let whole = tree.node(b.node).size;
+        let of = (lit.lens.part().is_some() && b.rest == 0 && (b.size as f64) < whole as f64 * 0.98).then_some(whole);
         write_name(tree, b, scale, on, of, &mut lines);
     }
     line_on.resize(lines.len(), blocks.len().saturating_sub(1));
@@ -262,10 +255,6 @@ pub fn paint_into(image: &mut SharedPixelBuffer<Rgb8Pixel>, blocks: &[Shown], sc
             }
             let c = &b.coat;
             band.fill(&r, radius, c.color, r.y);
-            if c.lit > 0.0 {
-                let from = b.rect.y + b.rect.h * (1.0 - c.lit);
-                band.fill(&r, radius, look.free, if moving { from } else { from.round() });
-            }
             if look.cushion && !b.frame && c.color != look.unlit {
                 band.shade(&r);
             }
@@ -321,8 +310,8 @@ pub fn block_name(tree: &Tree, b: &Nested) -> String {
     run.iter().rev().map(|&id| tree.name(id).to_string()).collect::<Vec<_>>().join(" › ")
 }
 
-/// `freed`: how much of the block goes, when that is not all of it.
-fn write_name(tree: &Tree, b: &Nested, scale: f32, on: On, freed: Option<u64>, out: &mut Vec<Line>) {
+/// `of`: the size of the whole item, when the block stands for less of it.
+fn write_name(tree: &Tree, b: &Nested, scale: f32, on: On, of: Option<u64>, out: &mut Vec<Line>) {
     let (x, y, w, h) = (b.rect.x / scale, b.rect.y / scale, b.rect.w / scale, b.rect.h / scale);
     if w < 44.0 || h < 16.0 {
         return;
@@ -344,8 +333,8 @@ fn write_name(tree: &Tree, b: &Nested, scale: f32, on: On, freed: Option<u64>, o
         return;
     }
     let name = block_name(tree, b);
-    if let Some(f) = freed {
-        size = format!("{} of {size}", format::bytes(f));
+    if let Some(whole) = of {
+        size = format!("{size} of {}", format::bytes(whole));
     }
     let Some(fit) = labels::fit(&name, &size, w, h) else { return };
     let mut top = y + fit.pad;
@@ -513,32 +502,32 @@ mod tests {
     }
 
     #[test]
-    fn a_lens_lights_what_can_be_freed_and_nothing_else() {
+    fn a_part_has_the_map_to_itself_and_a_kind_is_lit() {
         let tree = sample();
         let kinds = folder_kinds(&tree);
-        let at = |name: &str| {
-            let id = (0..tree.len() as NodeId).find(|&i| tree.name(i) == name).unwrap();
-            tree.path_buf(id)
-        };
-        let parts = [light::Light::of(&tree, &[(at("trip.mp4"), 2_500_000)]), light::Light::default(), light::Light::default()];
+        let id = |name: &str| (0..tree.len() as NodeId).find(|&i| tree.name(i) == name).unwrap();
+        let light = light::Light::of(&tree, &[(tree.path_buf(id("trip.mp4")), 2_500_000)]);
+        let within = |n| light.within(&tree, n);
         let look = look();
-        let color_at = |lens, name: &str, share: f32| {
-            let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, None, Lit { lens, parts: &parts, found: None });
+        let none = Default::default();
+        let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, Sizes::Only(&within), Lit { lens: Lens::Shrink, parts: &none, found: None });
+        let file = d.blocks.iter().find(|b| tree.name(b.node) == "trip.mp4").expect("its own block");
+        assert!(file.rect.w * file.rect.h > 0.85 * 1200.0 * 700.0, "it fills the map: {:?}", file.rect);
+        assert_eq!(file.size, 2_500_000);
+        assert!(d.blocks.iter().all(|b| b.node == file.node || tree.ancestors(file.node).any(|a| a == b.node)), "nothing else is there");
+        assert!(d.lines.iter().any(|l| l.text.contains(" of ")), "says how much of it goes");
+
+        let color_at = |lens, name: &str| {
+            let d = draw(&tree, &kinds, tree.root(), 1200, 700, 1.0, &look, None, Lit { lens, parts: &none, found: None });
             let b = d.blocks.iter().find(|b| b.rest == 0 && tree.name(b.node) == name).unwrap().rect;
             let image = paint(&motion::shown(&d), 1200, 700, 1.0, &look, false);
-            let p = image.as_slice()[(b.y + b.h * share) as usize * 1200 + (b.x + b.w / 2.0) as usize];
-            ([p.r, p.g, p.b], d.lines)
+            let p = image.as_slice()[(b.y + b.h * 0.5) as usize * 1200 + (b.x + b.w / 2.0) as usize];
+            [p.r, p.g, p.b]
         };
-        assert_eq!(color_at(Lens::Shrink, "trip.mp4", 0.75).0, look.free);
-        let (top, lines) = color_at(Lens::Shrink, "trip.mp4", 0.25);
-        assert_eq!(top, look.free_dull);
-        assert!(lines.iter().any(|l| l.text.contains(" of ")), "says how much of it goes");
-        assert_eq!(color_at(Lens::Shrink, "game.pak", 0.5).0, look.unlit);
-        assert_eq!(color_at(Lens::Builds, "trip.mp4", 0.75).0, look.unlit);
         let video = look.kinds[Bucket::Video as usize];
-        assert_eq!(color_at(Lens::None, "trip.mp4", 0.5).0, video);
-        assert_eq!(color_at(Lens::Kind(Bucket::Video), "trip.mp4", 0.5).0, video);
-        assert_eq!(color_at(Lens::Kind(Bucket::Video), "game.pak", 0.5).0, look.unlit);
+        assert_eq!(color_at(Lens::None, "trip.mp4"), video);
+        assert_eq!(color_at(Lens::Kind(Bucket::Video), "trip.mp4"), video);
+        assert_eq!(color_at(Lens::Kind(Bucket::Video), "game.pak"), look.unlit);
     }
 
     /// A drive with a million files; run with `--release -- --ignored --nocapture`.
@@ -648,7 +637,7 @@ mod tests {
         assert!(tree.children(c_root).start as usize >= tree.dir_count());
         let vis = lostbyte_core::treemap::visible_sizes(&tree, tree.root());
         let kinds = folder_kinds(&tree);
-        let show = |focus| draw(&tree, &kinds, focus, 600, 300, 1.0, &look(), Some(&vis), dark()).blocks;
+        let show = |focus| draw(&tree, &kinds, focus, 600, 300, 1.0, &look(), Some(&vis[..]), dark()).blocks;
         assert!(!show(tree.root()).is_empty());
         let blocks = show(c_root);
         assert!(!blocks.iter().any(|b| ["HiddenRoot", "pagefile.sys"].contains(&tree.name(b.node).as_ref())));
@@ -664,7 +653,7 @@ mod tests {
     fn a_moving_block_is_drawn_between_the_pixels() {
         let show = |x: f32, moving| {
             let rect = Rect { x, y: 100.0, w: 200.0, h: 250.0 };
-            let coat = Coat { color: [200, 100, 50], lit: 0.4, corner: 1.0 };
+            let coat = Coat { color: [200, 100, 50], corner: 1.0 };
             paint(&[Shown { key: 1, rect, frame: false, coat }], 640, 480, 1.0, &look(), moving)
         };
         assert!(show(50.0, true).as_bytes() == show(50.0, false).as_bytes());

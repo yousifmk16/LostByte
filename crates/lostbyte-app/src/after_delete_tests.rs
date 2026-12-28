@@ -52,13 +52,17 @@ impl Scanned {
         s
     }
 
-    /// The usual test files and `more` in the scanned folder.
-    fn with(more: &[&str]) -> Scanned {
+    /// The usual test files and `more` in the scanned folder; those in a folder are large enough
+    /// for a block on the map.
+    pub fn with(more: &[&str]) -> Scanned {
         let page = Page::empty();
         let tmp = tempfile::tempdir().unwrap();
         files(&tmp.path().join("data"));
         for name in more {
-            fs::write(tmp.path().join("data").join(name), "text").unwrap();
+            let path = tmp.path().join("data").join(name);
+            let bytes = if name.contains('/') { vec![0u8; 30_000] } else { b"text".to_vec() };
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
         }
         let ui = &page.ui;
         let model = Rc::new(TreeModel::default());

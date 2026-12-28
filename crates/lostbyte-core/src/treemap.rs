@@ -268,30 +268,63 @@ pub struct Nested {
     pub size: u64,
 }
 
+/// Which items a nested map holds, and how large each one is.
+#[derive(Clone, Copy)]
+pub enum Sizes<'a> {
+    All,
+    /// Without what is hidden; a [`visible_sizes`] slice.
+    Visible(&'a [u64]),
+    /// Only some items, hidden or not: how much of each belongs on the map, 0 for none of it.
+    Only(&'a dyn Fn(NodeId) -> u64),
+}
+
+impl<'a> From<Option<&'a [u64]>> for Sizes<'a> {
+    fn from(vis: Option<&'a [u64]>) -> Self {
+        vis.map_or(Sizes::All, Sizes::Visible)
+    }
+}
+
+impl<'a> Sizes<'a> {
+    pub fn of(self, tree: &Tree, id: NodeId) -> u64 {
+        match self {
+            Sizes::All => tree.node(id).size,
+            Sizes::Visible(v) => node_visible_size(tree, v, id),
+            Sizes::Only(of) => of(id),
+        }
+    }
+
+    /// What of `folder` can be on the map.
+    pub fn children(self, tree: &'a Tree, folder: NodeId) -> impl Iterator<Item = NodeId> + 'a {
+        tree.shown_children(folder, !matches!(self, Sizes::Visible(_))).filter(move |&c| match self {
+            Sizes::Only(of) => of(c) > 0,
+            _ => true,
+        })
+    }
+}
+
 /// Lays out `focus` as nested frames: every folder that is big enough shows its name above its
 /// own contents. Items too small to see share one block per folder, so the number of blocks
 /// depends on the area, not on the number of files. `focus` itself gets no block.
-/// `vis` as in [`layout_with_visible`].
-pub fn layout_nested(tree: &Tree, focus: NodeId, bounds: Rect, nest: &Nest, vis: Option<&[u64]>) -> Vec<Nested> {
+pub fn layout_nested<'a>(tree: &'a Tree, focus: NodeId, bounds: Rect, nest: &Nest, sizes: impl Into<Sizes<'a>>) -> Vec<Nested> {
+    let sizes = sizes.into();
     let mut out = Vec::new();
-    if tree.is_empty() || bounds.w <= 0.0 || bounds.h <= 0.0 || (vis.is_some() && tree.node(focus).hidden) {
+    if tree.is_empty() || bounds.w <= 0.0 || bounds.h <= 0.0 || (matches!(sizes, Sizes::Visible(_)) && tree.node(focus).hidden) {
         return out;
     }
     // The gap of the outermost blocks falls outside, so that they touch the edges.
     let g = nest.gap_top;
     let r = Rect { x: bounds.x - g, y: bounds.y - g, w: bounds.w + 2.0 * g, h: bounds.h + 2.0 * g };
-    nest_into(tree, focus, r, 0, nest, vis, &mut out);
+    nest_into(tree, focus, r, 0, nest, sizes, &mut out);
     out
 }
 
-fn nest_into(tree: &Tree, folder: NodeId, r: Rect, depth: u16, nest: &Nest, vis: Option<&[u64]>, out: &mut Vec<Nested>) {
-    let size_of = |id: NodeId| vis.map_or_else(|| tree.node(id).size, |v| node_visible_size(tree, v, id));
+fn nest_into(tree: &Tree, folder: NodeId, r: Rect, depth: u16, nest: &Nest, sizes: Sizes, out: &mut Vec<Nested>) {
     let mut items: Vec<(NodeId, u64)> =
-        tree.shown_children(folder, vis.is_none()).map(|c| (c, size_of(c))).filter(|c| c.1 > 0).collect();
+        sizes.children(tree, folder).map(|c| (c, sizes.of(tree, c))).filter(|c| c.1 > 0).collect();
     if items.is_empty() {
         return;
     }
-    if vis.is_some() {
+    if !matches!(sizes, Sizes::All) {
         items.sort_unstable_by_key(|c| std::cmp::Reverse(c.1));
     }
     let total: f64 = items.iter().map(|c| c.1 as f64).sum();
@@ -317,12 +350,12 @@ fn nest_into(tree: &Tree, folder: NodeId, r: Rect, depth: u16, nest: &Nest, vis:
             out.push(Nested { rect, node, end: node, depth, head: None, rest, size });
             continue;
         }
-        let end = last_of_run(tree, node, vis);
+        let end = last_of_run(tree, node, sizes);
         let head = if depth == 0 { nest.head_top } else { nest.head };
         let open = tree.node(end).is_dir
             && rect.w >= nest.open_w
             && rect.h >= nest.open_h
-            && tree.shown_children(end, vis.is_none()).any(|c| size_of(c) > 0);
+            && sizes.children(tree, end).any(|c| sizes.of(tree, c) > 0);
         out.push(Nested { rect, node, end, depth, head: open.then_some(head), rest: 0, size });
         if open {
             let inner = Rect {
@@ -331,15 +364,15 @@ fn nest_into(tree: &Tree, folder: NodeId, r: Rect, depth: u16, nest: &Nest, vis:
                 w: rect.w - 2.0 * nest.inset,
                 h: rect.h - head - nest.inset,
             };
-            nest_into(tree, end, inner, depth + 1, nest, vis, out);
+            nest_into(tree, end, inner, depth + 1, nest, sizes, out);
         }
     }
 }
 
 /// Follows folders that hold nothing but one other folder; see [`Nested::end`].
-pub fn last_of_run(tree: &Tree, mut id: NodeId, vis: Option<&[u64]>) -> NodeId {
+pub fn last_of_run(tree: &Tree, mut id: NodeId, sizes: Sizes) -> NodeId {
     while tree.node(id).is_dir {
-        let mut kids = tree.shown_children(id, vis.is_none());
+        let mut kids = sizes.children(tree, id);
         match (kids.next(), kids.next()) {
             (Some(only), None) if tree.node(only).is_dir => id = only,
             _ => break,

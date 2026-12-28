@@ -2,7 +2,6 @@
 //! Explorer, copy path, move to the Recycle Bin).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -72,7 +71,7 @@ fn save_folders(ui: &AppWindow, folders: Vec<String>) {
     show_places(ui);
 }
 
-pub fn connect(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
+pub fn connect(ui: &AppWindow, view: &Rc<View>) {
     show_places(ui);
     refresh_drives(ui);
     // A USB drive plugged in or removed changes the drive letters; the check costs no disk access.
@@ -135,24 +134,19 @@ pub fn connect(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         });
     }
 
-    let a = app.clone();
-    ui.on_selection_recycle(move || {
-        if crate::lists::selected_count(crate::lists::TREE) > 1 {
-            return crate::analyze_lists::recycle(&a, &crate::lists::selection(crate::lists::TREE));
+    connect_selection(ui);
+}
+
+/// The buttons in the row below the map.
+pub fn connect_selection(ui: &AppWindow) {
+    ui.on_selection_recycle(|| crate::lists::act(crate::lists::TREE, "recycle"));
+    let w = ui.as_weak();
+    ui.on_selection_uninstall(move || {
+        let picked = crate::lists::selection(crate::lists::TREE);
+        let paths: Vec<&std::path::Path> = picked.iter().map(|i| i.path.as_path()).collect();
+        if let (Some(why), Some(ui)) = (crate::map::view::refusal(&paths), w.upgrade()) {
+            return ui.set_status(why.into());
         }
-        let is_root = a.borrow().tree.as_ref().zip(a.borrow().model.selected()).is_some_and(|(t, id)| id == t.root());
-        if is_root {
-            return;
-        }
-        let warning = {
-            let b = a.borrow();
-            b.tree.as_ref().zip(b.model.selected()).and_then(|(t, id)| crate::deep_scan::warning(t, &b.labels, id))
-        };
-        if let Some((path, size, modified, is_dir)) = selected(&a) {
-            crate::temp_files_view::request_trash(path, size, modified, is_dir, warning);
-        }
-    });
-    ui.on_selection_uninstall(|| {
         if let Some((name, cmd)) = SELECTION.with(|s| s.borrow().uninstall.clone()) {
             crate::temp_files_view::request_uninstall(name, cmd);
         }
@@ -222,14 +216,6 @@ fn show_deep_scan_for(ui: &AppWindow, sel: crate::deep_scan::Selection) {
         .into(),
     );
     SELECTION.with(|s| *s.borrow_mut() = sel);
-}
-
-fn selected(app: &Shared) -> Option<(PathBuf, u64, i64, bool)> {
-    let a = app.borrow();
-    let tree = a.tree.as_ref()?;
-    let id = a.model.selected()?;
-    let n = tree.node(id);
-    Some((tree.path_buf(id), n.size, n.modified, n.is_dir))
 }
 
 pub fn show_selection(ui: &AppWindow, app: &Shared) {

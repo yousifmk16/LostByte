@@ -293,8 +293,7 @@ pub struct Tokens {
     /// Space that can be freed, and nothing else, in every palette. Other colors keep a
     /// distance from it (see the tests).
     pub free: Rgb,
-    /// The part of an item that stays when the rest is freed, and a soft fill.
-    pub free_dull: Rgb,
+    /// The same as a soft fill.
     pub free_soft: Rgb,
     pub on_free: Rgb,
     /// The map: frames by depth, and the text on colored blocks.
@@ -358,7 +357,6 @@ pub fn tokens(palette_id: &str, accent_id: &str, dark: bool) -> Tokens {
         tag_danger_fg: p.danger.mix(p.text, 0.55),
         popover_border: p.line.mix(p.text, 0.12),
         free,
-        free_dull: free.mix(p.canvas, 0.3),
         free_soft: p.panel.mix(free, if p.dark { 0.22 } else { 0.45 }),
         on_free: ink,
         shells,
@@ -539,7 +537,6 @@ mod tests {
         for (p, dark) in both() {
             let t = tokens(p.id, PALETTE_ACCENT, dark);
             assert!(t.on_free.contrast(t.free) >= 7.0, "{} {dark} on yellow", p.id);
-            assert!(t.ink.contrast(t.free_dull) >= 4.5, "{} {dark} on dull yellow", p.id);
             assert!(t.text.contrast(t.free_soft) >= 4.5, "{} {dark} on soft yellow", p.id);
             for b in Bucket::ALL {
                 let [r, g, bl] = b.rgb_in(dark);

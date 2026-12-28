@@ -10,7 +10,11 @@ use crate::map::{moves, view};
 use crate::{ListSel, TempFilesState, Zoom};
 
 fn open() -> Scanned {
-    let s = Scanned::open();
+    open_with(&[])
+}
+
+fn open_with(more: &[&str]) -> Scanned {
+    let s = Scanned::with(more);
     let ui = &s.page.ui;
     ui.set_explore(true);
     view::connect(ui, &s.app);
@@ -263,7 +267,7 @@ fn a_smaller_scan_after_a_delete_forgets_the_old_place() {
 }
 
 #[test]
-fn a_tile_lights_its_part_and_escape_puts_it_out() {
+fn a_tile_gives_its_part_the_whole_map_and_escape_brings_the_rest_back() {
     let s = open();
     let ui = &s.page.ui;
     crate::gain::set_counted(crate::gain::Counted { builds: vec![(s.dir().join("two"), 1 << 40)], ..Default::default() });
@@ -271,17 +275,45 @@ fn a_tile_lights_its_part_and_escape_puts_it_out() {
     double_click(&s, "one");
     ui.invoke_lens_chosen(2);
     s.page.wait(200);
-    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""), "nothing to light in here, so the whole scan shows");
-    click(&s, "one");
-    assert!(!ui.get_pick().can_shrink);
+    let names = || {
+        let a = s.app.borrow();
+        let tree = a.tree.clone().unwrap();
+        a.map.blocks.iter().filter(|b| b.depth == 0).map(|b| tree.name(b.node).to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""), "from the top of the scan");
+    assert_eq!(names(), ["two"], "and only what belongs to the part");
+    click(&s, "two");
+    assert_eq!(ui.get_pick().count, 1);
     key(&s, Key::Escape);
     assert_eq!((s.selected(TREE).len(), ui.get_lens()), (0, 2), "first the selection goes");
+    // Inside a place it is still the part.
+    double_click(&s, "two");
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, "two"));
+    key(&s, Key::Backspace);
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""));
     key(&s, Key::Escape);
-    assert_eq!(ui.get_lens(), 0);
-    // The same tile again also puts it out, and a kind takes its place.
+    s.page.wait(200);
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (0, "one"), "back where the map was");
+    key(&s, Key::Backspace);
+    assert!(names().len() > 1);
+
+    // Something found that is not in the part shows on the map of everything.
     ui.invoke_lens_chosen(2);
-    ui.invoke_lens_chosen(2);
+    view::reveal(ui, &s.app, id_of(&s, "one"));
     assert_eq!(ui.get_lens(), 0);
+    assert_eq!(s.selected(TREE), ["one"]);
+    ui.invoke_lens_chosen(2);
+    view::reveal(ui, &s.app, id_of(&s, "two"));
+    assert_eq!(ui.get_lens(), 2, "and something that is in it stays there");
+    // Nothing left of the part where the map is.
+    double_click(&s, "two");
+    crate::gain::set_counted(crate::gain::Counted::default());
+    view::lights_changed(ui);
+    assert_eq!((shown(&s).as_str(), names().len(), ui.get_part_empty()), ("", 0, true));
+
+    // The same tile again also brings everything back, and a kind takes its place.
+    ui.invoke_lens_chosen(2);
+    assert_eq!((ui.get_lens(), ui.get_part_empty()), (0, false));
     ui.invoke_lens_chosen(4);
     ui.invoke_kind_chosen("Video".into());
     assert_eq!((ui.get_lens(), ui.get_lens_kind().as_str()), (0, "Video"));
@@ -600,4 +632,173 @@ fn fills(motion: f32) {
     assert!(lines(&s).is_empty() && ui.get_map_still() && !ui.get_map_riding());
     view::show_live(ui, &s.app, Some(found(1.0)));
     assert!(lines(&s).is_empty(), "too late");
+}
+
+/// Temporary files have the map: "two" goes except for one recent file, of "one" only the folders
+/// "x" and "y" go, and of "three" only the folder "deep", which shares its block with "three".
+fn open_with_temp_on_the_map() -> Scanned {
+    let s = open_with(&["one/x/large.bin", "one/y/large.bin", "three/deep/large.bin"]);
+    let ui = &s.page.ui;
+    crate::analyze_actions::connect_selection(ui);
+    let dir = s.dir();
+    crate::gain::set_counted(crate::gain::Counted {
+        temp: ["two", "one/x", "one/y", "three/deep"].map(|p| (dir.join(p), 1 << 40)).to_vec(),
+        kept: vec![std::sync::Arc::new(vec![(dir.join("two/two 00.bin"), 2000)])],
+        ..Default::default()
+    });
+    view::lights_changed(ui);
+    ui.invoke_lens_chosen(3);
+    settle(&s);
+    ui.invoke_keys_to_tree();
+    s.page.wait(100);
+    s
+}
+
+/// Nothing was asked, nothing runs, and the status says why. Forgets the status.
+fn refused(s: &Scanned, how: &str) {
+    let ui = &s.page.ui;
+    s.page.wait(100);
+    let ask = ui.global::<TempFilesState>();
+    assert!(!ask.get_confirm_open() && !ask.get_busy(), "{how} goes on");
+    let status = ui.get_status();
+    assert!(status.starts_with("Not done: the map shows only temporary files"), "{how}: {status}");
+    ui.set_status("".into());
+}
+
+/// The question is open. Closes it.
+fn asked(s: &Scanned, how: &str) {
+    s.page.wait(300);
+    let ask = s.page.ui.global::<TempFilesState>();
+    assert!(ask.get_confirm_open(), "{how} asks: {}", s.page.ui.get_status());
+    ask.invoke_confirm_cancel();
+    s.page.wait(300);
+    assert!(!ask.get_confirm_open());
+}
+
+#[test]
+fn keys_never_delete_what_a_part_leaves_out_of_the_map() {
+    let s = open_with_temp_on_the_map();
+    let w = s.page.ui.window();
+    w.dispatch_event(WindowEvent::KeyPressed { text: Key::Control.into() });
+    w.dispatch_event(WindowEvent::KeyPressed { text: "a".into() });
+    w.dispatch_event(WindowEvent::KeyReleased { text: "a".into() });
+    w.dispatch_event(WindowEvent::KeyReleased { text: Key::Control.into() });
+    let mut all = s.selected(TREE);
+    all.sort();
+    assert_eq!(all, ["one", "three/deep", "two"]);
+    key(&s, Key::Delete);
+    refused(&s, "Ctrl+A and Delete");
+    w.dispatch_event(WindowEvent::KeyPressed { text: Key::Shift.into() });
+    key(&s, Key::Delete);
+    w.dispatch_event(WindowEvent::KeyReleased { text: Key::Shift.into() });
+    refused(&s, "Ctrl+A and Shift+Delete");
+    // The recent file is not on the map, but would go with its folder.
+    click(&s, "two");
+    key(&s, Key::Delete);
+    refused(&s, "a folder with a kept file");
+    // What the map shows with everything in it can go.
+    click(&s, "three/deep");
+    key(&s, Key::Delete);
+    asked(&s, "a whole temporary folder");
+    // With the whole map back, so can the rest.
+    key(&s, Key::Escape);
+    key(&s, Key::Escape);
+    assert_eq!(s.page.ui.get_lens(), 0);
+    settle(&s);
+    click(&s, "two");
+    key(&s, Key::Delete);
+    asked(&s, "the same folder on the whole map");
+}
+
+#[test]
+fn the_menu_and_the_row_leave_alone_what_a_part_leaves_out() {
+    let s = open_with_temp_on_the_map();
+    let ui = &s.page.ui;
+    let list = ui.global::<ListSel>();
+    let line = |id: &str| list.get_menu_items().iter().find(|l| l.id == id);
+    for (rel, on) in [("one", false), ("two", false), ("one/x", true), ("three/deep", true)] {
+        for id in ["recycle", "erase", "pack"] {
+            press(&s, spot(&s, rel), PointerEventButton::Right);
+            s.page.wait(300);
+            assert_eq!(line(id).map(|l| l.enabled), Some(on), "{id} for {rel}");
+            ui.invoke_close_file_menu();
+            if !on {
+                // Even when it gets through.
+                list.invoke_menu_chosen(id.into());
+                refused(&s, id);
+            }
+            s.page.wait(300);
+        }
+        click(&s, rel);
+        assert_eq!(ui.get_pick().partly, !on, "the row for {rel}");
+        ui.invoke_selection_recycle();
+        if on { asked(&s, "the row") } else { refused(&s, "the row") }
+    }
+    click(&s, "one");
+    ui.invoke_selection_uninstall();
+    refused(&s, "the uninstaller");
+}
+
+#[test]
+fn commands_and_shrinking_leave_alone_what_a_part_leaves_out() {
+    let s = open_with_temp_on_the_map();
+    let item = |rel: &str| crate::analyze_lists::item_of(&s.app, id_of(&s, rel)).unwrap();
+    for what in ["recycle", "erase", "compress-any", "unpack"] {
+        for rel in ["one", "one/one 00.bin", "two", "two/two 00.bin", "three"] {
+            lists::run_command(what, &[item(rel)]);
+            refused(&s, &format!("{what} {rel}"));
+        }
+        // One of them is enough.
+        lists::run_command(what, &[item("three/deep"), item("one")]);
+        refused(&s, what);
+    }
+    lists::run_command("recycle", &[item("two/two 01.bin")]);
+    asked(&s, "delete of a file on the map");
+    for what in ["shrink-list", "encode", "compress"] {
+        lists::run_command(what, &[item("one")]);
+        refused(&s, what);
+    }
+}
+
+#[test]
+fn only_what_is_on_the_map_goes_on_to_shrink() {
+    let s = Scanned::with(&["a.mp4", "b.mp4"]);
+    let ui = &s.page.ui;
+    ui.set_explore(true);
+    view::connect(ui, &s.app);
+    let (a, b) = (s.dir().join("a.mp4"), s.dir().join("b.mp4"));
+    let root = crate::analyze_lists::item_of(&s.app, s.app.borrow().tree.as_ref().unwrap().root()).unwrap();
+    let files = || {
+        let mut f: Vec<_> = lists::files_to_shrink(TREE, std::slice::from_ref(&root)).into_iter().map(|f| f.0).collect();
+        f.sort();
+        f
+    };
+    assert_eq!(files(), [a.clone(), b]);
+    crate::gain::set_counted(crate::gain::Counted { shrink: vec![(a.clone(), 2)], ..Default::default() });
+    view::lights_changed(ui);
+    ui.invoke_lens_chosen(1);
+    assert_eq!(files(), [a]);
+}
+
+#[test]
+fn the_preview_leaves_alone_what_a_part_leaves_out() {
+    let s = open_with_temp_on_the_map();
+    let p = s.page.ui.global::<crate::PreviewState>();
+    let item = |rel: &str| crate::analyze_lists::item_of(&s.app, id_of(&s, rel)).unwrap();
+    lists::run_command("preview", &[item("two/two 00.bin")]);
+    s.page.wait(300);
+    for forever in [false, true] {
+        p.set_note("".into());
+        p.invoke_delete_file(forever);
+        s.page.wait(100);
+        assert!(!s.page.ui.global::<TempFilesState>().get_confirm_open());
+        assert!(p.get_note().starts_with("Not done"), "{}", p.get_note());
+    }
+    p.set_note("".into());
+    p.invoke_shrink_file();
+    assert!(p.get_note().starts_with("Not done"), "{}", p.get_note());
+    lists::run_command("preview", &[item("two/two 01.bin")]);
+    s.page.wait(300);
+    p.invoke_delete_file(false);
+    asked(&s, "a file on the map");
 }

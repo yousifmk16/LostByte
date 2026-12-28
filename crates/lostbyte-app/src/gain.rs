@@ -8,6 +8,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use lostbyte_core::format;
@@ -64,6 +65,8 @@ pub struct Counted {
     pub shrink: Vec<(PathBuf, u64)>,
     pub builds: Vec<(PathBuf, u64)>,
     pub temp: Vec<(PathBuf, u64)>,
+    /// Files in `temp` that stay, because they changed recently.
+    pub kept: Vec<Arc<Vec<(PathBuf, u64)>>>,
 }
 
 fn add_up_into(shrink: &[Piece], builds: &[Piece], temp: &[Piece], bin: u64, all: &mut Counted) -> Gains {
@@ -254,7 +257,7 @@ pub fn changed() {
 fn show(ui: &AppWindow) {
     let (temp, builds, bin, measuring) = crate::temp_files_view::pieces();
     let shrink = crate::shrink_view::pieces();
-    let mut all = Counted::default();
+    let mut all = Counted { kept: crate::temp_files_view::kept(), ..Counted::default() };
     let g = add_up_into(&shrink, &builds, &temp, bin, &mut all);
     if COUNTED.with(|c| *c.borrow() != all) {
         COUNTED.with(|c| *c.borrow_mut() = all);

@@ -97,7 +97,7 @@ fn middle(r: &Rect) -> Rect {
 impl Coat {
     fn towards(&self, to: &Coat, t: f32) -> Coat {
         let c = |i: usize| mix(f32::from(self.color[i]), f32::from(to.color[i]), t).round() as u8;
-        Coat { color: [c(0), c(1), c(2)], lit: mix(self.lit, to.lit, t), corner: mix(self.corner, to.corner, t) }
+        Coat { color: [c(0), c(1), c(2)], corner: mix(self.corner, to.corner, t) }
     }
 }
 
@@ -201,7 +201,7 @@ mod tests {
     /// Just before the end an eased time is already 1: this once crashed when many blocks left.
     #[test]
     fn the_new_blocks_are_found_at_every_moment() {
-        let coat = Coat { color: [1; 3], lit: 0.0, corner: 0.0 };
+        let coat = Coat { color: [1; 3], corner: 0.0 };
         let block = |key| Shown { key, rect: Rect { x: key as f32, y: 0.0, w: 1.0, h: 1.0 }, frame: false, coat };
         let m = Motion::new((1..50).map(block).collect(), vec![block(7), block(90)], Way::Glide, FULL, coat);
         for t in [0.0f32, 0.5, 0.97, 0.99, 0.999, 1.0] {
@@ -212,7 +212,7 @@ mod tests {
     }
 
     fn coat(c: u8) -> Coat {
-        Coat { color: [c; 3], lit: 0.0, corner: 0.0 }
+        Coat { color: [c; 3], corner: 0.0 }
     }
 
     fn block(key: u64, x: f32, y: f32, w: f32, h: f32, frame: bool) -> Shown {
@@ -262,10 +262,10 @@ mod tests {
         let old = vec![block(1, 0.0, 0.0, 1000.0, 600.0, false)];
         let mut new = old.clone();
         assert!(Motion::new(old.clone(), new.clone(), Way::Glide, FULL, coat(0)).is_still());
-        new[0].coat = Coat { color: [110; 3], lit: 1.0, corner: 1.0 };
+        new[0].coat = Coat { color: [110; 3], corner: 1.0 };
         let m = Motion::new(old, new, Way::Glide, FULL, coat(0));
         assert!(!m.moves() && !m.is_still());
-        assert_eq!(m.at(0.5)[0].coat, Coat { color: [60; 3], lit: 0.5, corner: 0.5 });
+        assert_eq!(m.at(0.5)[0].coat, Coat { color: [60; 3], corner: 0.5 });
     }
 
     #[test]

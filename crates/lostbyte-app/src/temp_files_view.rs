@@ -108,6 +108,8 @@ struct TempRow {
     ticked: bool,
     /// `None` until measured; `Err` when the folder could not be read.
     stats: Option<Result<Stats, String>>,
+    /// The files a clean-up leaves alone because they changed recently.
+    kept: Arc<Vec<(PathBuf, u64)>>,
 }
 
 impl TempRow {
@@ -231,6 +233,7 @@ pub fn connect(ui: &AppWindow) {
                 path: temp::path_of(place),
                 ticked: place.ticked_by_default(),
                 stats: None,
+                kept: Arc::default(),
             })
             .filter(|r| !r.place.is_shader_cache() || r.path.is_some())
             .collect();
@@ -394,6 +397,11 @@ pub fn pieces() -> (Vec<crate::gain::Piece>, Vec<crate::gain::Piece>, u64, bool)
     })
 }
 
+/// Files in the temp folders that a clean-up leaves alone.
+pub fn kept() -> Vec<Arc<Vec<(PathBuf, u64)>>> {
+    with_ctl(|c| c.temp.iter().filter(|r| !r.kept.is_empty()).map(|r| r.kept.clone()).collect())
+}
+
 /// Asks before deleting what is ticked in `scope`.
 pub fn request_clean(scope: Scope) {
     if with_ctl(|c| c.anything_ticked(scope) && (scope == Scope::Builds || !c.temp_measuring)) {
@@ -511,7 +519,7 @@ fn measure_temp() {
     with_ui(|ui| refresh(&ui));
     let spawned = std::thread::Builder::new().name("temp-measure".into()).spawn(move || {
         let now = std::time::SystemTime::now();
-        let results: Vec<(usize, Result<Stats, String>)> = jobs
+        let results: Vec<(usize, Result<_, String>)> = jobs
             .into_par_iter()
             .map(|(i, path, keep)| (i, temp::measure(&path, keep, now).map_err(|e| e.to_string())))
             .collect();
@@ -523,7 +531,9 @@ fn measure_temp() {
                 c.temp_measuring = false;
                 for (i, r) in results {
                     if let Some(row) = c.temp.get_mut(i) {
-                        row.stats = Some(r);
+                        let (stats, kept) = r.map_or_else(|e| (Err(e), Vec::new()), |(s, kept)| (Ok(s), kept));
+                        row.stats = Some(stats);
+                        row.kept = Arc::new(kept);
                     }
                 }
                 if std::mem::take(&mut c.auto_open) && c.temp.iter().any(|r| r.will_clean(c.elevated)) {
@@ -1143,7 +1153,7 @@ mod tests {
         let ui = &page.ui;
         connect(ui);
         let stats = Stats { files: 3, bytes: 1000, ..Stats::default() };
-        let row = |place, path: &str, ticked| TempRow { place, path: Some(path.into()), ticked, stats: Some(Ok(stats)) };
+        let row = |place, path: &str, ticked| TempRow { place, path: Some(path.into()), ticked, stats: Some(Ok(stats)), kept: Arc::default() };
         let build = |path: &str, ticked| BuildRow {
             found: builds::Found { kind: builds::Kind::Cargo, path: path.into(), size: 5000, files: 9 },
             ticked,

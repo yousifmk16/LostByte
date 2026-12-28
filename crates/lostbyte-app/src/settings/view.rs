@@ -214,7 +214,6 @@ pub fn theme_colors(s: &Settings) -> ThemeColors {
         tag_danger_fg: color(t.tag_danger_fg),
         popover_border: color(t.popover_border),
         free: color(t.free),
-        free_dull: color(t.free_dull),
         free_soft: color(t.free_soft),
         on_free: color(t.on_free),
         shell: color(t.shells[0]),

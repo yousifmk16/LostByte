@@ -25,6 +25,8 @@ export struct PickFacts {
     // The whole scan or a whole drive: neither can be deleted.
     whole: bool,
     can-shrink: bool,
+    // One part has the map, and this holds more than what the map shows of it.
+    partly: bool,
 }
 
 component Tile inherits Rectangle {
@@ -374,7 +376,8 @@ export component Dock inherits Rectangle {
                 Text {
                     // Two lines: this says what a delete would break.
                     height: 42px;
-                    text: root.pick.whole ? "A whole drive or the whole scan cannot be deleted. Pick something inside it to act on."
+                    text: root.pick.partly ? "Only part of " + (root.pick.count == 1 ? "it" : "the selection") + " is on the map now, so it cannot be deleted from here. Clear the selection to clean up what the map shows, or press Escape until the whole map is back."
+                        : root.pick.whole ? "A whole drive or the whole scan cannot be deleted. Pick something inside it to act on."
                         : root.pick.count > 1 ? root.pick.meta
                         : root.what == "" ? (root.tight ? root.pick.meta : root.pick.is-dir ? "Nothing special is known about this folder." : "")
                         : root.breaks == "" ? root.what : root.what + " " + root.breaks;
@@ -385,7 +388,7 @@ export component Dock inherits Rectangle {
                     accessible-role: AccessibleRole.text;
                 }
             }
-            if root.can-uninstall && root.pick.count == 1: DockButton {
+            if root.can-uninstall && root.pick.count == 1 && !root.pick.partly: DockButton {
                 text: "Uninstall…";
                 hint: "Run the selected program's own uninstaller";
                 primary: true;
@@ -403,7 +406,7 @@ export component Dock inherits Rectangle {
                 clicked => { root.act(root.pick.is-dir ? "enter" : "preview", 0px, 0px); }
             }
             if !root.tight: DockButton { text: "Open in Explorer"; clicked => { root.act("explorer", 0px, 0px); } }
-            if !root.pick.whole: DockButton {
+            if !root.pick.whole && !root.pick.partly: DockButton {
                 text: "Recycle Bin…";
                 hint: "Move the selection to the Recycle Bin";
                 danger: true;
