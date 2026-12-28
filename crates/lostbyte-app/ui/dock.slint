@@ -1,0 +1,388 @@
+// The row below the map: what could be freed, or what is selected and what can be done with it.
+import { Theme, ThemedButton, FocusRing } from "theme.slint";
+import { Tag } from "widgets.slint";
+import { Glyph, BarButton, GainPart, GainState } from "shell.slint";
+import { TempFilesState } from "temp_files.slint";
+
+// A kind of file, or a file extension, and its share of the scan.
+export struct TypeRow {
+    label: string,
+    size: string,
+    count: string,
+    share: float,
+    color: color,
+}
+
+// What is selected on the map; see `show_facts` in src/map/view.rs.
+export struct PickFacts {
+    count: int,
+    name: string,
+    size: string,
+    meta: string,
+    swatch: color,
+    is-dir: bool,
+    // The whole scan or a whole drive: neither can be deleted.
+    whole: bool,
+    can-shrink: bool,
+}
+
+component Tile inherits Rectangle {
+    in property <string> title;
+    in property <GainPart> part;
+    in property <bool> on;
+    callback clicked();
+    horizontal-stretch: 1;
+    min-width: 104px;
+    max-width: 170px;
+    preferred-width: 150px;
+    height: 60px;
+    border-radius: 8px;
+    background: on ? Theme.free : ta.pressed ? Theme.track : ta.has-hover ? Theme.hover : Theme.c.shell;
+    animate background { duration: Theme.anim-fast; }
+    accessible-role: button;
+    accessible-label: root.title + ", " + root.part.size;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    accessible-action-default => { root.clicked(); }
+    forward-focus: fs;
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+    Rectangle {
+        x: 12px;
+        y: 6px;
+        width: parent.width - 24px;
+        height: 3px;
+        border-radius: 1.5px;
+        background: root.on ? Theme.on-free.with-alpha(0.2) : Theme.track;
+        Rectangle {
+            x: 0;
+            width: parent.width * clamp(root.part.share, 0, 1);
+            border-radius: 1.5px;
+            background: root.on ? Theme.on-free : Theme.free;
+        }
+    }
+    VerticalLayout {
+        padding-top: 13px;
+        padding-left: 12px;
+        padding-right: 8px;
+        alignment: start;
+        Text { text: root.title; color: root.on ? Theme.on-free : Theme.text-soft; font-size: Theme.font-small; overflow: elide; }
+        Text { text: root.part.size; color: root.on ? Theme.on-free : Theme.text; font-weight: 700; overflow: elide; }
+    }
+    FocusRing { visible: fs.has-focus; radius: 11px; }
+}
+
+component DockButton inherits VerticalLayout {
+    in property <string> text;
+    in property <string> hint: text;
+    in property <bool> primary;
+    in property <bool> danger;
+    in property <bool> enabled: true;
+    callback clicked();
+    alignment: center;
+    horizontal-stretch: 0;
+    ThemedButton {
+        width: self.min-width;
+        text: root.text;
+        accessible-name: root.hint;
+        primary: root.primary;
+        danger: root.danger;
+        enabled: root.enabled;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DockIcon inherits VerticalLayout {
+    in property <string> label;
+    in property <string> commands;
+    // Three dots instead of a drawn icon.
+    in property <bool> dots;
+    callback clicked(length, length);
+    alignment: center;
+    horizontal-stretch: 0;
+    b := BarButton {
+        width: 36px;
+        label: root.label;
+        clicked => { root.clicked(self.absolute-position.x, self.absolute-position.y); }
+        if !root.dots: Glyph { size: 20px; commands: root.commands; tone: Theme.text; }
+        if root.dots: HorizontalLayout {
+            alignment: center;
+            spacing: 4px;
+            for i in 3: VerticalLayout {
+                alignment: center;
+                Rectangle { width: 4px; height: 4px; border-radius: 2px; background: Theme.text; }
+            }
+        }
+    }
+}
+
+export component Dock inherits Rectangle {
+    in property <bool> scanning;
+    in property <bool> has-tree;
+    in property <bool> tight;
+    in property <string> status;
+    in property <int> lens;
+    in property <string> lens-kind;
+    in property <[TypeRow]> kinds;
+    in property <PickFacts> pick;
+    in property <string> tag;
+    in property <int> tag-kind;
+    in property <string> what;
+    in property <string> breaks;
+    in property <string> fix-text;
+    in property <bool> can-uninstall;
+    callback scan-all();
+    callback lens-chosen(int);
+    callback open-kinds();
+    callback open-page(int);
+    // What, and where in the window the menu goes.
+    callback act(string, length, length);
+    callback uninstall();
+    callback fix();
+    callback recycle();
+
+    property <int> state: scanning ? 1 : !has-tree ? 0 : pick.count > 0 ? 3 : 2;
+    height: 88px;
+    background: Theme.canvas;
+
+    if root.state == 0: HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 4px;
+            Text { text: "Nothing scanned yet"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+            Text { text: "Pick a drive, or scan them all. A scan only reads. It changes nothing."; color: Theme.text-soft; font-size: Theme.font-small; overflow: elide; }
+        }
+        DockButton { text: "Scan all drives"; primary: true; clicked => { root.scan-all(); } }
+    }
+    if root.state == 1: HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 24px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            alignment: center;
+            spacing: 10px;
+            Text { text: "Scanning"; font-size: Theme.font-large; font-weight: 700; color: Theme.text; }
+            Rectangle {
+                height: 6px;
+                border-radius: 3px;
+                background: Theme.track;
+                clip: true;
+                Rectangle {
+                    x: Theme.animate ? (parent.width + self.width) * mod(animation-tick() / 1600ms, 1) - self.width : 0px;
+                    width: Theme.animate ? parent.width * 0.3 : parent.width;
+                    border-radius: 3px;
+                    background: Theme.text;
+                    opacity: 0.7;
+                }
+            }
+        }
+    }
+    if root.state == 2: HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: root.tight ? 12px : 24px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            width: max(sum.preferred-width, sum-label.preferred-width + 18px);
+            sum := Text {
+                text: GainState.any ? GainState.total : GainState.measuring ? "…" : "0 B";
+                font-size: root.tight ? 30px : 36px;
+                font-weight: 800;
+                color: Theme.dark ? Theme.free : Theme.text;
+            }
+            HorizontalLayout {
+                spacing: 7px;
+                Path {
+                    width: 10px;
+                    height: 10px;
+                    y: 4px;
+                    viewbox-width: 10;
+                    viewbox-height: 10;
+                    commands: "M10 0 L10 10 L0 10 Z";
+                    fill: Theme.free;
+                }
+                sum-label := Text { text: GainState.measuring ? "you could free so far" : "you could free"; font-size: Theme.font-small; color: Theme.text-soft; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            width: min(root.tight ? 460px : 620px, root.width - (root.tight ? 560px : 720px));
+            HorizontalLayout {
+                spacing: 8px;
+                Tile { title: "Shrink media"; part: GainState.shrink; on: root.lens == 1; clicked => { root.lens-chosen(1); } }
+                Tile { title: "Build folders"; part: GainState.builds; on: root.lens == 2; clicked => { root.lens-chosen(2); } }
+                Tile { title: "Temporary files"; part: GainState.temp; on: root.lens == 3; clicked => { root.lens-chosen(3); } }
+                Tile { title: "Recycle Bin"; part: GainState.bin; on: root.lens == 4; clicked => { root.lens-chosen(4); } }
+            }
+        }
+        Rectangle { horizontal-stretch: 1; }
+        if root.lens > 0 && !root.tight: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            Text {
+                width: 230px;
+                text: root.lens == 1 ? "Videos, pictures and PDFs that can get smaller and stay where they are."
+                    : root.lens == 2 ? "Folders that your build tools make again when they need them."
+                    : root.lens == 3 ? "Files that Windows and apps left behind and make again."
+                    : "Already deleted. The space comes back when the bin is emptied.";
+                wrap: word-wrap;
+                font-size: Theme.font-small;
+                color: Theme.text-soft;
+            }
+        }
+        if root.lens > 0: DockButton {
+            text: root.lens == 1 ? "Open Shrink" : root.lens == 4 ? "Empty Recycle Bin…" : "Review and clean";
+            primary: true;
+            enabled: root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
+            clicked => {
+                if (root.lens == 4) { TempFilesState.bin-empty(); } else { root.open-page(root.lens == 1 ? 1 : 2); }
+            }
+        }
+        if root.lens > 0: DockIcon {
+            label: "Show the whole map again (Escape)";
+            commands: Icons-x.commands;
+            clicked => { root.lens-chosen(0); }
+        }
+        if root.lens == 0: VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 0;
+            BarButton {
+                height: 60px;
+                width: root.tight ? 132px : 178px;
+                label: root.lens-kind == "" ? "Colors: kinds of file. Show them" : "Only " + root.lens-kind + " is lit. Show the kinds of file";
+                clicked => { root.open-kinds(); }
+                VerticalLayout {
+                    padding-left: 12px;
+                    padding-right: 12px;
+                    alignment: center;
+                    spacing: 7px;
+                    bar := Rectangle {
+                        height: 8px;
+                        border-radius: 2px;
+                        clip: true;
+                        HorizontalLayout {
+                            spacing: 1px;
+                            for k in root.kinds: Rectangle {
+                                horizontal-stretch: 0;
+                                width: max(1px, (bar.width - root.kinds.length * 1px) * k.share);
+                                background: root.lens-kind != "" && root.lens-kind != k.label ? k.color.with-alpha(0.2) : k.color;
+                            }
+                        }
+                    }
+                    Text {
+                        text: root.lens-kind != "" ? "Only " + root.lens-kind : root.tight ? "Kinds of file" : "Colors: kinds of file";
+                        font-size: Theme.font-small;
+                        color: Theme.text-soft;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+    if root.state == 3: HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 12px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            HorizontalLayout {
+                spacing: 10px;
+                if root.pick.count == 1: VerticalLayout {
+                    alignment: center;
+                    Rectangle { width: 12px; height: 12px; border-radius: 2px; background: root.pick.swatch; }
+                }
+                Text {
+                    text: root.pick.count == 1 ? root.pick.name : root.pick.count + " selected";
+                    font-size: Theme.font-large;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                    accessible-role: AccessibleRole.text;
+                }
+                Text { text: root.pick.size; font-size: Theme.font-large; color: Theme.text; horizontal-stretch: 0; }
+                if root.tag != "" && root.pick.count == 1: VerticalLayout {
+                    alignment: center;
+                    Tag { text: root.tag; kind: root.tag-kind == 1 ? 3 : root.tag-kind == 2 ? 0 : root.tag-kind == 4 ? 1 : 2; }
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.pick.count == 1 && !root.tight ? root.pick.meta : "";
+                    font-size: Theme.font-small;
+                    color: Theme.text-soft;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+            }
+            Text {
+                // Two lines: this says what a delete would break.
+                height: 42px;
+                text: root.pick.whole ? "A whole drive or the whole scan cannot be deleted. Pick something inside it to act on."
+                    : root.pick.count > 1 ? root.pick.meta
+                    : root.what == "" ? (root.tight ? root.pick.meta : root.pick.is-dir ? "Nothing special is known about this folder." : "")
+                    : root.breaks == "" ? root.what : root.what + " " + root.breaks;
+                wrap: word-wrap;
+                overflow: elide;
+                font-size: Theme.font-small;
+                color: root.tag-kind == 1 && root.pick.count == 1 ? Theme.danger : Theme.text-soft;
+                accessible-role: AccessibleRole.text;
+            }
+        }
+        if root.can-uninstall && root.pick.count == 1: DockButton {
+            text: "Uninstall…";
+            hint: "Run the selected program's own uninstaller";
+            primary: true;
+            enabled: !TempFilesState.busy;
+            clicked => { root.uninstall(); }
+        }
+        if root.fix-text != "" && root.pick.count == 1: DockButton { text: root.fix-text; primary: !root.can-uninstall; clicked => { root.fix(); } }
+        if root.pick.can-shrink && !root.pick.whole: DockButton {
+            text: "Add to Shrink";
+            primary: !root.can-uninstall && root.fix-text == "";
+            clicked => { root.act("shrink-list", 0px, 0px); }
+        }
+        if root.pick.count == 1: DockButton {
+            text: root.pick.is-dir ? "Go in" : "Preview";
+            clicked => { root.act(root.pick.is-dir ? "enter" : "preview", 0px, 0px); }
+        }
+        if !root.tight: DockButton { text: "Open in Explorer"; clicked => { root.act("explorer", 0px, 0px); } }
+        if !root.pick.whole: DockButton {
+            text: "Recycle Bin…";
+            hint: "Move the selection to the Recycle Bin";
+            danger: true;
+            enabled: !TempFilesState.busy;
+            clicked => { root.recycle(); }
+        }
+        DockIcon {
+            label: "More actions";
+            dots: true;
+            clicked(x, y) => { root.act("menu", x, y); }
+        }
+        DockIcon {
+            label: "Clear the selection (Escape)";
+            commands: Icons-x.commands;
+            clicked => { root.act("clear", 0px, 0px); }
+        }
+    }
+}
+
+global Icons-x {
+    out property <string> commands: "M6 6 L18 18 M18 6 L6 18";
+}

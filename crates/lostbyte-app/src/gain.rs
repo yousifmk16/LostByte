@@ -53,11 +53,24 @@ impl Gains {
 
 /// Adds the parts up. The first part that has a folder keeps it: temporary files, then build
 /// folders, then shrinking.
+#[cfg(test)]
 pub fn add_up(shrink: &[Piece], builds: &[Piece], temp: &[Piece], bin: u64) -> Gains {
+    add_up_into(shrink, builds, temp, bin, &mut Counted::default())
+}
+
+/// The pieces that make up each part of the total, without repeats: what the map lights up.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Counted {
+    pub shrink: Vec<(PathBuf, u64)>,
+    pub builds: Vec<(PathBuf, u64)>,
+    pub temp: Vec<(PathBuf, u64)>,
+}
+
+fn add_up_into(shrink: &[Piece], builds: &[Piece], temp: &[Piece], bin: u64, all: &mut Counted) -> Gains {
     let mut counted: HashSet<PathBuf> = HashSet::new();
-    let temp = folders(temp, &mut counted);
-    let builds = folders(builds, &mut counted);
-    let shrink = files(shrink, &counted);
+    let temp = folders(temp, &mut counted, &mut all.temp);
+    let builds = folders(builds, &mut counted, &mut all.builds);
+    let shrink = files(shrink, &counted, &mut all.shrink);
     Gains { shrink, builds, temp, bin: Part { bytes: bin, ticked: bin, ticked_count: usize::from(bin > 0) } }
 }
 
@@ -82,7 +95,7 @@ fn inside(path: &Path, counted: &HashSet<PathBuf>) -> bool {
 }
 
 /// Folders that go with all their files, which must not count again after them.
-fn folders(pieces: &[Piece], counted: &mut HashSet<PathBuf>) -> Part {
+fn folders(pieces: &[Piece], counted: &mut HashSet<PathBuf>, all: &mut Vec<(PathBuf, u64)>) -> Part {
     let mut p = Part::default();
     let mut order: Vec<&Piece> = pieces.iter().filter(counts).collect();
     // Outer folders first, so that an inner one finds them.
@@ -93,19 +106,23 @@ fn folders(pieces: &[Piece], counted: &mut HashSet<PathBuf>) -> Part {
         p.add(x, new);
         if new {
             counted.insert(path);
+            all.push((x.path.clone(), x.bytes));
         }
     }
     p
 }
 
 /// Files, of which a plan can hold a hundred thousand: each folder is looked up once.
-fn files(pieces: &[Piece], counted: &HashSet<PathBuf>) -> Part {
+fn files(pieces: &[Piece], counted: &HashSet<PathBuf>, all: &mut Vec<(PathBuf, u64)>) -> Part {
     let mut p = Part::default();
     let mut known: HashMap<&Path, bool> = HashMap::new();
     for x in pieces.iter().filter(counts) {
         let folder = x.path.parent().unwrap_or(&x.path);
         let gone = *known.entry(folder).or_insert_with(|| inside(&norm_path(folder), counted));
         p.add(x, !gone);
+        if !gone {
+            all.push((x.path.clone(), x.bytes));
+        }
     }
     p
 }
@@ -113,6 +130,7 @@ fn files(pieces: &[Piece], counted: &HashSet<PathBuf>) -> Part {
 thread_local! {
     static UI: RefCell<Option<Weak<AppWindow>>> = const { RefCell::new(None) };
     static WAITING: Cell<bool> = const { Cell::new(false) };
+    static COUNTED: RefCell<Counted> = RefCell::default();
 }
 
 /// Starts keeping the numbers. Without this call nothing is measured or shown.
@@ -120,6 +138,16 @@ pub fn connect(ui: &AppWindow) {
     UI.with(|u| *u.borrow_mut() = Some(ui.as_weak()));
     crate::temp_files_view::measure_for_total();
     changed();
+}
+
+/// What makes up the total now.
+pub fn counted<R>(f: impl FnOnce(&Counted) -> R) -> R {
+    COUNTED.with(|c| f(&c.borrow()))
+}
+
+#[cfg(test)]
+pub fn set_counted(all: Counted) {
+    COUNTED.with(|c| *c.borrow_mut() = all);
 }
 
 pub fn wanted() -> bool {
@@ -142,7 +170,12 @@ pub fn changed() {
 fn show(ui: &AppWindow) {
     let (temp, builds, bin, measuring) = crate::temp_files_view::pieces();
     let shrink = crate::shrink_view::pieces();
-    let g = add_up(&shrink, &builds, &temp, bin);
+    let mut all = Counted::default();
+    let g = add_up_into(&shrink, &builds, &temp, bin, &mut all);
+    if COUNTED.with(|c| *c.borrow() != all) {
+        COUNTED.with(|c| *c.borrow_mut() = all);
+        crate::map::view::lights_changed(ui);
+    }
     let total = g.total();
     let row = |p: Part| GainPart {
         size: format::bytes(p.bytes).into(),

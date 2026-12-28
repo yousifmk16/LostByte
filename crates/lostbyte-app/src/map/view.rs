@@ -10,8 +10,10 @@ use lostbyte_core::tree::{NodeId, Tree};
 use lostbyte_core::treemap::{Nested, hit_nested};
 use slint::{ComponentHandle, ModelRc, Timer, TimerMode, VecModel};
 
+use super::light::{Lens, Light};
 use super::moves::{self, Dir};
-use crate::lists::{self, TREE};
+use crate::filetype::Bucket;
+use crate::lists::{self, BIGGEST, TREE};
 use crate::{AppWindow, Crumb, Frac, MapTip, Shared, Zoom, frac_of, render_treemap};
 
 /// How long the pointer rests on a block before the note shows.
@@ -24,6 +26,11 @@ const WHEEL_REST: Duration = Duration::from_millis(500);
 pub struct State {
     /// The blocks on show, in physical pixels.
     pub blocks: Vec<Nested>,
+    pub coats: Vec<super::Coat>,
+    pub lens: Lens,
+    /// Shrink, build folders and temporary files in this scan; empty until they are needed.
+    lights: Option<std::rc::Rc<[Light; 3]>>,
+    rise: Timer,
     /// Block under the pointer.
     hover: Option<usize>,
     tip: Timer,
@@ -34,17 +41,32 @@ pub struct State {
 }
 
 impl State {
+    pub fn lights(&mut self, tree: &Tree) -> std::rc::Rc<[Light; 3]> {
+        let made = self.lights.get_or_insert_with(|| {
+            std::rc::Rc::new(crate::gain::counted(|c| [&c.shrink, &c.builds, &c.temp].map(|p| Light::of(tree, p))))
+        });
+        std::rc::Rc::clone(made)
+    }
+
     /// Another scan is on show: nothing known about the last one holds any more.
     pub fn forget(&mut self) {
         self.tip.stop();
         self.blocks = Vec::new();
+        self.coats = Vec::new();
+        self.rise.stop();
+        self.lights = None;
         self.hover = None;
         self.at = None;
         self.wheel = 0.0;
     }
 }
 
+thread_local! {
+    static APP: std::cell::RefCell<std::rc::Weak<std::cell::RefCell<crate::App>>> = const { std::cell::RefCell::new(std::rc::Weak::new()) };
+}
+
 pub fn connect(ui: &AppWindow, app: &Shared) {
+    APP.with(|a| *a.borrow_mut() = std::rc::Rc::downgrade(app));
     ui.invoke_keys_to_tree();
     let bind = || (ui.as_weak(), app.clone());
     let (w, a) = bind();
@@ -95,12 +117,117 @@ pub fn connect(ui: &AppWindow, app: &Shared) {
     let (w, a) = bind();
     ui.on_map_key(move |name, ctrl, shift| w.upgrade().is_some_and(|ui| key(&ui, &a, &name, ctrl, shift)));
     let (w, a) = bind();
+    ui.on_lens_chosen(move |tile| {
+        if let Some(ui) = w.upgrade() {
+            let lens = if tile == 0 { a.borrow().map.lens } else { Lens::of_tile(tile) };
+            set_lens(&ui, &a, lens);
+        }
+    });
+    let (w, a) = bind();
+    ui.on_kind_chosen(move |label| {
+        if let (Some(ui), Some(kind)) = (w.upgrade(), Bucket::ALL.into_iter().find(|b| b.label() == label.as_str())) {
+            set_lens(&ui, &a, Lens::Kind(kind));
+        }
+    });
+    let (w, a) = bind();
+    ui.on_pick_act(move |what, x, y| {
+        if let Some(ui) = w.upgrade() {
+            pick_act(&ui, &a, &what, x, y);
+        }
+    });
+    let (w, a) = bind();
     ui.on_crumb_chosen(move |id| {
         // -1: one step out.
         if let Some(ui) = w.upgrade() {
             go_out(&ui, &a, NodeId::try_from(id).ok());
         }
     });
+}
+
+/// What can be freed has changed: the map marks and lights it anew.
+pub fn lights_changed(ui: &AppWindow) {
+    let Some(app) = APP.with(|a| a.borrow().upgrade()) else { return };
+    app.borrow_mut().map.lights = None;
+    if app.borrow().tree.is_some() {
+        render_treemap(ui, &app, Zoom::None);
+        crate::analyze_actions::show_selection(ui, &app);
+    }
+}
+
+/// Lights `lens`, or shows the whole map again when it was lit already.
+pub fn set_lens(ui: &AppWindow, app: &Shared, lens: Lens) {
+    let (lens, top) = {
+        let mut a = app.borrow_mut();
+        let Some(tree) = a.tree.clone() else { return };
+        let lens = if a.map.lens == lens { Lens::None } else { lens };
+        a.map.lens = lens;
+        let part = match lens {
+            Lens::Shrink => Some(0),
+            Lens::Builds => Some(1),
+            Lens::Temp => Some(2),
+            _ => None,
+        };
+        // Nothing to light in here: the whole scan may have something.
+        let dark = part.is_some_and(|i| a.map.lights(&tree)[i].within(&tree, a.focus) == 0);
+        (lens, (dark && a.focus != tree.root()).then_some(tree.root()))
+    };
+    ui.set_lens(lens.tile());
+    ui.set_lens_kind(if let Lens::Kind(k) = lens { k.label().into() } else { Default::default() });
+    if lens != Lens::None {
+        lists::clear(TREE);
+        app.borrow_mut().map.at = None;
+    }
+    match top {
+        Some(root) => show_folder(ui, app, root, Zoom::None),
+        None => render_treemap(ui, app, Zoom::None),
+    }
+    if matches!(lens, Lens::Shrink | Lens::Builds | Lens::Temp) {
+        rise(ui, app);
+    }
+}
+
+/// The light comes up from the bottom of the blocks.
+fn rise(ui: &AppWindow, app: &Shared) {
+    let mut a = app.borrow_mut();
+    let duration = 520.0 * a.motion;
+    if duration < 1.0 {
+        return;
+    }
+    let at = move |ui: &AppWindow, a: &crate::App, t: f32| {
+        let look = super::Look::of(&crate::settings::current().tokens());
+        let (w, h) = ((ui.get_treemap_width() * a.scale).round() as u32, (ui.get_treemap_height() * a.scale).round() as u32);
+        let image = super::paint(&a.map.blocks, &a.map.coats, w, h, a.scale, &look, 1.0 - (1.0 - t).powi(4));
+        ui.set_treemap_image(slint::Image::from_rgba8(image));
+    };
+    at(ui, &a, 0.0);
+    let (w, a2, began) = (ui.as_weak(), app.clone(), Instant::now());
+    a.map.rise = Timer::default();
+    a.map.rise.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        let Some(ui) = w.upgrade() else { return };
+        let a = a2.borrow();
+        let t = (began.elapsed().as_secs_f32() * 1000.0 / duration).min(1.0);
+        at(&ui, &a, t);
+        if t >= 1.0 {
+            a.map.rise.stop();
+        }
+    });
+}
+
+/// A row of the folder list was clicked: shows it on the map, which moves only when it has to.
+pub fn follow(ui: &AppWindow, app: &Shared, id: NodeId) {
+    let (tree, seen, focus) = {
+        let a = app.borrow();
+        let Some(tree) = a.tree.clone() else { return };
+        let seen = id == a.focus || moves::block_of(&tree, &a.map.blocks, id).is_some();
+        (tree, seen, a.focus)
+    };
+    app.borrow_mut().map.at = Some(id);
+    let folder = if id == tree.root() { id } else { tree.node(id).parent };
+    if !seen && folder != focus {
+        app.borrow_mut().focus = folder;
+        render_treemap(ui, app, Zoom::None);
+        show_place(ui, app);
+    }
 }
 
 fn hit(app: &Shared, x: f32, y: f32) -> Option<usize> {
@@ -236,8 +363,81 @@ fn share_of(ui: &AppWindow, scale: f32, b: &Nested) -> Frac {
     frac_of(&b.rect, ui.get_treemap_width() * scale, ui.get_treemap_height() * scale)
 }
 
+/// Says what is selected, for the row below the map.
+fn show_facts(ui: &AppWindow, app: &Shared) {
+    let mut facts = crate::PickFacts::default();
+    let a = app.borrow();
+    let items = lists::selection(TREE);
+    if let (Some(tree), false) = (a.tree.as_ref(), items.is_empty()) {
+        let ids: Vec<NodeId> = items.iter().filter_map(|i| NodeId::try_from(i.key).ok()).filter(|&i| (i as usize) < tree.len()).collect();
+        facts.count = i32::try_from(ids.len()).unwrap_or(i32::MAX);
+        facts.size = format::bytes(crate::analyze_lists::total_size(&items)).into();
+        let whole = |id: NodeId| id == tree.root() || (tree.is_virtual() && tree.node(id).parent == tree.root());
+        facts.whole = ids.iter().any(|&id| whole(id));
+        if let Some(lights) = a.map.lights.as_ref() {
+            facts.can_shrink = ids.iter().any(|&id| lights[0].within(tree, id) > 0);
+        }
+        if let [id] = ids[..] {
+            let n = tree.node(id);
+            let [r, g, b] = super::kind_of(tree, &a.kinds, id).rgb();
+            facts.swatch = slint::Color::from_rgb_u8(r, g, b);
+            facts.name = if id == tree.root() { top_name(tree).into() } else { tree.name(id).as_ref().into() };
+            facts.is_dir = n.is_dir;
+            let share = n.size as f64 * 100.0 / tree.node(tree.root()).size.max(1) as f64;
+            let mut meta = vec![if share < 1.0 { "less than 1% of the scan".into() } else { format!("{share:.0}% of the scan") }];
+            if n.is_dir {
+                meta.push(format!("{} {}", format::count(u64::from(n.files)), if n.files == 1 { "file" } else { "files" }));
+            }
+            let when = crate::rows::modified_text(n.modified, crate::now_secs());
+            if !when.is_empty() {
+                meta.push(format!("changed {when}"));
+            }
+            facts.meta = meta.join(", ").into();
+        } else {
+            let names: Vec<String> = ids.iter().take(6).map(|&id| tree.name(id).to_string()).collect();
+            let more = if ids.len() > 6 { format!(" and {} more", format::count(ids.len() as u64 - 6)) } else { String::new() };
+            facts.meta = format!("{}{more}", names.join(", ")).into();
+        }
+    }
+    ui.set_pick(facts);
+}
+
+/// The biggest files show what is selected on the map, as far as they have it.
+fn show_in_biggest(app: &Shared) {
+    let picks: Vec<u64> = {
+        let a = app.borrow();
+        a.biggest.iter().map(|&id| u64::from(id)).filter(|&k| lists::is_selected(TREE, k)).collect()
+    };
+    if lists::selected_keys(BIGGEST) != picks {
+        lists::select_keys(BIGGEST, &picks);
+    }
+}
+
+/// The person selected `keys` in the biggest files: the map shows and acts on the same ones.
+pub fn biggest_picked(ui: &AppWindow, keys: &[u64]) {
+    let Some(app) = APP.with(|a| a.borrow().upgrade()) else { return };
+    let mut now = lists::selected_keys(TREE);
+    let mut wanted = keys.to_vec();
+    now.sort_unstable();
+    wanted.sort_unstable();
+    if now == wanted {
+        return;
+    }
+    let ids: Vec<NodeId> = keys.iter().filter_map(|&k| NodeId::try_from(k).ok()).collect();
+    let model = app.borrow().model.clone();
+    for &id in &ids {
+        model.reveal(id);
+    }
+    lists::select_keys(TREE, keys);
+    if let [id] = ids[..] {
+        follow(ui, &app, id);
+    }
+}
+
 /// Frames the selected blocks. A selected item without a block of its own has no frame.
 pub fn show_picks(ui: &AppWindow, app: &Shared) {
+    show_facts(ui, app);
+    show_in_biggest(app);
     let a = app.borrow();
     let picks: Vec<Frac> = match a.tree.as_ref() {
         Some(tree) if lists::selected_count(TREE) > 0 => {
@@ -402,6 +602,37 @@ fn wheel(ui: &AppWindow, app: &Shared, x: f32, y: f32, by: f32) {
     }
 }
 
+/// A button of the row below the map, for what is selected.
+fn pick_act(ui: &AppWindow, app: &Shared, what: &str, x: f32, y: f32) {
+    let one = lists::focused(TREE).filter(|&k| lists::is_selected(TREE, k)).and_then(|k| NodeId::try_from(k).ok());
+    match what {
+        "clear" => lists::clear(TREE),
+        "enter" => {
+            let Some(id) = one else { return };
+            let (Some(tree), i) = ({
+                let a = app.borrow();
+                let i = a.tree.as_ref().and_then(|t| moves::block_of(t, &a.map.blocks, id));
+                (a.tree.clone(), i)
+            }) else {
+                return;
+            };
+            match i {
+                Some(i) => enter(ui, app, i),
+                // Too small for a block, or shown as a whole already.
+                None if tree.node(id).is_dir && !tree.children(id).is_empty() => show_folder(ui, app, id, Zoom::None),
+                None => {}
+            }
+        }
+        "menu" => {
+            if let Some(id) = one {
+                open_menu(ui, app, id, x, y);
+            }
+        }
+        _ => lists::act(TREE, what),
+    }
+    ui.invoke_keys_to_tree();
+}
+
 fn open_menu(ui: &AppWindow, app: &Shared, id: NodeId, x: f32, y: f32) {
     let model = app.borrow().model.clone();
     if let Some(row) = model.reveal(id) {
@@ -466,6 +697,10 @@ fn key(ui: &AppWindow, app: &Shared, name: &str, ctrl: bool, shift: bool) -> boo
             let model = app.borrow().model.clone();
             let keys: Vec<u64> = tops.iter().filter(|&&id| model.reveal(id).is_some()).map(|&id| u64::from(id)).collect();
             lists::select_keys(TREE, &keys);
+            true
+        }
+        "esc" if picked == 0 && app.borrow().map.lens != Lens::None => {
+            set_lens(ui, app, Lens::None);
             true
         }
         "esc" | "space" | "delete" if picked > 0 => ui.global::<crate::ListSel>().invoke_key(TREE, name.into(), ctrl, shift),

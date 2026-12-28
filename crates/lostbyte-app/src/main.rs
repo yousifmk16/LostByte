@@ -704,6 +704,10 @@ fn connect(ui: &AppWindow, app: &Shared) {
         if is_dir {
             model.toggle(index as usize);
             settle_rows(&a);
+        }
+        if ui.get_new_ui() {
+            map::view::follow(&ui, &a, entry.id);
+        } else if is_dir {
             set_focus(&ui, &a, entry.id, false);
         }
         analyze_actions::show_selection(&ui, &a);
@@ -1364,13 +1368,18 @@ fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
         show_hidden: a.style.show_hidden || !a.has_hidden,
         ..a.style
     };
+    let parts = if ui.get_new_ui() { a.map.lights(&tree) } else { Default::default() };
     let vis = a.visible_sizes.as_deref().map(Vec::as_slice);
     let (buffer, blocks, framed) = if ui.get_new_ui() {
         let vis = vis.filter(|_| !style.show_hidden);
-        let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &map::Look::of(&settings::current().tokens()), vis);
+        let look = map::Look::of(&settings::current().tokens());
+        let lit = map::Lit { lens: a.map.lens, parts: &parts };
+        let drawn = map::draw(&tree, &kinds, a.focus, w, h, scale, &look, vis, lit);
+        let image = map::paint(&drawn.blocks, &drawn.coats, w, h, scale, &look, 1.0);
         ui.set_map_lines(ModelRc::new(VecModel::from(drawn.lines.into_iter().map(map_line).collect::<Vec<_>>())));
         a.map.blocks = drawn.blocks;
-        (drawn.image, Vec::new(), Vec::new())
+        a.map.coats = drawn.coats;
+        (image, Vec::new(), Vec::new())
     } else {
         render::render_with_vis(&tree, &kinds, a.focus, w, h, &style, vis)
     };
@@ -1436,7 +1445,7 @@ fn map_line(l: map::Line) -> MapLine {
         size: l.size,
         face: l.face as i32,
         weight: l.weight,
-        on_shell: l.on_shell,
+        on: l.on as i32,
     }
 }
 

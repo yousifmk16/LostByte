@@ -250,3 +250,106 @@ fn a_smaller_scan_after_a_delete_forgets_the_old_place() {
     let now = s.selected(TREE);
     assert!(now.len() == 1 && now[0].starts_with("three"), "{now:?}");
 }
+
+#[test]
+fn a_tile_lights_its_part_and_escape_puts_it_out() {
+    let s = open();
+    let ui = &s.page.ui;
+    crate::gain::set_counted(crate::gain::Counted { builds: vec![(s.dir().join("two"), 1 << 40)], ..Default::default() });
+    view::lights_changed(ui);
+    double_click(&s, "one");
+    ui.invoke_lens_chosen(2);
+    s.page.wait(200);
+    assert_eq!((ui.get_lens(), shown(&s).as_str()), (2, ""), "nothing to light in here, so the whole scan shows");
+    click(&s, "one");
+    assert!(!ui.get_pick().can_shrink);
+    key(&s, Key::Escape);
+    assert_eq!((s.selected(TREE).len(), ui.get_lens()), (0, 2), "first the selection goes");
+    key(&s, Key::Escape);
+    assert_eq!(ui.get_lens(), 0);
+    // The same tile again also puts it out, and a kind takes its place.
+    ui.invoke_lens_chosen(2);
+    ui.invoke_lens_chosen(2);
+    assert_eq!(ui.get_lens(), 0);
+    ui.invoke_lens_chosen(4);
+    ui.invoke_kind_chosen("Video".into());
+    assert_eq!((ui.get_lens(), ui.get_lens_kind().as_str()), (0, "Video"));
+    ui.invoke_kind_chosen("Video".into());
+    assert_eq!(ui.get_lens_kind(), "");
+}
+
+#[test]
+fn a_row_of_the_list_shows_on_the_map() {
+    let s = open();
+    let ui = &s.page.ui;
+    let row_of = |rel: &str| {
+        let id = id_of(&s, rel);
+        s.app.borrow().model.ids().iter().position(|&i| i == id).unwrap() as i32
+    };
+    let list = ui.global::<ListSel>();
+    list.invoke_clicked(0, row_of("one"), false, false);
+    s.page.wait(500);
+    assert_eq!((s.selected(TREE), shown(&s)), (vec!["one".to_string()], String::new()), "the map stays where it is");
+    assert_eq!(ui.get_map_picks().row_count(), 1);
+    assert_eq!((ui.get_pick().name.as_str(), ui.get_pick().is_dir), ("one", true));
+    // A file inside, while the map shows another folder.
+    double_click(&s, "two");
+    list.invoke_clicked(0, row_of("one/one 05.bin"), false, false);
+    s.page.wait(600);
+    assert_eq!((s.selected(TREE), shown(&s).as_str()), (vec!["one/one 05.bin".to_string()], "one"));
+    assert!(!lists::menu_is_open());
+}
+
+#[test]
+fn the_row_says_what_is_selected() {
+    let s = open();
+    let ui = &s.page.ui;
+    assert_eq!(ui.get_pick().count, 0);
+    click(&s, "two");
+    let p = ui.get_pick();
+    assert!(p.count == 1 && !p.whole && p.meta.contains("40 files"), "{p:?}");
+    ui.invoke_pick_act("enter".into(), 0.0, 0.0);
+    s.page.wait(500);
+    assert_eq!((shown(&s).as_str(), ui.get_pick().count), ("two", 0));
+    // The whole scan can be selected in the list, but has no Recycle Bin button.
+    ui.global::<ListSel>().invoke_clicked(0, 0, false, false);
+    assert!(ui.get_pick().whole);
+    ui.invoke_selection_recycle();
+    assert!(!ui.global::<TempFilesState>().get_confirm_open());
+    ui.invoke_pick_act("clear".into(), 0.0, 0.0);
+    assert_eq!(ui.get_pick().count, 0);
+}
+
+#[test]
+fn the_biggest_files_and_the_map_share_one_selection() {
+    let s = open();
+    let ui = &s.page.ui;
+    let list = ui.global::<ListSel>();
+    let big = lists::BIGGEST;
+    let sorted = |l: i32| {
+        let mut v = s.selected(l);
+        v.sort();
+        v
+    };
+    list.invoke_clicked(big, 0, false, false);
+    s.page.wait(500);
+    assert_eq!((sorted(big).len(), ui.get_pick().count), (1, 1));
+    assert_eq!(sorted(big), sorted(TREE));
+    list.invoke_clicked(big, 2, true, false);
+    assert_eq!((sorted(big).len(), ui.get_pick().count), (2, 2));
+    assert_eq!(sorted(big), sorted(TREE));
+    list.invoke_clicked(big, 4, false, true);
+    assert_eq!(sorted(big), sorted(TREE));
+    assert!(list.invoke_key(big, "down".into(), false, false));
+    assert_eq!((sorted(big).len(), sorted(big)), (1, sorted(TREE)));
+    assert!(list.invoke_key(big, "esc".into(), false, false));
+    assert_eq!((sorted(big).len(), sorted(TREE).len(), ui.get_pick().count), (0, 0, 0));
+    // And the other way: a folder is no file of that list.
+    list.invoke_clicked(big, 1, false, false);
+    s.page.wait(500);
+    lists::clear(TREE);
+    assert_eq!(sorted(big).len(), 0);
+    list.invoke_clicked(big, 1, false, false);
+    view::select(ui, &s.app, id_of(&s, "two"), false);
+    assert_eq!((sorted(big).len(), sorted(TREE)), (0, vec!["two".to_string()]));
+}

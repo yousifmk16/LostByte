@@ -182,6 +182,8 @@ export component RowTouch inherits TouchArea {
 // Scrolls list `list` for its rows: the wheel while selecting, a drag past the edge, and the
 // keyboard moving to a row out of view. Goes next to the view that scrolls the rows.
 export component ListScroll {
+    // Off while another view shows the same list.
+    in property <bool> on: true;
     in property <int> list;
     // Height of a plain row.
     in property <length> row-height;
@@ -194,7 +196,7 @@ export component ListScroll {
     width: 0px;
     height: 0px;
 
-    property <bool> dragging: ListSel.drag-list == root.list;
+    property <bool> dragging: root.on && ListSel.drag-list == root.list;
     property <length> drag-y: ListSel.drag-y;
     property <length> wheel-by: ListSel.wheel-by;
     property <int> reveal-count: ListSel.reveal-count;
@@ -213,13 +215,13 @@ export component ListScroll {
     changed drag-y => { root.drag(); }
     changed rows-y => { root.drag(); }
     changed wheel-by => {
-        if (ListSel.wheel-list == root.list && ListSel.wheel-by != 0) {
+        if (root.on && ListSel.wheel-list == root.list && ListSel.wheel-by != 0) {
             root.scroll-by(ListSel.wheel-by);
             ListSel.wheel-by = 0;
         }
     }
     changed reveal-count => {
-        if (ListSel.reveal-list == root.list) {
+        if (root.on && ListSel.reveal-list == root.list) {
             root.reveal(ListSel.row-span(root.list, ListSel.reveal-row, root.row-height));
         }
     }
@@ -252,7 +254,7 @@ export component ListKeys inherits FocusScope {
     in property <length> row-height;
     property <int> back: ListSel.keys-back;
     changed back => {
-        if (ListSel.keys-list == root.list) { self.focus(); }
+        if (self.enabled && ListSel.keys-list == root.list) { self.focus(); }
     }
     focus-gained(_) => {
         ListSel.keys-list = root.list;

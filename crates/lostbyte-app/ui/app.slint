@@ -8,7 +8,8 @@ import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
 import { MapView, MapLine, MapTip, Frac } from "map.slint";
-import { Icons, Glyph, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainState } from "shell.slint";
+import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainState } from "shell.slint";
+import { Dock, TypeRow, PickFacts } from "dock.slint";
 import "fonts/Manrope.ttf";
 import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
@@ -43,14 +44,6 @@ export struct CapSeg {
     share: float,
     color: color,
     label: string,
-}
-
-export struct TypeRow {
-    label: string,
-    size: string,
-    count: string,
-    share: float,
-    color: color,
 }
 
 // A file or folder in Biggest files or in the search results.
@@ -194,6 +187,8 @@ component TreeRowView inherits Rectangle {
     in property <bool> multi;
     in property <bool> show-files: true;
     in property <bool> show-modified: true;
+    // In the narrow list beside the map: the share is only a number.
+    in property <bool> compact;
     callback focus-list();
 
     height: Metrics.row-height;
@@ -267,9 +262,9 @@ component TreeRowView inherits Rectangle {
             font-size: Theme.font-body;
         }
         HorizontalLayout {
-            width: Metrics.col-pct;
+            width: root.compact ? 52px : Metrics.col-pct;
             spacing: 10px;
-            VerticalLayout {
+            if !root.compact: VerticalLayout {
                 horizontal-stretch: 1;
                 alignment: center;
                 FillBar { share: item.percent; }
@@ -318,12 +313,18 @@ component TreeRowView inherits Rectangle {
 component KindRowView inherits Rectangle {
     in property <TypeRow> item;
     in property <bool> mono;
+    // Picking a kind lights it on the map.
+    in property <bool> can-pick;
+    in property <bool> on;
+    callback clicked();
     height: 28px;
     border-radius: 7px;
-    background: ta.has-hover ? Theme.hover.with-alpha(0.6) : transparent;
+    background: root.on ? Theme.accent-fill : ta.has-hover ? Theme.hover.with-alpha(0.6) : transparent;
     animate background { duration: Theme.anim-fast; }
-    accessible-role: text;
+    accessible-role: list-item;
+    accessible-item-selected: root.on;
     accessible-label: item.label + " " + item.size + ", " + item.count;
+    accessible-action-default => { if (root.can-pick) { root.clicked(); } }
     HorizontalLayout {
         padding-left: 6px;
         padding-right: 6px;
@@ -356,7 +357,10 @@ component KindRowView inherits Rectangle {
             font-size: Theme.font-body - 1px;
         }
     }
-    ta := TouchArea { }
+    ta := TouchArea {
+        mouse-cursor: root.can-pick ? pointer : default;
+        clicked => { if (root.can-pick) { root.clicked(); } }
+    }
 }
 
 component FileItemView inherits Rectangle {
@@ -465,6 +469,104 @@ component SplitHandle inherits Rectangle {
         border-radius: 2px;
         background: ta.pressed || ta.has-hover ? Theme.accent : Theme.text.with-alpha(0.1);
         animate background { duration: Theme.anim; }
+    }
+}
+
+// The list beside the map: all folders, or the biggest files.
+component ListPanel inherits Rectangle {
+    in property <[TreeRow]> rows;
+    in property <int> selected-row;
+    in property <bool> multi;
+    in property <[FileItem]> biggest;
+    callback close();
+    property <int> tab;
+    background: Theme.c.panel;
+    border-radius: 6px;
+    clip: true;
+    accessible-role: groupbox;
+    accessible-label: "List";
+    VerticalLayout {
+        padding: 8px;
+        spacing: 4px;
+        HorizontalLayout {
+            height: 36px;
+            Pills {
+                options: ["Folders", "Biggest files"];
+                selected: root.tab;
+                label: "Show in the list";
+                seg-width: 116px;
+                chosen(i) => { root.tab = i; }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            BarButton {
+                width: 36px;
+                label: "Close the list";
+                clicked => { root.close(); }
+                Glyph { size: 20px; commands: "M6 6 L18 18 M18 6 L6 18"; tone: Theme.text; }
+            }
+        }
+        if root.tab == 0: HorizontalLayout {
+            height: 26px;
+            padding-left: 36px;
+            padding-right: 12px;
+            spacing: 12px;
+            ColumnHeader { horizontal-stretch: 1; text: "Name"; }
+            ColumnHeader { width: Metrics.col-size; text: "Size"; horizontal-alignment: right; }
+            ColumnHeader { width: 52px; text: "Share"; horizontal-alignment: right; }
+            if root.width >= 480px: ColumnHeader { width: Metrics.col-mod; text: "Changed"; horizontal-alignment: right; }
+        }
+        if root.tab == 0: Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            folder-keys := ListKeys { list: 0; view-height: folders.visible-height; row-height: Metrics.row-height; }
+            init => { folder-keys.focus(); }
+            ListScroll {
+                list: 0;
+                row-height: Metrics.row-height;
+                rows-y: folders.absolute-position.y + folders.content-y;
+                view-y: folders.absolute-position.y;
+                view-height: folders.visible-height;
+                content-height: folders.content-height;
+                content-y <=> folders.content-y;
+            }
+            folders := ListView {
+                width: parent.width;
+                height: parent.height;
+                for row[i] in root.rows: TreeRowView {
+                    item: row;
+                    index: i;
+                    multi: true;
+                    compact: true;
+                    show-files: false;
+                    show-modified: root.width >= 480px;
+                    focus-list => { folder-keys.focus(); }
+                }
+            }
+        }
+        if root.tab == 1: Rectangle {
+            vertical-stretch: 1;
+            clip: true;
+            file-keys := ListKeys { list: 1; view-height: files.visible-height; row-height: Metrics.file-row-height; }
+            ListScroll {
+                list: 1;
+                row-height: Metrics.file-row-height;
+                rows-y: files.absolute-position.y + files.content-y;
+                view-y: files.absolute-position.y;
+                view-height: files.visible-height;
+                content-height: files.content-height;
+                content-y <=> files.content-y;
+            }
+            files := ListView {
+                width: parent.width;
+                height: parent.height;
+                for f[i] in root.biggest: FileItemView {
+                    item: f;
+                    list: 1;
+                    index: i;
+                    focus-list => { file-keys.focus(); }
+                }
+            }
+        }
     }
 }
 
@@ -606,6 +708,14 @@ export component AppWindow inherits Window {
     callback map-wheel(float, float, float);
     callback map-key(string, bool, bool) -> bool;
     callback crumb-chosen(int);
+    // The row below the map.
+    in property <PickFacts> pick;
+    in-out property <int> lens;
+    in-out property <string> lens-kind;
+    callback lens-chosen(int);
+    callback kind-chosen(string);
+    callback pick-act(string, float, float);
+    property <bool> list-open;
     callback scan-finished();
     callback place-chosen(int);
     callback place-forget(int);
@@ -896,6 +1006,42 @@ export component AppWindow inherits Window {
         }
     }
 
+    kinds-popup := PopupWindow {
+        x: root.width - 380px - 12px;
+        y: root.height - self.height - 28px - 84px;
+        width: 380px;
+        height: kinds-body.preferred-height;
+        close-policy: close-on-click-outside;
+        PopBody {
+            kinds-body := VerticalLayout {
+                padding: 12px;
+                spacing: 4px;
+                HorizontalLayout {
+                    alignment: start;
+                    Pills {
+                        options: ["Kinds", "Extensions"];
+                        selected: root.side-tab;
+                        label: "Show";
+                        seg-width: 108px;
+                        chosen(i) => { root.side-tab = i; }
+                    }
+                }
+                for k in (root.side-tab == 0 ? root.kinds : root.types): KindRowView {
+                    item: k;
+                    mono: root.side-tab == 1;
+                    can-pick: root.side-tab == 0;
+                    on: root.side-tab == 0 && root.lens-kind == k.label;
+                    clicked => { root.kind-chosen(k.label); root.keys-to-tree(); kinds-popup.close(); }
+                }
+                Text {
+                    text: root.side-tab == 0 ? "Pick one to light only that kind on the map." : "The file extensions that take the most space.";
+                    color: Theme.text-muted;
+                    font-size: Theme.font-small;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
     activity-popup := PopupWindow {
         x: root.width - 380px - 20px;
         y: root.new-ui ? root.height - self.height - 34px : 58px;
@@ -1078,6 +1224,11 @@ export component AppWindow inherits Window {
             open-places => { root.places-x = self.place-x; root.open-places(); }
             rescan => { root.scan(root.path); }
             open-search => { root.open-search(); }
+            list-open: root.list-open;
+            toggle-list => {
+                root.list-open = !root.list-open;
+                if (!root.list-open) { root.keys-to-tree(); }
+            }
             open-menu => { menu-popup.show(); }
             minimize => { root.window-minimize(); }
             toggle-maximize => { root.window-toggle-maximize(); }
@@ -1371,10 +1522,11 @@ export component AppWindow inherits Window {
                 visible: root.page == 0 && root.new-ui;
                 background: Theme.canvas;
                 map := MapView {
-                    x: 8px;
+                    property <length> list-w: root.list-open && root.has-tree ? min(500px, parent.width * 0.42) : 0px;
+                    x: 8px + (self.list-w > 0px ? self.list-w + 6px : 0px);
                     y: 0px;
-                    width: parent.width - 16px;
-                    height: parent.height - 4px;
+                    width: parent.width - 8px - self.x;
+                    height: parent.height - 92px;
                     picture: root.treemap-image;
                     previous: root.treemap-prev;
                     lines: root.map-lines;
@@ -1400,6 +1552,83 @@ export component AppWindow inherits Window {
                     menu(x, y, wx, wy) => { ListSel.keys-list = 9; root.map-menu(x, y, wx / 1px, wy / 1px); }
                     wheel(x, y, by) => { root.map-wheel(x, y, by); }
                     key(name, ctrl, shift) => { return root.map-key(name, ctrl, shift); }
+                }
+                if root.list-open && root.has-tree: ListPanel {
+                    x: 8px;
+                    y: 0px;
+                    width: map.list-w;
+                    height: map.height;
+                    rows: root.rows;
+                    selected-row: root.selected-row;
+                    multi: root.tree-multi;
+                    biggest: root.biggest;
+                    close => { root.list-open = false; root.keys-to-tree(); }
+                }
+                if !root.has-tree && !root.scanning: Rectangle {
+                    x: 8px;
+                    y: 0px;
+                    width: parent.width - 10px;
+                    height: map.height;
+                    HorizontalLayout {
+                        for p[i] in root.places: Rectangle {
+                            visible: p.kind == 1;
+                            horizontal-stretch: p.kind == 1 ? 1 : 0;
+                            preferred-width: 0px;
+                            min-width: 0px;
+                            max-width: p.kind == 1 ? 100000px : 0px;
+                            Rectangle {
+                                x: 0px;
+                                width: max(0px, parent.width - 6px);
+                                border-radius: 6px;
+                                background: dt.has-hover ? Theme.hover : Theme.c.shell;
+                                clip: true;
+                                accessible-role: button;
+                                accessible-label: "Scan " + p.title + ", " + p.detail;
+                                accessible-enabled: p.kind == 1;
+                                accessible-action-default => { root.place-chosen(i); }
+                                dt := TouchArea {
+                                    enabled: p.kind == 1;
+                                    mouse-cursor: pointer;
+                                    clicked => { root.place-chosen(i); }
+                                }
+                                VerticalLayout {
+                                    padding: 24px;
+                                    spacing: 8px;
+                                    alignment: start;
+                                    Text { text: p.title; font-size: 40px; font-weight: 800; color: Theme.text; overflow: elide; }
+                                    Text { text: p.detail; font-size: Theme.font-title; color: Theme.text-soft; wrap: word-wrap; }
+                                    Text { text: "Click to scan"; color: Theme.text; font-weight: 600; }
+                                }
+                            }
+                        }
+                    }
+                }
+                Dock {
+                    x: 0px;
+                    y: parent.height - 88px;
+                    width: parent.width;
+                    scanning: root.scanning;
+                    has-tree: root.has-tree;
+                    tight: root.tight;
+                    status: root.status;
+                    lens: root.lens;
+                    lens-kind: root.lens-kind;
+                    kinds: root.kinds;
+                    pick: root.pick;
+                    tag: root.selection-tag;
+                    tag-kind: root.selection-tag-kind;
+                    what: root.selection-what;
+                    breaks: root.selection-breaks;
+                    fix-text: root.selection-fix-text;
+                    can-uninstall: root.selection-can-uninstall;
+                    scan-all => { root.place-chosen(0); }
+                    lens-chosen(i) => { root.lens-chosen(i); root.keys-to-tree(); }
+                    open-kinds => { kinds-popup.show(); }
+                    open-page(i) => { root.page = i; }
+                    act(what, x, y) => { root.pick-act(what, x / 1px, y / 1px); }
+                    uninstall => { root.selection-uninstall(); }
+                    fix => { root.selection-fix(); }
+                    recycle => { root.selection-recycle(); }
                 }
             }
             analyze := Rectangle {
@@ -1642,6 +1871,7 @@ export component AppWindow inherits Window {
                                     property <length> sel-y: max(0, root.selected-row) * Metrics.row-height;
                                     animate sel-y { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
                                     tree-keys := ListKeys {
+                                        enabled: !root.new-ui;
                                         list: 0;
                                         view-height: tree-list.visible-height;
                                         row-height: Metrics.row-height;
@@ -1665,6 +1895,7 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     ListScroll {
+                                        on: !root.new-ui;
                                         list: 0;
                                         row-height: Metrics.row-height;
                                         rows-y: tree-list.absolute-position.y + tree-list.content-y;
@@ -1890,11 +2121,13 @@ export component AppWindow inherits Window {
                                 }
                             }
                             big-keys := ListKeys {
+                                enabled: !root.new-ui;
                                 list: 1;
                                 view-height: big-list.visible-height;
                                 row-height: Metrics.file-row-height;
                             }
                             ListScroll {
+                                on: !root.new-ui;
                                 list: 1;
                                 row-height: Metrics.file-row-height;
                                 rows-y: big-list.absolute-position.y + big-list.content-y;
@@ -2157,6 +2390,7 @@ export component AppWindow inherits Window {
             text: root.status;
             drive: root.page == 0 ? root.volume-text : "";
             busy: root.scanning;
+            show-total: root.page != 0;
             open-activity => { activity-popup.show(); }
         }
     }
