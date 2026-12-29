@@ -202,6 +202,8 @@ type RunFiles = FilterModel<Rc<VecModel<RunFile>>, Box<dyn Fn(&RunFile) -> bool>
 struct Run {
     /// Tells this run's events from a later run's.
     serial: u64,
+    /// The changes it made.
+    swaps: Vec<lostbyte_shrink::journal::SwapId>,
     handle: QueueHandle,
     /// The plan's jobs; queue job id = index.
     jobs: Vec<plan::Job>,
@@ -1502,6 +1504,7 @@ fn run_ended(ui: &AppWindow) {
     let leaving = crate::updater::on_shrink_run_finished(ui, with_ctl(|c| c.waits()));
     // The originals went to the Recycle Bin.
     crate::temp_files_view::measure_bin();
+    crate::after_delete::swapped(with_ctl(|c| c.run.as_mut().map(|r| std::mem::take(&mut r.swaps))).unwrap_or_default());
     if with_ctl(|c| c.quit_after_run) {
         let _ = slint::quit_event_loop();
         return;
@@ -1611,6 +1614,7 @@ fn launch(
     let snapshot = handle.snapshot();
     let mut run = Run {
         serial,
+        swaps: Vec::new(),
         views: vec![JobView::Pending; jobs.len()],
         rows: Rc::new(VecModel::default()),
         shown: Rc::new(FilterModel::new(Rc::new(VecModel::default()), Box::new(|_: &RunFile| true))),
@@ -1954,7 +1958,8 @@ impl Run {
         }
         let job = &self.jobs[id];
         *view = match state {
-            JobState::Done { saved, note, .. } => {
+            JobState::Done { saved, note, swap } => {
+                self.swaps.extend(swap);
                 self.shrunk += 1;
                 self.freed += saved;
                 plans.iter_mut().for_each(|p| plan::remove_path(p, &job.path));

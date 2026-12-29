@@ -136,13 +136,13 @@ fn load_saved(path: &std::path::Path) -> Option<(lostbyte_core::scan::ScanResult
     Some((lostbyte_core::scan::ScanResult { tree, method, skipped }, saved_at, missing))
 }
 
-/// Takes what LostByte deleted since `tree` was saved out of it. A scan that ran while
+/// Brings what LostByte deleted, shrunk or put back since `tree` was saved up to date in it. A scan that ran while
 /// something was deleted may still list it, so this looks back an hour before the save.
 fn leave_out_deleted(tree: &mut Tree, saved_at: i64, cache_dir: &std::path::Path) {
     let noted = deleted::noted_since(cache_dir, saved_at - 3600);
-    let gone = if noted.is_empty() { Default::default() } else { deleted::missing(tree, &noted) };
-    if !gone.is_empty() {
-        *tree = tree.without(&gone).0;
+    let changes = if noted.is_empty() { Default::default() } else { deleted::changes(tree, &noted) };
+    if !changes.is_empty() {
+        *tree = tree.with(&changes).0;
     }
 }
 

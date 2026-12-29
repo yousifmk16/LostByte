@@ -8,7 +8,7 @@
 //!   4-slot thread-local LRU cache (~128 KiB/thread) for fast sequential reads.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::{Deref, Range};
 use std::path::PathBuf;
@@ -353,6 +353,22 @@ impl NameArena {
             }
         }
         out
+    }
+}
+
+/// What is different on disk since a tree was made; see [`Tree::with`].
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub gone: HashSet<NodeId>,
+    /// Files with another size now, and when they were changed.
+    pub resized: HashMap<NodeId, (u64, i64)>,
+    /// New files; `parent` is the node of the folder they are in.
+    pub added: Vec<RawEntry>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.resized.is_empty() && self.added.is_empty()
     }
 }
 
@@ -731,10 +747,12 @@ impl Tree {
         (Tree { nodes, dirs, big_sizes, names, root: 0, orphans, virtual_root: false }, bfs)
     }
 
-    /// This tree without the nodes in `gone` and what is in them, the sizes above them brought
-    /// up to date. Also tells where the nodes went: `map[old_id]` is the new id, [`NO_PARENT`]
-    /// for one that is not there any more. The root always stays.
-    pub fn without(&self, gone: &HashSet<NodeId>) -> (Tree, Vec<NodeId>) {
+    /// This tree with `changes` made: what is gone and what was in it left out, new sizes and
+    /// files put in, the sizes above them brought up to date. Also tells where the nodes went:
+    /// `map[old_id]` is the new id, [`NO_PARENT`] for one that is not there any more. The root
+    /// always stays.
+    pub fn with(&self, changes: &Changes) -> (Tree, Vec<NodeId>) {
+        let Changes { gone, resized, added } = changes;
         let n = self.nodes.len();
         let mut map = vec![NO_PARENT; n];
         let mut flat = FlatEntries::default();
@@ -753,19 +771,28 @@ impl Tree {
             let (s, e) = self.name_bounds(id);
             flat.name_offs.push(flat.names.len() as u32);
             flat.names.extend_from_slice(&raw[s..e]);
+            let (size, modified) = resized.get(&id).copied().unwrap_or((node.size, node.modified));
             flat.parents.push(parent);
-            flat.sizes.push(if node.is_dir { 0 } else { node.size });
-            flat.modified.push(node.modified);
+            flat.sizes.push(if node.is_dir { 0 } else { size });
+            flat.modified.push(modified);
             flat.flags.push(u8::from(node.is_dir) | (u8::from(node.hidden) << 1));
         }
         flat.name_offs.push(flat.names.len() as u32);
         drop(raw);
+        for e in added {
+            let parent = map.get(e.parent as usize).copied().unwrap_or(NO_PARENT);
+            if parent != NO_PARENT {
+                flat.push(&e.name, parent, e.size, e.modified, e.is_dir, e.hidden);
+            }
+        }
         let (mut tree, order) = Self::build_flat_in_order(flat, 0);
         tree.virtual_root = self.virtual_root;
         tree.orphans = self.orphans;
         map.fill(NO_PARENT);
         for (new, &entry) in order.iter().enumerate() {
-            map[kept[entry as usize] as usize] = new as NodeId;
+            if let Some(&old) = kept.get(entry as usize) {
+                map[old as usize] = new as NodeId;
+            }
         }
         (tree, map)
     }
