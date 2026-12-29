@@ -148,7 +148,6 @@ impl Options {
     }
 
     pub fn to_text(&self) -> String {
-        let list = |v: &[PathBuf]| v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("|");
         format!(
             "schema={}\njpeg={}\npng={}\nmin_saving={}\nmin_saving_pct={}\ntight_disk={}\nexclude={}\nvmaf={}\nvideo_mode={}\nvideo_smaller={}\nlower_fps={}\nexpert_crf={}\nexpert_speed={}\nexpert_audio={}\n",
             OPTIONS_SCHEMA,
@@ -157,7 +156,7 @@ impl Options {
             self.min_saving,
             self.min_saving_pct(),
             u8::from(self.tight_disk),
-            list(&self.exclude),
+            folders_text(&self.exclude),
             self.vmaf,
             self.video_mode,
             u8::from(self.video_smaller),
@@ -221,7 +220,12 @@ impl Options {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, self.to_text().as_bytes())?;
+        // On the drive before it takes the old one's place: after a power cut an empty file
+        // would mean that no folder is left out.
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)
     }
 }
@@ -290,21 +294,44 @@ fn norm_components(p: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Folders typed by the user, separated by `;`, `|` or new lines. Only absolute paths are
-/// kept, without duplicates.
+/// Folders typed by the user or saved by [`folders_text`], separated by `;`, `|` or new lines.
+/// Only absolute paths are kept, without duplicates.
+///
+/// Names can hold a `;`. In quotes, `"C:\Photos; 2024"` is that one folder. Without them, as in
+/// lists of older versions, it can also mean `C:\Photos`, so both are kept: a list that can be
+/// read in two ways protects more, not less.
 pub fn parse_folders(text: &str) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
-    for part in text.split([';', '|', '\n', '\r']) {
-        let p = PathBuf::from(part.trim().trim_matches('"'));
+    let mut add = |part: &str| {
+        let p = PathBuf::from(part.trim());
         if p.is_absolute() && !out.contains(&p) {
             out.push(p);
+        }
+    };
+    for line in text.split(['|', '\n', '\r']) {
+        // Every second piece is in quotes; one that is never closed is not.
+        let pieces: Vec<&str> = line.split('"').collect();
+        for (i, piece) in pieces.iter().enumerate() {
+            let places = lostbyte_core::scan::place_texts(piece);
+            // `"C:\A; D:\B"` is two folders: no name can hold the second.
+            if i % 2 == 1 && i + 1 < pieces.len() && !places.iter().skip(1).any(|p| Path::new(p).is_absolute()) {
+                add(piece);
+                continue;
+            }
+            places.into_iter().for_each(&mut add);
+            piece.split(';').for_each(&mut add);
         }
     }
     out
 }
 
+/// `v` as one line that [`parse_folders`] reads back as the same folders.
 pub fn folders_text(v: &[PathBuf]) -> String {
-    v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("; ")
+    let one = |p: &PathBuf| {
+        let p = p.display().to_string();
+        if p.contains(';') { format!("\"{p}\"") } else { p }
+    };
+    v.iter().map(one).collect::<Vec<_>>().join("; ")
 }
 
 pub fn options_path() -> PathBuf {
@@ -393,10 +420,82 @@ mod tests {
         assert!(j.target_quality < j.max_skip_quality && j.allow_lossy);
     }
 
+    /// The absolute folders with these names, as one text and as paths.
+    fn listed(text: &str, names: &[&str]) -> (String, Vec<PathBuf>) {
+        let root = abs("").display().to_string();
+        (text.replace('@', &root), names.iter().map(|n| abs(n)).collect())
+    }
+
+    fn check(text: &str, names: &[&str]) {
+        let (text, want) = listed(text, names);
+        assert_eq!(parse_folders(&text), want, "{text}");
+        // Saved and read again, as often as you like.
+        assert_eq!(parse_folders(&folders_text(&want)), want, "{text} saved");
+    }
+
+    #[test]
+    fn left_out_folders_in_quotes_are_one_each() {
+        check("\"@A\"; \"@B\"", &["A", "B"]);
+        check("\"@A\";\"@B; 2024\" ;@C", &["A", "B; 2024", "C"]);
+        check("\"@A; @B\"", &["A", "B"]);
+        check("@A; \"@B", &["A", "B"]);
+        check("\"@A; B", &["A; B", "A"]);
+    }
+
+    #[test]
+    fn left_out_folders_can_be_separated_in_every_way() {
+        check("@A|@B\r\n@C ; @D|\"@E; 1\"\n@F", &["A", "B", "C", "D", "E; 1", "F"]);
+        check("@A; 1|@B", &["A; 1", "A", "B"]);
+    }
+
+    #[test]
+    fn a_list_of_an_older_version_still_leaves_out_all_it_did() {
+        let old = |text: &str| -> Vec<PathBuf> {
+            let parts = text.split([';', '|', '\n', '\r']).map(|p| PathBuf::from(p.trim().trim_matches('"')));
+            parts.filter(|p| p.is_absolute()).collect()
+        };
+        // Also when a folder with the whole name is there.
+        let tmp = tempfile::tempdir().unwrap();
+        let whole = tmp.path().join("Photos; old stuff");
+        std::fs::create_dir(&whole).unwrap();
+        // As an older version wrote it.
+        let o = Options::from_text(&format!("exclude={}\n", whole.display()));
+        assert!(o.is_excluded(&whole.join("f.png")));
+        assert!(o.is_excluded(&tmp.path().join("Photos").join("f.png")));
+        // Every list of up to five of these pieces.
+        let pieces = ["@A", "@B b", "c", ";", "; ", "|"];
+        let mut texts = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..5 {
+            let end = texts.len();
+            for t in from..end {
+                texts.extend(pieces.map(|p| format!("{}{p}", texts[t])));
+            }
+            from = end;
+        }
+        for text in texts {
+            let (text, _) = listed(&text, &[]);
+            let now = parse_folders(&text);
+            assert!(old(&text).iter().all(|p| now.contains(p)), "{text}: {now:?}");
+            assert_eq!(parse_folders(&folders_text(&now)), now, "{text} saved");
+        }
+    }
+
+    #[test]
+    fn left_out_folders_are_the_same_after_saving() {
+        for names in [&["Photos; 2024", "c"][..], &["a;"], &["a;b;c", "a", ";x"], &["1; all drives", "x y"]] {
+            let o = Options { exclude: names.iter().map(|n| abs(n)).collect(), ..Options::default() };
+            assert_eq!(parse_folders(&folders_text(&o.exclude)), o.exclude);
+            assert_eq!(Options::from_text(&o.to_text()).exclude, o.exclude);
+        }
+    }
+
     #[test]
     fn folder_lists_keep_absolute_paths_only() {
         let text = format!("{} ; relative\\x;\"{}\" ;;{}", abs("A").display(), abs("B").display(), abs("A").display());
-        assert_eq!(parse_folders(&text), vec![abs("A"), abs("B")]);
+        // "A ; relative\\x" could be one name.
+        let first = PathBuf::from(format!("{} ; relative\\x", abs("A").display()));
+        assert_eq!(parse_folders(&text), vec![first, abs("A"), abs("B")]);
         let o = Options { exclude: vec![abs("Skip")], ..Options::default() };
         assert!(o.is_excluded(&abs("Skip").join("f.png")));
         assert!(!o.is_excluded(&abs("Skipped").join("f.png")));
