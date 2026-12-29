@@ -164,13 +164,22 @@ fn shader_cache_dir(place: Place) -> Option<PathBuf> {
 }
 
 /// Whether the folder that `TEMP` names is one for temporary files. The setting can be anything,
-/// and a wrong one (`C:\Users\Ann`, `C:\Windows\System32`) must not get that folder emptied.
+/// and a wrong one (`C:\Users\Ann`, `C:\Windows\System32`) must not get that folder emptied. So
+/// its own name has to say it, or it is a session's number inside such a folder (`Temp\2`), and
+/// nobody's profile counts, whatever their name.
 fn is_for_temp(p: &Path) -> bool {
-    let named = |c: Component| {
-        let name = c.as_os_str().to_string_lossy().to_lowercase();
-        name.split(|c: char| !c.is_alphanumeric()).any(|word| matches!(word, "temp" | "tmp" | "temporary"))
-    };
-    p.components().any(named) && lostbyte_core::classify::path_label_here(p) != lostbyte_core::classify::Label::Windows
+    const NAMES: [&str; 5] = ["temp", "tmp", "temporary", "temp files", "temporary files"];
+    let (Some(name), Some(folder)) = (p.file_name(), p.parent()) else { return false };
+    let name = name.to_string_lossy().to_lowercase();
+    if name.bytes().all(|c| c.is_ascii_digit()) {
+        return is_for_temp(folder);
+    }
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    let users = std::env::var_os("USERPROFILE").map(PathBuf::from).and_then(|u| u.parent().map(Path::to_path_buf));
+    let profile = folder.file_name().is_some_and(|n| n.eq_ignore_ascii_case("users")) || users.is_some_and(|u| same(&u, folder));
+    NAMES.contains(&name.as_str())
+        && !profile
+        && lostbyte_core::classify::path_label_here(p) != lostbyte_core::classify::Label::Windows
 }
 
 /// Refuses drive roots and very short paths, so a strange `TEMP=C:\` can never empty a drive.
@@ -637,16 +646,34 @@ mod tests {
     fn a_wrong_temp_setting_empties_nothing() {
         let win = windows_dir().unwrap();
         let system = win.ancestors().last().unwrap().to_path_buf();
-        for bad in ["Users\\Ann", "Users\\Ann\\Documents", "Program Files\\Game", "Games\\Template", "Work\\Attempt 2"] {
+        for bad in [
+            "Users\\Ann",
+            "Users\\Ann\\Documents",
+            "Program Files\\Game",
+            "Games\\Template",
+            "Work\\Attempt 2",
+            // Only a folder above is named so.
+            "Users\\Temp\\Documents",
+            "Temp Projects\\work",
+            "Ann\\Temp\\work",
+            "Work\\Temp Projects",
+            // Somebody called Temp.
+            "Users\\Temp",
+            "Users\\tmp\\2",
+            "Work\\2",
+        ] {
             assert!(!is_for_temp(&system.join(bad)), "{bad}");
         }
         for bad in ["System32", "SysWOW64\\drivers", "WinSxS\\Temp"] {
             assert!(!is_for_temp(&win.join(bad)), "{bad}");
         }
-        for good in ["Users\\Ann\\AppData\\Local\\Temp", "Users\\ANN~1\\AppData\\Local\\Temp\\2", "Cache\\my-tmp", "Ann\\TEMP"] {
+        for good in ["Users\\Ann\\AppData\\Local\\Temp", "Users\\ANN~1\\AppData\\Local\\Temp\\2", "Users\\Temp\\AppData\\Local\\Temp", "Cache\\tmp", "Ann\\TEMP", "Ann\\Temporary files"] {
             assert!(is_for_temp(&system.join(good)), "{good}");
         }
         assert!(is_for_temp(&win.join("Temp")));
+        // Wherever this PC keeps its profiles.
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert!(!is_for_temp(&profile) && !is_for_temp(&profile.with_file_name("Temp")));
     }
 
     /// Folders of random shape, with links that lead out of them at every depth: a clean takes
