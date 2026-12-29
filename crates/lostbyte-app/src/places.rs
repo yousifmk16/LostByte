@@ -77,6 +77,15 @@ pub fn expand(text: &str, drives: impl FnOnce() -> Vec<PathBuf>) -> String {
     out.join("; ")
 }
 
+/// Several places for the title: "C: and D:". Empty for a single one.
+pub fn in_words(text: &str) -> String {
+    let all: Vec<&str> = text.split(';').map(|p| p.trim().trim_end_matches(['\\', '/'])).filter(|p| !p.is_empty()).collect();
+    match all.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => String::new(),
+    }
+}
+
 fn same_place(a: &str, b: &str) -> bool {
     let norm = |s: &str| s.trim_end_matches(['\\', '/']).to_lowercase();
     norm(a) == norm(b)
@@ -202,6 +211,13 @@ mod tests {
             vol("C:\\", "Windows", DriveKind::Fixed, 1 << 40),
             vol("G:\\", "USB", DriveKind::Removable, 1 << 34),
         ]
+    }
+
+    #[test]
+    fn several_places_read_as_words() {
+        assert_eq!(in_words(r"C:\; D:\"), "C: and D:");
+        assert_eq!(in_words(r"C:\; D:\Films; E:\"), r"C:, D:\Films and E:");
+        assert_eq!((in_words(r"C:\"), in_words("")), (String::new(), String::new()));
     }
 
     #[test]

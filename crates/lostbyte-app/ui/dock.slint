@@ -259,7 +259,7 @@ export component Dock inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
-                width: min(root.tight ? 460px : 620px, root.width - (root.tight ? 560px : 720px));
+                width: min(root.tight ? 540px : 620px, root.width - (root.tight ? 460px : 720px));
                 HorizontalLayout {
                     spacing: 8px;
                     Tile { title: "Shrink media"; part: GainState.shrink; shown: GainState.shown[0]; on: root.lens == 1; clicked => { root.lens-chosen(1); } }
@@ -290,7 +290,7 @@ export component Dock inherits Rectangle {
             if root.lens > 0: DockButton {
                 text: root.lens == 1 ? "Shrink…" : root.lens == 4 ? "Empty Recycle Bin…" : "Review and clean";
                 primary: true;
-                enabled: root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
+                enabled: root.lens == 1 ? GainState.shrink.any : root.lens != 4 || (GainState.bin.any && !TempFilesState.busy);
                 clicked => {
                     if (root.lens == 4) { TempFilesState.bin-empty(); } else if (root.lens == 1) { ShrinkState.open-ask(); } else { root.review(); }
                 }

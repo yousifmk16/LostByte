@@ -1,5 +1,5 @@
-// History page: every change LostByte made (newest first), with Undo per change and "Confirm all"
-// for lossy originals still in the Recycle Bin. Rust side: src/history_view.rs.
+// History page: every change LostByte made (newest first), with Undo per change, and a button
+// to delete originals that are still in the Recycle Bin. Rust side: src/history_view.rs.
 // Talks to Rust only through the HistoryState global.
 
 import { ListView, ComboBox, LineEdit } from "std-widgets.slint";
@@ -20,7 +20,7 @@ export struct HistoryRow {
     // "−2.9 MB"; empty when nothing was saved
     saved: string,
     date: string,
-    // Short tag ("Shrunk", "Awaiting confirm"...) and where the original is.
+    // Short tag ("Shrunk", "Lost some quality"...) and where the original is.
     state: string,
     state-detail: string,
     // 0 = ok, 1 = waiting for the user, 2 = settled (muted), 3 = failed
@@ -57,7 +57,7 @@ export global HistoryState {
     // Lossy changes whose original waits in the Recycle Bin.
     in property <int> pending-count;
     in property <string> pending-text;
-    in property <string> confirm-text: "Confirm all";
+    in property <string> confirm-text: "Delete originals";
     // An undo or confirm is running.
     in property <bool> busy;
 
@@ -208,6 +208,13 @@ component ChangeRow inherits Rectangle {
 }
 
 component PendingCard inherits Card {
+    // The button was pressed: ask first, because this cannot be taken back.
+    property <bool> asking;
+    // As wide as the button that asks.
+    property <length> asked-width;
+    // The question names a number of files: with another number it has to be asked again.
+    property <string> about: HistoryState.pending-text;
+    changed about => { root.asking = false; }
     property <float> here: 0;
     vertical-stretch: 0;
     clip: true;
@@ -237,20 +244,40 @@ component PendingCard inherits Card {
                 wrap: word-wrap;
             }
             Text {
-                text: "Confirming deletes those originals for good (empties them from the Recycle Bin) and frees their space. The smaller files stay; those changes can no longer be undone.";
-                color: Theme.text-muted;
+                text: root.asking ? "This cannot be taken back. The smaller files stay, but these changes can no longer be undone."
+                    : "Happy with the smaller files? Delete these originals for good to get their space back.";
+                color: root.asking ? Theme.warn : Theme.text-muted;
                 font-size: Theme.font-small + 1px;
                 wrap: word-wrap;
             }
         }
-        VerticalLayout {
+        if root.asking: VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 10px;
+                ThemedButton {
+                    text: "Delete for good";
+                    danger: true;
+                    enabled: !HistoryState.busy;
+                    clicked => { root.asking = false; HistoryState.confirm-all(); }
+                }
+                // All of the place of the first button, so a double click deletes nothing.
+                ThemedButton {
+                    width: max(self.min-width, root.asked-width);
+                    text: "Keep them";
+                    init => { self.focus(); }
+                    clicked => { root.asking = false; }
+                }
+            }
+        }
+        if !root.asking: VerticalLayout {
             alignment: center;
             ThemedButton {
-                primary: true;
-                text: HistoryState.confirm-text;
+                width: self.min-width;
+                text: HistoryState.confirm-text + "…";
                 enabled: !HistoryState.busy;
-                accessible-name: "Confirm all " + HistoryState.pending-count + " changes and empty their originals from the Recycle Bin";
-                clicked => { HistoryState.confirm-all(); }
+                accessible-name: "Delete " + HistoryState.pending-count + " originals from the Recycle Bin for good";
+                clicked => { root.asked-width = self.width; root.asking = true; }
             }
         }
     }

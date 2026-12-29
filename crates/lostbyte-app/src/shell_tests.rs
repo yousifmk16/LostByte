@@ -6,7 +6,7 @@ use slint::{ComponentHandle, LogicalPosition};
 use crate::list_scroll_tests::Page;
 use crate::temp_files_view;
 use crate::recycle_bin::Bin;
-use crate::{AppWindow, GainState, ShrinkState, TempFilesState};
+use crate::{AppWindow, GainState, HistoryState, ShrinkState, TempFilesState};
 
 fn open() -> Page {
     let page = Page::empty();
@@ -83,6 +83,44 @@ fn enter_never_deletes_for_good() {
     assert!(ask.get_confirm_open() && ask.get_confirm_final());
     key(&page, Key::Return);
     assert!(!ask.get_confirm_open(), "Cancel has the keyboard");
+}
+
+#[test]
+fn deleting_originals_in_history_always_asks() {
+    let page = open();
+    let state = page.ui.global::<HistoryState>();
+    let deleted = std::rc::Rc::new(std::cell::Cell::new(0));
+    let d = deleted.clone();
+    state.on_confirm_all(move || d.set(d.get() + 1));
+    state.set_loaded(true);
+    state.set_pending_count(2);
+    state.set_pending_text("2 files".into());
+    page.ui.set_page(3);
+    page.wait(1000);
+    // The middle and the left end of the button that asks, and "Delete for good" left of it.
+    let (button, left_end, delete) = ((1087.0, 190.0), (1011.0, 190.0), (930.0, 190.0));
+    // A second click, as in a double click, and Enter both land on "Keep them".
+    for at in [button, left_end] {
+        click(&page, at.0, at.1);
+        click(&page, at.0, at.1);
+        assert_eq!(deleted.get(), 0);
+    }
+    click(&page, button.0, button.1);
+    key(&page, Key::Return);
+    assert_eq!(deleted.get(), 0);
+    // With other files the question has to be asked again: this opens it, and answers nothing.
+    click(&page, button.0, button.1);
+    state.set_pending_text("3 files".into());
+    page.wait(300);
+    click(&page, delete.0, delete.1);
+    assert_eq!(deleted.get(), 0);
+    // Every time, also after a yes.
+    for n in 1..=2 {
+        click(&page, button.0, button.1);
+        assert_eq!(deleted.get(), n - 1);
+        click(&page, delete.0, delete.1);
+        assert_eq!(deleted.get(), n);
+    }
 }
 
 #[test]

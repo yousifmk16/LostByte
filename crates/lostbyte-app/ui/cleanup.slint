@@ -269,6 +269,8 @@ component RowView inherits Rectangle {
     in property <bool> path-first;
     // Beside the name.
     in property <string> aside;
+    // When it last changed says something about it.
+    in property <bool> dated: true;
     in property <bool> wide;
     in property <bool> at;
     in property <bool> preview: root.files;
@@ -353,7 +355,7 @@ component RowView inherits Rectangle {
                 clicked => { TempFilesState.temp-restart-admin(); }
             }
         }
-        if root.wide && !root.item.needs-admin: HeadText { width: Cols.changed; text: root.item.changed; color: Theme.text-soft; overflow: elide; }
+        if root.wide && !root.item.needs-admin: HeadText { width: Cols.changed; text: root.dated ? root.item.changed : ""; color: Theme.text-soft; overflow: elide; }
         if !root.item.needs-admin: HeadText { width: Cols.now; text: root.item.now; font-size: root.files ? Theme.font-body : Theme.font-small; color: root.files ? Theme.text : Theme.text-soft; }
         if root.files: HeadText { width: Cols.after; text: root.item.after; font-size: Theme.font-body; color: Theme.text; }
         VerticalLayout {
@@ -464,6 +466,20 @@ component Sheet inherits Rectangle {
     property <int> at: 0;
     property <bool> wide: root.width >= 760px;
     property <bool> has-part: root.slab == 0 ? GainState.shrink.any : root.slab == 1 ? GainState.builds.any : root.slab == 2 ? GainState.temp.any : root.slab == 3 && GainState.bin.any;
+    property <string> why: root.slab >= 4 ? "Why these:" : "What happens:";
+    property <string> what: root.slab == 0 ? "Files get smaller. Name and folder stay the same."
+        : root.slab == 1 ? "Ticked folders are deleted for good, not moved to the Recycle Bin."
+        : root.slab == 2 ? "The files inside are deleted for good. The folders stay."
+        : root.slab == 3 ? "Everything in the bin of every drive is deleted for good."
+        : root.slab == 4 ? "Nothing in them changed for six months or more. You may still have played them."
+        : "Files over 1 GB outside Windows and your programs.";
+    property <string> know: root.slab == 0 && ShrinkState.deletes ? "Tight-disk mode is on: originals of files that lose no quality are deleted for good. The others go to the Recycle Bin."
+        : root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
+        : root.slab == 1 ? "Files of your own inside them go too. Close editors and running builds of the project first."
+        : root.slab == 2 ? "Files in use are skipped. The temp folders keep what changed in the last 24 hours."
+        : root.slab == 3 ? "Undo for files you shrank stops working when their originals are gone."
+        : root.slab == 4 ? "Uninstall them, do not delete them. Saved games may be kept elsewhere."
+        : "Only you know if you still need them. Nothing is ticked for you.";
     changed slab => {
         root.at = 0;
         rows.content-y = 0px;
@@ -505,29 +521,16 @@ component Sheet inherits Rectangle {
                 color: Theme.text;
                 accessible-role: AccessibleRole.text;
             }
-            HorizontalLayout {
+            if root.wide: HorizontalLayout {
                 spacing: 28px;
-                Fact {
-                    horizontal-stretch: 1;
-                    head: root.slab >= 4 ? "Why these:" : "What happens:";
-                    text: root.slab == 0 ? "Files get smaller. Name and folder stay the same."
-                        : root.slab == 1 ? "Ticked folders are deleted for good, not moved to the Recycle Bin."
-                        : root.slab == 2 ? "The files inside are deleted for good. The folders stay."
-                        : root.slab == 3 ? "Everything in the bin of every drive is deleted for good."
-                        : root.slab == 4 ? "Nothing in them changed for six months or more. You may still have played them."
-                        : "Files over 1 GB outside Windows and your programs.";
-                }
-                Fact {
-                    horizontal-stretch: 1;
-                    head: "Good to know:";
-                    text: root.slab == 0 && ShrinkState.deletes ? "Tight-disk mode is on: originals of files that lose no quality are deleted for good. The others go to the Recycle Bin."
-                        : root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
-                        : root.slab == 1 ? "Files of your own inside them go too. Close editors and running builds of the project first."
-                        : root.slab == 2 ? "Files in use are skipped. The temp folders keep what changed in the last 24 hours."
-                        : root.slab == 3 ? "Undo for files you shrank stops working when their originals are gone."
-                        : root.slab == 4 ? "Uninstall them, do not delete them. Saved games may be kept elsewhere."
-                        : "Only you know if you still need them. Nothing is ticked for you.";
-                }
+                Fact { horizontal-stretch: 1; head: root.why; text: root.what; }
+                Fact { horizontal-stretch: 1; head: "Good to know:"; text: root.know; }
+            }
+            // One under the other in a small window.
+            if !root.wide: VerticalLayout {
+                spacing: 4px;
+                Fact { head: root.why; text: root.what; }
+                Fact { head: "Good to know:"; text: root.know; }
             }
             if root.slab == 0 && ShrinkState.show-strip && !ShrinkState.running: RunStrip { details => { root.open-page(1); } }
             if TempFilesState.notice != "": Banner {
@@ -609,6 +612,7 @@ component Sheet inherits Rectangle {
                     path-first: root.slab == 1;
                     aside: root.slab == 1 ? row.note : root.slab == 2 ? row.place : "";
                     game: root.slab == 4;
+                    dated: root.slab != 2;
                     preview: root.slab == 0 || root.slab == 5;
                     removed => { CleanState.removed(i); }
                     wide: root.wide;
@@ -795,7 +799,8 @@ export component CleanUp inherits Rectangle {
     callback scan();
     callback open-page(int);
     property <length> left: root.tight ? 320px : 392px;
-    property <bool> ribbon: root.has-tree && !root.scanning && CleanState.largest.length > 0;
+    property <bool> ribbon: root.has-tree && !root.scanning && CleanState.largest.length > 0 && root.height >= 620px;
+    // In a low window the list needs the room more.
     property <length> ribbon-room: root.ribbon ? 92px : 0px;
     property <int> choices: root.scanning ? 0 : (CleanState.games != "" ? 1 : 0) + (CleanState.old != "" ? 1 : 0);
     property <length> below: root.choices == 0 ? 0px : 26px + root.choices * 32px;

@@ -383,6 +383,7 @@ fn button(slab: i32, n: usize, gives: u64) -> String {
         BIN => "Empty Recycle Bin…".into(),
         GAMES => String::new(),
         _ if n == 0 => "Nothing ticked".into(),
+        TEMP | BUILDS if gives == 0 => "Nothing to clean".into(),
         SHRINK => format!("Shrink {}, get {size}…", things(n, "item", "items")),
         BUILDS => format!("Delete {}, get {size}…", things(n, "build folder", "build folders")),
         OLD => format!("Move {} to the Recycle Bin…", things(n, "file", "files")),
@@ -523,6 +524,7 @@ mod tests {
         assert_eq!(button(SHRINK, 1, 2048), "Shrink 1 item, get 2.0 KB…");
         assert_eq!(button(BUILDS, 2, 2048), "Delete 2 build folders, get 2.0 KB…");
         assert_eq!(button(TEMP, 0, 0), "Nothing ticked");
+        assert_eq!(button(TEMP, 1, 0), "Nothing to clean");
     }
 
     #[cfg(windows)]
