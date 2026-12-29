@@ -26,7 +26,7 @@ lto = "fat"
 codegen-units = 1
 debug = false
 strip = "symbols"
-panic = "abort"
+# Not `panic = "abort"`: libjpeg reports a damaged photo by unwinding (see lostbyte-shrink's lib.rs).
 
 [profile.release.package.lostbyte-core]
 opt-level = 3
