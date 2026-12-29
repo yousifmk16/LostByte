@@ -2,7 +2,7 @@
 //! Talks to ui/history.slint through the `HistoryState` global. Journal reads, undo and
 //! confirm run on short-lived threads (confirm searches the Recycle Bin, which can be slow);
 //! what to show is worked out in `history/model.rs`. The journal path and the recycler are the
-//! Shrink page's (`shrink_view::journal_path` / `recycler`), so both pages see one change log.
+//! shrink run's (`shrink_view::journal_path` / `recycler`), so both pages see one change log.
 
 #[path = "history/model.rs"]
 mod model;
@@ -14,19 +14,21 @@ mod list;
 pub(crate) use model::when_text;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lostbyte_core::format;
 use lostbyte_core::tree::Tree;
-use lostbyte_shrink::journal::{Entry, SwapId};
-use lostbyte_shrink::queue::{confirm_lossy, open_journal, recover_on_startup, run_log, run_log_path, undo, undo_batch};
+use lostbyte_shrink::journal::{Entry, SwapId, SwapState};
+use lostbyte_shrink::pipeline::Recycler;
+use lostbyte_shrink::queue::{ConfirmReport, confirm_all_where, open_journal, recover_on_startup, run_log, run_log_path, undo, undo_batch};
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 
 use self::model::Row;
 use crate::shrink_view::{journal_path, recycler};
-use crate::{AppWindow, HistoryRow, HistoryState, Prefs, RunLine};
+use crate::{AppWindow, HistoryRow, HistoryState, RunLine};
 
 #[derive(Default)]
 struct Ctl {
@@ -118,11 +120,7 @@ pub fn connect(ui: &AppWindow) {
         };
         // After recovery, so a run the app never ended is settled against a clean journal.
         // Never settle or touch saved-run.json while another instance holds run.lock.
-        let saved = if locked {
-            None
-        } else {
-            crate::shrink_view::check_saved_run()
-        };
+        let waiting = if locked { Default::default() } else { crate::shrink_view::check_waiting() };
         let loaded = load(&path);
         let _ = slint::invoke_from_event_loop(move || {
             with_ui(|ui| {
@@ -130,7 +128,7 @@ pub fn connect(ui: &AppWindow) {
                     ui.global::<HistoryState>().set_notice(n.into());
                 }
                 crate::shrink_view::set_external_locked(&ui, locked);
-                crate::shrink_view::show_saved(&ui, saved, true);
+                crate::shrink_view::show_waiting(&ui, waiting, true);
             });
             show(generation, loaded);
         });
@@ -140,7 +138,7 @@ pub fn connect(ui: &AppWindow) {
 /// A scan finished (or was cleared with `None`). History does not depend on the tree.
 pub fn on_tree(_ui: &AppWindow, _tree: Option<Arc<Tree>>) {}
 
-/// Re-reads the journal and redraws the page (the Shrink page calls this after a run).
+/// Re-reads the journal and redraws the page (called after every shrink run).
 pub fn refresh(_ui: &AppWindow) {
     let generation = next_generation();
     background("history-load", move || {
@@ -270,16 +268,15 @@ fn show(generation: u64, loaded: Loaded) {
         });
         s.set_pending_text(
             format!(
-                "{} lossy {} {} {} original in the Recycle Bin ({})",
+                "{} {} some quality and still {} in the Recycle Bin ({})",
                 format::count(n as u64),
-                if n == 1 { "change" } else { "changes" },
-                if n == 1 { "keeps" } else { "keep" },
-                if n == 1 { "its" } else { "their" },
+                if n == 1 { "file lost" } else { "files lost" },
+                if n == 1 { "has its original" } else { "have their originals" },
                 format::bytes(bytes)
             )
             .into(),
         );
-        s.set_confirm_text(format!("Confirm all ({})", format::count(n as u64)).into());
+        s.set_confirm_text(format!("Delete {} {}", format::count(n as u64), if n == 1 { "original" } else { "originals" }).into());
         if let Some(e) = loaded.error {
             s.set_message(e.into());
             s.set_message_bad(true);
@@ -310,10 +307,10 @@ fn show_rows() {
     });
 }
 
-/// Undo all asks for a second click unless "Confirm before deleting" is off.
+/// Undo all always asks for a second click.
 /// Returns the new armed state and whether to run now.
-fn undo_all_step(armed: bool, ask: bool) -> (bool, bool) {
-    if !ask || armed {
+fn undo_all_step(armed: bool) -> (bool, bool) {
+    if armed {
         (false, true)
     } else {
         (true, false)
@@ -321,10 +318,8 @@ fn undo_all_step(armed: bool, ask: bool) -> (bool, bool) {
 }
 
 fn undo_all() {
-    let mut ask = true;
-    with_ui(|ui| ask = ui.global::<Prefs>().get_confirm_before_delete());
     let (run, ids) = with_ctl(|c| {
-        let (armed, run) = undo_all_step(c.undo_all_armed, ask);
+        let (armed, run) = undo_all_step(c.undo_all_armed);
         c.undo_all_armed = armed;
         (run, c.undoable.clone())
     });
@@ -339,6 +334,7 @@ fn undo_all() {
             Ok(r) => r,
             Err(e) => return (format!("Could not undo: {e}"), true),
         };
+        put_back(ids);
         let done = results.iter().filter(|r| r.is_ok()).count() as u64;
         let errors: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
         let mut text = format!(
@@ -433,6 +429,11 @@ fn run_action(work: impl FnOnce() -> (String, bool) + Send + 'static) {
     }
 }
 
+/// Shows the sizes of what was undone. For the thread of an action.
+fn put_back(ids: Vec<SwapId>) {
+    let _ = slint::invoke_from_event_loop(move || crate::after_delete::swapped(ids));
+}
+
 /// Undo for several changes from the list's menu.
 fn undo_many(ids: Vec<SwapId>) {
     match ids.as_slice() {
@@ -445,6 +446,7 @@ fn undo_many(ids: Vec<SwapId>) {
                 Ok(r) => r,
                 Err(e) => return (format!("Could not undo: {e}"), true),
             };
+            put_back(ids.clone());
             let errors: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
             let done = ids.len() - errors.len();
             let mut text = format!("Put {} of {} originals back.", format::count(done as u64), format::count(ids.len() as u64));
@@ -466,51 +468,105 @@ fn undo_one(id: SwapId) {
         let name = entry
             .and_then(|e| e.original.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "the file".into());
-        match undo(&path, id, &*recycler()) {
+        let undone = undo(&path, id, &*recycler());
+        put_back(vec![id]);
+        match undone {
             Ok(()) => (format!("Put the original of {name} back."), false),
             Err(e) => (format!("Could not undo the change to {name}: {e}"), true),
         }
     });
 }
 
+/// Deletes the originals in `shown` for good, and none that came after the question was asked.
+/// Changes whose original is already gone are settled too.
+fn confirm_shown(journal: &Path, shown: &HashSet<SwapId>, recycler: &dyn Recycler) -> std::io::Result<ConfirmReport> {
+    confirm_all_where(journal, recycler, |e| e.lossy && (shown.contains(&e.id) || e.state == SwapState::OriginalDeleted))
+}
+
 fn confirm_pending() {
-    if with_ctl(|c| c.pending.is_empty()) {
+    let shown: HashSet<SwapId> = with_ctl(|c| c.pending.iter().map(|p| p.0).collect());
+    if shown.is_empty() {
         return;
     }
     run_action(move || {
         let path = journal_path();
         let recycler = recycler();
-        match confirm_lossy(&path, &*recycler) {
+        match confirm_shown(&path, &shown, &*recycler) {
             Ok(report) => {
                 let done = report.confirmed.len() as u64;
                 let mut text = format!(
-                    "Confirmed {} {}; {} of originals deleted for good.",
+                    "Deleted {} {} for good, {} freed.",
                     format::count(done),
-                    if done == 1 { "change" } else { "changes" },
+                    if done == 1 { "original" } else { "originals" },
                     format::bytes(report.bytes_freed)
                 );
                 if let Some((_, first)) = report.failed.first() {
                     text.push_str(&format!(
-                        " {} could not be confirmed: {first}",
+                        " {} could not be deleted: {first}",
                         format::count(report.failed.len() as u64)
                     ));
                 }
                 (text, !report.failed.is_empty())
             }
-            Err(e) => (format!("Could not confirm changes: {e}"), true),
+            Err(e) => (format!("Could not delete the originals: {e}"), true),
         }
     });
 }
 
 #[cfg(test)]
 mod tests {
-    use super::undo_all_step;
+    use super::{confirm_shown, undo_all_step};
+    use lostbyte_shrink::journal::{Journal, Record, SwapState};
+    use lostbyte_shrink::pipeline::{FolderRecycler, Recycler, backup_path_for};
+    use lostbyte_shrink::queue::open_journal;
 
     #[test]
-    fn undo_all_needs_a_second_click_only_when_asking() {
-        assert_eq!(undo_all_step(false, true), (true, false));
-        assert_eq!(undo_all_step(true, true), (false, true));
-        assert_eq!(undo_all_step(false, false), (false, true));
-        assert_eq!(undo_all_step(true, false), (false, true));
+    fn only_the_originals_in_the_question_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("journal.jsonl");
+        let bin = FolderRecycler::new(dir.path().join("bin")).unwrap();
+        // A shrunk photo with its original in the bin, as the pipeline leaves it.
+        let shrunk = |j: &Journal, name: &str, lossy: bool| {
+            let original = dir.path().join(name);
+            let id = j.next_id();
+            let backup = backup_path_for(&original, id);
+            std::fs::write(&original, b"small").unwrap();
+            std::fs::write(&backup, b"the original").unwrap();
+            bin.recycle(&backup).unwrap();
+            j.append(&Record::Planned {
+                id,
+                time: 1,
+                shrinker: "test".into(),
+                original: original.clone(),
+                candidate: lostbyte_shrink::temp_output_for(&original),
+                backup: backup.clone(),
+                target: None,
+                size_before: 12,
+                size_after: 5,
+                lossy,
+            })
+            .unwrap();
+            j.append(&Record::Swapped { id }).unwrap();
+            j.append(&Record::OriginalRecycled { id }).unwrap();
+            (id, bin.slot(&backup))
+        };
+        let j = open_journal(&log).unwrap();
+        let (a, b) = (shrunk(&j, "a.jpg", true), shrunk(&j, "b.jpg", true));
+        let shown = [a.0, b.0].into();
+        // These came after the question was asked, or were never part of it.
+        let (late, lossless) = (shrunk(&j, "late.jpg", true), shrunk(&j, "c.png", false));
+        let report = confirm_shown(&log, &shown, &bin).unwrap();
+        assert_eq!((report.confirmed, report.bytes_freed, report.failed), (vec![a.0, b.0], 24, vec![]));
+        assert!(!a.1.exists() && !b.1.exists());
+        for (id, original) in [late, lossless] {
+            assert_eq!(std::fs::read(original).unwrap(), b"the original");
+            assert_eq!(j.entry(id).unwrap().unwrap().state, SwapState::OriginalRecycled);
+        }
+    }
+
+    #[test]
+    fn undo_all_needs_a_second_click() {
+        assert_eq!(undo_all_step(false), (true, false));
+        assert_eq!(undo_all_step(true), (false, true));
     }
 }

@@ -9,9 +9,13 @@ use crate::cache::VolumeCache;
 use crate::tree::Tree;
 
 pub mod changes;
+#[cfg(windows)]
+pub mod journal;
+pub mod live;
 pub mod mft;
 pub mod ntfs;
 pub mod records;
+pub mod relist;
 #[cfg(windows)]
 pub mod usn;
 pub mod walk;
@@ -42,6 +46,8 @@ pub struct Progress {
     /// Set by the UI to ask the scan to stop early. The MFT scanner checks it between chunks,
     /// the folder walk before each folder; both then return an error.
     pub cancel: AtomicBool,
+    /// What a folder walk found so far.
+    pub live: live::Live,
 }
 
 #[derive(Debug)]
@@ -126,8 +132,8 @@ pub struct CachedScan {
 }
 
 /// Scans `path` using the cache in the default folder ([`crate::cache::default_dir`]):
-/// for an elevated NTFS drive root, the cached scan is updated from the USN journal when it
-/// can be (a second or less); otherwise a full [`scan`] runs. The result is saved for next time.
+/// for the root of an NTFS drive, the cached scan is updated from the USN journal when it can be
+/// (a second or less); otherwise a full [`scan`] runs. The result is saved for next time.
 ///
 /// To show the last result right away at startup, call [`crate::cache::load_result`] first.
 pub fn scan_with_cache(path: &Path, progress: &Progress) -> Result<CachedScan, ScanError> {
@@ -136,7 +142,39 @@ pub fn scan_with_cache(path: &Path, progress: &Progress) -> Result<CachedScan, S
 
 /// Splits a place list typed as `C:\; D:\; \\server\share` into its paths.
 pub fn split_places(text: &str) -> Vec<PathBuf> {
-    text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+    place_texts(text).into_iter().map(|p| PathBuf::from(&*whole_drive(p))).collect()
+}
+
+/// The places in `text`, as they are written there. Folders can have a `;` in their names, so it
+/// only separates when what follows starts a new place: `C:\Photos; 2024` is one folder.
+pub fn place_texts(text: &str) -> Vec<&str> {
+    let begins = |rest: &str| {
+        let rest = rest.trim_start();
+        let place = rest.split(';').next().unwrap_or_default().trim_end();
+        let b = place.as_bytes();
+        place.is_empty()
+            || place.eq_ignore_ascii_case("all drives")
+            || b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            || place.starts_with("\\\\")
+            || place.starts_with('/')
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in text.match_indices(';').filter(|&(at, _)| begins(&text[at + 1..])).chain([(text.len(), "")]) {
+        out.push(text[from..at].trim());
+        from = at + 1;
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+/// `D:` as `D:\`. To Windows the first is the folder last used on that drive.
+pub fn whole_drive(place: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && place.ends_with(':') && mft::drive_root_letter(Path::new(place)).is_some() {
+        format!("{place}\\").into()
+    } else {
+        place.into()
+    }
 }
 
 /// Scans every path in `paths` (each with [`scan_with_cache`]) and shows them as one tree
@@ -221,11 +259,18 @@ static CACHE_SAVES: (std::sync::Mutex<usize>, std::sync::Condvar) =
 
 /// Runs a cache save off the scan critical path. Call [`flush_cache_saves`] before reading back
 /// a cache written moments ago or when exiting the app.
-fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
+pub(crate) fn spawn_cache_save(job: impl FnOnce() + Send + 'static) {
     *CACHE_SAVES.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
     let res = std::thread::Builder::new().name("lostbyte-cache-save".into()).spawn(move || {
+        // Also when the save panics: the app waits for it when it closes.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                cache_save_done();
+            }
+        }
+        let _done = Done;
         job();
-        cache_save_done();
     });
     if res.is_err() {
         cache_save_done();
@@ -285,11 +330,22 @@ fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> R
         }
     };
 
+    // A folder has no used space to ask for: the last scan tells how much to expect.
+    if progress.live.wanted && progress.live.expected.load(Ordering::Relaxed) == 0 {
+        let last = cached.iter().flat_map(|c| c.table.iter()).fold(0u64, |s, (_, r)| s.saturating_add(r.size));
+        progress.live.expected.store(last, Ordering::Relaxed);
+    }
+
     #[cfg(windows)]
     if let (Some(letter), Some(mut cache)) = (mft::drive_root_letter(path), cached) {
-        match usn::rescan(letter, &mut cache, progress) {
+        let updated = match cache.header.method {
+            Method::Walk if !crate::elevation::is_elevated() => journal::rescan(letter, &mut cache, progress),
+            _ => usn::rescan(letter, &mut cache, progress),
+        };
+        match updated {
             Ok(usn::RescanOutcome::Updated(r)) => {
                 progress.found.store(r.result.tree.len() as u64, Ordering::Relaxed);
+                progress.live.done(path, r.result.tree.node(r.result.tree.root()).size);
                 let dir = cache_dir.to_path_buf();
                 spawn_cache_save(move || {
                     let _ = cache.save(&dir);
@@ -310,9 +366,8 @@ fn scan_with_cache_here(path: &Path, progress: &Progress, cache_dir: &Path) -> R
     Ok(CachedScan { timed, source: Source::FullScan, cache_note: join(notes) })
 }
 
-/// Like [`scan`], saving the cache to `cache_dir`: for an MFT scan with the record numbers
-/// and the journal position taken before the scan started, saved before `into_built()` moves
-/// record names into the tree (halving peak RAM).
+/// Like [`scan`], saving the cache to `cache_dir` in the background: for a whole NTFS drive with
+/// the record numbers and the journal position taken before the scan started.
 fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec<String>) -> Result<Timed, ScanError> {
     use std::sync::atomic::Ordering;
     let start = Instant::now();
@@ -340,9 +395,11 @@ fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec
                             skipped,
                         },
                         table,
+                        links: Vec::new(),
                     };
                     let built = cache.table.build();
                     let result = ScanResult { tree: built.tree, method: Method::Mft, skipped: built.skipped };
+                    progress.live.done(path, result.tree.node(result.tree.root()).size);
                     if !progress.cancel.load(Ordering::Relaxed) {
                         let dir = cache_dir.to_path_buf();
                         spawn_cache_save(move || {
@@ -360,12 +417,19 @@ fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec
     }
     let _ = &notes;
 
-    let result = walk::scan(path, progress)?;
+    // The journal can only bring the scan of a whole NTFS drive up to date.
+    #[cfg(windows)]
+    let volume = mft::drive_root_letter(path)
+        .filter(|_| walk::is_ntfs(path))
+        .and_then(|letter| Some((usn::volume_serial(letter)?, journal::current_position(letter).ok()?)));
+    #[cfg(not(windows))]
+    let volume = None;
+    let (result, walked) = walk::scan_records(path, progress)?;
     if !progress.cancel.load(Ordering::Relaxed) {
-        let cache = VolumeCache::from_scan(path, &result);
-        if let Err(e) = cache.save(cache_dir) {
-            notes.push(e.to_string());
-        }
+        let (path, dir) = (path.to_path_buf(), cache_dir.to_path_buf());
+        spawn_cache_save(move || {
+            let _ = VolumeCache::save_walk(&dir, &path, walked, volume);
+        });
     }
     Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note })
 }
@@ -395,7 +459,7 @@ mod cache_tests {
         assert_eq!(header.method, Method::Walk);
         assert_eq!(cached.tree.node(cached.tree.root()).size, 300);
 
-        // A walk has no journal: the next call scans again and sees the change.
+        // The walk of a folder has no journal: the next call scans again and sees the change.
         std::fs::write(scanned.join("two.bin"), [0u8; 50]).unwrap();
         let second = scan_with_cache_in(&scanned, &Progress::default(), &cache_dir).unwrap();
         let t = &second.timed.result.tree;
@@ -418,6 +482,26 @@ mod cache_tests {
 #[cfg(test)]
 mod many_tests {
     use super::*;
+
+    #[test]
+    fn a_semicolon_in_a_name_does_not_make_two_places() {
+        for one in [r"C:\Photos; 2024", r"C:\a;b", r"\\nas\share\x; y; z", r"D:\;x", "C:\\1;2:3"] {
+            assert_eq!(place_texts(one), [one]);
+        }
+        assert_eq!(place_texts(r"C:\a;b ; d:; \\nas\s;1;All Drives;"), [r"C:\a;b", "d:", r"\\nas\s;1", "All Drives"]);
+        assert_eq!(place_texts(" ; ;"), [""; 0]);
+        // Scanned as one, beside folders with the names of its halves.
+        let tmp = tempfile::tempdir().unwrap();
+        let (whole, half) = (tmp.path().join("Photos; 2024"), tmp.path().join("Photos"));
+        for (dir, size) in [(&whole, 100), (&half, 7)] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("x.bin"), vec![0u8; size]).unwrap();
+        }
+        let places = split_places(&whole.to_string_lossy());
+        assert_eq!(places, [whole]);
+        let tree = scan(&places[0], &Progress::default()).unwrap().result.tree;
+        assert_eq!((tree.node(tree.root()).size, tree.virtual_root), (100, false));
+    }
 
     #[test]
     fn several_places_in_one_tree() {

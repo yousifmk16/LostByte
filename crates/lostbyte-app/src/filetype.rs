@@ -5,7 +5,6 @@
 //! hue derived from their extension, and closed folders take the color of what
 //! fills them (see [`folder_kinds`]).
 
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use lostbyte_core::tree::{NodeId, Tree, extension_of};
 use rayon::prelude::*;
@@ -65,21 +64,49 @@ impl Bucket {
         }
     }
 
-    /// Base color as RGB.
+    /// Its color in the window as it is now, light or dark; see [`set_dark`].
     pub fn rgb(self) -> [u8; 3] {
-        match self {
-            Bucket::Video => [235, 87, 87],        // coral red
-            Bucket::Image => [46, 189, 133],       // emerald
-            Bucket::Audio => [176, 96, 232],       // violet
-            Bucket::Archive => [242, 169, 59],     // amber
-            Bucket::Document => [77, 144, 254],    // blue
-            Bucket::Code => [38, 198, 218],        // cyan
-            Bucket::Executable => [255, 120, 72],  // orange
-            Bucket::Data => [236, 99, 168],        // pink
-            Bucket::System => [156, 204, 101],     // lime
-            Bucket::Other => [120, 132, 158],      // slate (no-extension files)
-        }
+        self.rgb_in(DARK.get())
     }
+
+    /// Its color in dark or in light, the same in every palette. None of them is near the
+    /// yellow of space that can be freed.
+    pub fn rgb_in(self, dark: bool) -> [u8; 3] {
+        let [_, r, g, b] = (match (self, dark) {
+            (Bucket::Video, true) => 0xf79179u32,
+            (Bucket::Video, false) => 0x72c4b6,
+            (Bucket::Image, true) => 0x93d6a3,
+            (Bucket::Image, false) => 0xefa0aa,
+            (Bucket::Audio, true) => 0xf3acd2,
+            (Bucket::Audio, false) => 0x9fcd8a,
+            (Bucket::Archive, true) => 0xdfb48c,
+            (Bucket::Archive, false) => 0xc9a6d8,
+            (Bucket::Document, true) => 0xe6e4dc,
+            (Bucket::Document, false) => 0xdbb18d,
+            (Bucket::Code, true) => 0xbaaaf4,
+            (Bucket::Code, false) => 0xa3a8ea,
+            (Bucket::Executable, true) => 0x5fcac5,
+            (Bucket::Executable, false) => 0x82c6ea,
+            (Bucket::Data, true) => 0x8ec6ef,
+            (Bucket::Data, false) => 0x93b4dc,
+            (Bucket::System, true) => 0xa3b4bf,
+            (Bucket::System, false) => 0xabb5be,
+            (Bucket::Other, true) => 0x8fa9a5,
+            (Bucket::Other, false) => 0xcdd5db,
+        })
+        .to_be_bytes();
+        [r, g, b]
+    }
+}
+
+thread_local! {
+    static DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// The window turned dark or light: [`Bucket::rgb`] follows. For the window's thread, which
+/// draws everything. Tells whether it was different before.
+pub fn set_dark(dark: bool) -> bool {
+    DARK.replace(dark) != dark
 }
 
 /// Color of a folder whose contents could not be classified (empty or unreadable).
@@ -237,11 +264,6 @@ pub fn age_rgb(modified: i64, now: i64) -> [u8; 3] {
     AGE_STOPS[AGE_STOPS.len() - 1].1
 }
 
-/// Multiplies each channel by `f` and clamps.
-pub fn shade(rgb: [u8; 3], f: f32) -> [u8; 3] {
-    rgb.map(|c| (c as f32 * f).round().clamp(0.0, 255.0) as u8)
-}
-
 /// Blends `a` towards `b` by `t` (0 = `a`, 1 = `b`).
 pub fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let mut out = [0u8; 3];
@@ -256,104 +278,13 @@ pub fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 /// A folder takes its largest known kind when that kind is at least a quarter of its
 /// bytes; otherwise it stays [`Bucket::Other`]. One pass over the tree, no recursion.
 pub fn folder_kinds(tree: &Tree) -> Vec<u8> {
-    if tree.is_empty() {
-        return Vec::new();
-    }
-    if tree.len() < 16_384 {
-        return folder_kinds_seq(tree);
-    }
-    let out: Vec<AtomicU8> = (0..tree.dir_count())
-        .map(|_| AtomicU8::new(Bucket::Other as u8))
-        .collect();
-    let root = tree.root();
-    let top = tree.children(root);
-    let mut root_acc = [0u64; BUCKETS];
-    if top.len() < 8 {
-        for c in top {
-            let n = tree.node(c);
-            if !n.is_dir {
-                let b = tree.with_name(c, bucket_for_name);
-                root_acc[b as usize] += n.size;
-                continue;
-            }
-            let kids = tree.children(c);
-            let sub_accs: Vec<[u64; BUCKETS]> = kids
-                .into_par_iter()
-                .map(|gc| fill_subtree_atomic(tree, gc, &out))
-                .collect();
-            let mut acc = [0u64; BUCKETS];
-            for sa in sub_accs {
-                for (a, b) in acc.iter_mut().zip(sa) {
-                    *a += b;
-                }
-            }
-            if let Some(di) = tree.dir_index(c) {
-                out[di].store(dominant(&acc) as u8, Ordering::Relaxed);
-            }
-            for (r, a) in root_acc.iter_mut().zip(acc) {
-                *r += a;
-            }
-        }
-    } else {
-        let sub_accs: Vec<[u64; BUCKETS]> = top
-            .into_par_iter()
-            .map(|c| fill_subtree_atomic(tree, c, &out))
-            .collect();
-        for sa in sub_accs {
-            for (r, a) in root_acc.iter_mut().zip(sa) {
-                *r += a;
-            }
-        }
-    }
-    if let Some(di) = tree.dir_index(root) {
-        out[di].store(dominant(&root_acc) as u8, Ordering::Relaxed);
-    }
-    out.into_par_iter().map(AtomicU8::into_inner).collect()
-}
-
-fn fill_subtree_atomic(tree: &Tree, start: NodeId, out: &[AtomicU8]) -> [u64; BUCKETS] {
-    let n = tree.node(start);
-    if !n.is_dir {
-        let b = tree.with_name(start, bucket_for_name);
-        let mut acc = [0u64; BUCKETS];
-        acc[b as usize] = n.size;
-        return acc;
-    }
-    let mut stack: Vec<(NodeId, NodeId, [u64; BUCKETS])> = {
-        let ch = tree.children(start);
-        vec![(start, ch.start, [0; BUCKETS])]
+    // The names are packed in the order of the ids: going through them in that order, shared
+    // evenly between the cores, is many times faster than folder by folder.
+    let kind = |id: usize| {
+        let id = id as NodeId;
+        if tree.dir_index(id).is_some() { Bucket::Other as u8 } else { tree.with_name(id, bucket_for_name) as u8 }
     };
-    while let Some(top) = stack.last_mut() {
-        let children = tree.children(top.0);
-        if top.1 < children.end {
-            let c = top.1;
-            top.1 += 1;
-            let cn = tree.node(c);
-            if cn.is_dir {
-                let ch = tree.children(c);
-                stack.push((c, ch.start, [0; BUCKETS]));
-            } else {
-                let b = tree.with_name(c, bucket_for_name);
-                top.2[b as usize] += cn.size;
-            }
-        } else {
-            let Some((id, _, acc)) = stack.pop() else { break };
-            if let Some(di) = tree.dir_index(id) {
-                out[di].store(dominant(&acc) as u8, Ordering::Relaxed);
-            }
-            if let Some(parent) = stack.last_mut() {
-                for (p, a) in parent.2.iter_mut().zip(acc) {
-                    *p += a;
-                }
-            } else {
-                return acc;
-            }
-        }
-    }
-    [0; BUCKETS]
-}
-
-fn folder_kinds_seq(tree: &Tree) -> Vec<u8> {
+    let of_file: Vec<u8> = (0..tree.len()).into_par_iter().with_min_len(4096).map(kind).collect();
     let mut out = vec![Bucket::Other as u8; tree.dir_count()];
     if tree.is_empty() {
         return out;
@@ -370,8 +301,7 @@ fn folder_kinds_seq(tree: &Tree) -> Vec<u8> {
                 let ch = tree.children(c);
                 stack.push((c, ch.start, [0; BUCKETS]));
             } else {
-                let b = tree.with_name(c, bucket_for_name);
-                top.2[b as usize] += n.size;
+                top.2[of_file[c as usize] as usize] += n.size;
             }
         } else {
             let Some((id, _, acc)) = stack.pop() else { break };
@@ -465,12 +395,6 @@ mod tests {
     }
 
     #[test]
-    fn shading_clamps() {
-        assert_eq!(shade([200, 100, 0], 1.5), [255, 150, 0]);
-        assert_eq!(shade([200, 100, 10], 0.5), [100, 50, 5]);
-    }
-
-    #[test]
     fn folders_take_their_main_kind() {
         let e = |name: &str, parent: NodeId, size: u64, is_dir: bool| entry(name, parent, size, is_dir, false);
         let tree = Tree::build(
@@ -520,15 +444,53 @@ mod tests {
         }
     }
 
+    /// Folder by folder, straight from the rule: what `folder_kinds` must agree with.
+    fn folder_kinds_seq(tree: &Tree) -> Vec<u8> {
+        let mut out = vec![Bucket::Other as u8; tree.dir_count()];
+        if tree.is_empty() {
+            return out;
+        }
+        let root_ch = tree.children(tree.root());
+        let mut stack: Vec<(NodeId, NodeId, [u64; BUCKETS])> = vec![(tree.root(), root_ch.start, [0; BUCKETS])];
+        while let Some(top) = stack.last_mut() {
+            let children = tree.children(top.0);
+            if top.1 < children.end {
+                let c = top.1;
+                top.1 += 1;
+                let n = tree.node(c);
+                if n.is_dir {
+                    let ch = tree.children(c);
+                    stack.push((c, ch.start, [0; BUCKETS]));
+                } else {
+                    let b = tree.with_name(c, bucket_for_name);
+                    top.2[b as usize] += n.size;
+                }
+            } else {
+                let Some((id, _, acc)) = stack.pop() else { break };
+                if let Some(di) = tree.dir_index(id) {
+                    out[di] = dominant(&acc) as u8;
+                }
+                if let Some(parent) = stack.last_mut() {
+                    for (p, a) in parent.2.iter_mut().zip(acc) {
+                        *p += a;
+                    }
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn parallel_folder_kinds_matches_sequential_on_large_virtual_tree() {
+    fn folder_kinds_agree_with_the_rule_on_a_large_tree() {
         let make_drive = |root_name: &str, ext: &str| {
             let mut entries = vec![entry(root_name, NO_PARENT, 0, true, false)];
             for d in 0..10u32 {
                 let did = entries.len() as NodeId;
-                entries.push(entry(&format!("dir{d}"), 0, 0, true, false));
+                // Inside each other, so what a folder holds comes from several levels.
+                entries.push(entry(&format!("dir{d}"), if d % 3 == 0 { 0 } else { did - 1_001 }, 0, true, false));
                 for f in 0..1_000u32 {
-                    entries.push(entry(&format!("f{f}.{ext}"), did, u64::from(f + 1), false, false));
+                    let ext = if (f + d) % 3 == 0 { "zip" } else { ext };
+                    entries.push(entry(&format!("f{f}.{ext}"), did, u64::from(f * d + 1), false, false));
                 }
             }
             Tree::build(entries, 0)

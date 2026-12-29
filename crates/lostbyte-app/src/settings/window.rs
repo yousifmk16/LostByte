@@ -6,7 +6,7 @@
 
 /// Picks winit with the software renderer (about 36 MB of RAM). `SLINT_BACKEND` still
 /// overrides it for debugging. Returns the renderer name in use.
-pub fn select_backend(palette: &str, dark: bool) -> String {
+pub fn select_backend(palette: &str, dark: Option<bool>) -> String {
     let env = std::env::var("SLINT_BACKEND").unwrap_or_default();
     let selector = slint::BackendSelector::new();
     let selector = if env.is_empty() {
@@ -23,7 +23,7 @@ pub fn select_backend(palette: &str, dark: bool) -> String {
         use slint::winit_030::winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
         use slint::winit_030::winit::window::{Icon, Theme};
         let attrs = attrs
-            .with_theme(Some(if dark { Theme::Dark } else { Theme::Light }))
+            .with_theme(dark.map(|d| if d { Theme::Dark } else { Theme::Light }))
             .with_drag_and_drop(true);
         let scale = std::env::var("SLINT_SCALE_FACTOR")
             .ok()
@@ -50,18 +50,18 @@ pub fn select_backend(palette: &str, dark: bool) -> String {
     if env.is_empty() { "software".into() } else { env }
 }
 
-/// Switches the title bar between dark and light to match the palette.
+/// Makes the title bar dark or light, or lets it follow Windows (`None`).
 #[cfg(windows)]
-pub fn apply_title_theme(window: &slint::Window, dark: bool) {
+pub fn apply_title_theme(window: &slint::Window, dark: Option<bool>) {
     use slint::winit_030::WinitWindowAccessor;
     use slint::winit_030::winit::window::Theme;
     window.with_winit_window(|w| {
-        w.set_theme(Some(if dark { Theme::Dark } else { Theme::Light }));
+        w.set_theme(dark.map(|d| if d { Theme::Dark } else { Theme::Light }));
     });
 }
 
 #[cfg(not(windows))]
-pub fn apply_title_theme(_window: &slint::Window, _dark: bool) {}
+pub fn apply_title_theme(_window: &slint::Window, _dark: Option<bool>) {}
 
 pub fn effective_scale(window: &slint::Window) -> f32 {
     let wf = window.scale_factor();
@@ -119,6 +119,38 @@ pub fn system_scale() -> f32 {
 #[cfg(not(windows))]
 pub fn system_scale() -> f32 {
     1.0
+}
+
+/// Whether Windows shows apps in dark mode (Settings, Personalization, Colors). Light when it
+/// does not say, as Windows itself does.
+#[cfg(windows)]
+pub fn system_dark() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let mut light = 1u32;
+    let mut len = size_of::<u32>() as u32;
+    // SAFETY: both names end in a zero, and `len` is the size of `light`.
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut light).cast(),
+            &mut len,
+        )
+    };
+    rc == 0 && light == 0
+}
+
+#[cfg(not(windows))]
+pub fn system_dark() -> bool {
+    false
 }
 
 /// The Windows build number, from the registry.

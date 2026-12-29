@@ -2,7 +2,6 @@
 //! Explorer, copy path, move to the Recycle Bin).
 
 use std::cell::RefCell;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,15 +13,6 @@ use crate::places;
 use crate::settings::{self, Settings};
 use crate::settings::view::View;
 use crate::{AppWindow, PlaceItem, Shared};
-
-/// One line per selected item for the action bar, e.g. "Videos · 12.3 GB".
-pub fn selection_text(name: &str, size: u64, is_dir: bool, files: u64) -> String {
-    if is_dir {
-        format!("{name} · {} · {} files", format::bytes(size), format::count(files))
-    } else {
-        format!("{name} · {}", format::bytes(size))
-    }
-}
 
 struct Picker {
     entries: Vec<places::Entry>,
@@ -81,7 +71,7 @@ fn save_folders(ui: &AppWindow, folders: Vec<String>) {
     show_places(ui);
 }
 
-pub fn connect(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
+pub fn connect(ui: &AppWindow, view: &Rc<View>) {
     show_places(ui);
     refresh_drives(ui);
     // A USB drive plugged in or removed changes the drive letters; the check costs no disk access.
@@ -144,45 +134,19 @@ pub fn connect(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
         });
     }
 
-    let a = app.clone();
-    ui.on_selection_open(move || {
-        if crate::lists::selected_count(crate::lists::TREE) > 1 {
-            return crate::lists::act(crate::lists::TREE, "explorer");
+    connect_selection(ui);
+}
+
+/// The buttons in the row below the map.
+pub fn connect_selection(ui: &AppWindow) {
+    ui.on_selection_recycle(|| crate::lists::act(crate::lists::TREE, "recycle"));
+    let w = ui.as_weak();
+    ui.on_selection_uninstall(move || {
+        let picked = crate::lists::selection(crate::lists::TREE);
+        let paths: Vec<&std::path::Path> = picked.iter().map(|i| i.path.as_path()).collect();
+        if let (Some(why), Some(ui)) = (crate::map::view::refusal(&paths), w.upgrade()) {
+            return ui.set_status(why.into());
         }
-        if let Some((path, ..)) = selected(&a) {
-            crate::temp_files_view::open_folder(&path);
-        }
-    });
-    let (w, a) = (ui.as_weak(), app.clone());
-    ui.on_selection_copy(move || {
-        if crate::lists::selected_count(crate::lists::TREE) > 1 {
-            return crate::lists::act(crate::lists::TREE, "copy");
-        }
-        let (Some(ui), Some((path, ..))) = (w.upgrade(), selected(&a)) else { return };
-        let msg = match copy_text(&path.display().to_string()) {
-            Ok(()) => format!("Copied {}", path.display()),
-            Err(e) => format!("Could not copy the path: {e}"),
-        };
-        ui.set_status(msg.into());
-    });
-    let a = app.clone();
-    ui.on_selection_recycle(move || {
-        if crate::lists::selected_count(crate::lists::TREE) > 1 {
-            return crate::analyze_lists::recycle(&a, &crate::lists::selection(crate::lists::TREE));
-        }
-        let is_root = a.borrow().tree.as_ref().zip(a.borrow().model.selected()).is_some_and(|(t, id)| id == t.root());
-        if is_root {
-            return;
-        }
-        let warning = {
-            let b = a.borrow();
-            b.tree.as_ref().zip(b.model.selected()).and_then(|(t, id)| crate::deep_scan::warning(t, &b.labels, id))
-        };
-        if let Some((path, size, modified, is_dir)) = selected(&a) {
-            crate::temp_files_view::request_trash(path, size, modified, is_dir, warning);
-        }
-    });
-    ui.on_selection_uninstall(|| {
         if let Some((name, cmd)) = SELECTION.with(|s| s.borrow().uninstall.clone()) {
             crate::temp_files_view::request_uninstall(name, cmd);
         }
@@ -254,47 +218,22 @@ fn show_deep_scan_for(ui: &AppWindow, sel: crate::deep_scan::Selection) {
     SELECTION.with(|s| *s.borrow_mut() = sel);
 }
 
-fn selected(app: &Shared) -> Option<(PathBuf, u64, i64, bool)> {
-    let a = app.borrow();
-    let tree = a.tree.as_ref()?;
-    let id = a.model.selected()?;
-    let n = tree.node(id);
-    Some((tree.path_buf(id), n.size, n.modified, n.is_dir))
-}
-
 pub fn show_selection(ui: &AppWindow, app: &Shared) {
+    crate::map::view::show_picks(ui, app);
     if crate::lists::selected_count(crate::lists::TREE) > 1 {
-        let items = crate::lists::selection(crate::lists::TREE);
-        let size = crate::analyze_lists::total_size(&items);
-        let root = app.borrow().tree.as_ref().map(|t| u64::from(t.root()));
-        ui.set_selection_text(format!("{} items selected · {}", format::count(items.len() as u64), format::bytes(size)).into());
-        ui.set_selection_is_root(items.iter().any(|i| Some(i.key) == root));
         BREAKS_SERIAL.with(|s| s.set(s.get() + 1));
         show_deep_scan_for(ui, Default::default());
         return;
     }
-    let (text, is_root) = {
-        let a = app.borrow();
-        match (a.tree.as_ref(), a.model.selected()) {
-            (Some(t), Some(id)) => {
-                let n = t.node(id);
-                let name = if id == t.root() { t.path(id) } else { t.name(id).as_ref().to_string() };
-                (selection_text(&name, n.size, n.is_dir, u64::from(n.files)), id == t.root())
-            }
-            _ => (String::new(), false),
-        }
-    };
-    ui.set_selection_text(text.clone().into());
-    ui.set_selection_is_root(is_root);
     show_deep_scan(ui, app);
-    let path = {
+    let picked = {
         let a = app.borrow();
         match (a.tree.as_ref(), a.model.selected()) {
             (Some(t), Some(id)) if !t.node(id).is_dir => Some(t.path_buf(id)),
             _ => None,
         }
     };
-    let Some(path) = path else { return };
+    let Some(path) = picked else { return };
     let weak = ui.as_weak();
     let _ = std::thread::Builder::new().name("file-details".into()).spawn(move || {
         let on_disk = lostbyte_core::space::size_on_disk(&path).ok();
@@ -305,9 +244,7 @@ pub fn show_selection(ui: &AppWindow, app: &Shared) {
         }
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
-            if ui.get_selection_text() == text.as_str() {
-                ui.set_selection_text(format!("{text} · {extra}").into());
-            }
+            crate::map::view::set_details(&ui, path, extra);
         });
     });
 }
@@ -324,7 +261,7 @@ pub fn details_text(on_disk: Option<u64>, accessed: Option<u64>, now: u64) -> St
     if let Some(t) = accessed.filter(|&t| t > 0) {
         parts.push(format!("last opened {}", crate::history_view::when_text(t, now)));
     }
-    parts.join(" · ")
+    parts.join(", ")
 }
 
 #[cfg(windows)]
@@ -382,8 +319,6 @@ mod tests {
 
     #[test]
     fn selection_lines() {
-        assert_eq!(selection_text("a.mp4", 2048, false, 1), "a.mp4 · 2.0 KB");
-        assert!(selection_text("Videos", 2048, true, 3).ends_with("3 files"));
     }
 
     #[cfg(windows)]

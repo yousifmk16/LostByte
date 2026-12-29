@@ -1,4 +1,4 @@
-//! Local wall-clock time: "stop at 23:00" on the Shrink page and the times of run sessions on
+//! Local wall-clock time: "stop at 23:00" on the Schedule page and the times of run sessions on
 //! History. Windows gives the offset (with daylight saving) for any moment; elsewhere UTC.
 
 /// A moment broken down in local time.
@@ -88,6 +88,30 @@ fn civil(t: i64) -> Civil {
     let s = t.rem_euclid(86_400);
     let (year, month, day) = civil_from_days(days);
     Civil { year, month, day, hour: (s / 3600) as u32, minute: (s % 3600 / 60) as u32, weekday: (days + 3).rem_euclid(7) as u32 }
+}
+
+/// Midnights between two moments, for clocks `zone` seconds ahead of UTC at each: 0 on the same
+/// day, 1 when `unix` was yesterday, less than 0 when it is still to come.
+pub fn days_ago(unix: i64, now: i64, zone: impl Fn(i64) -> i64) -> i64 {
+    let day = |t: i64| (t + zone(t)).div_euclid(86_400);
+    day(now) - day(unix)
+}
+
+/// [`offset`] for file times, which can lie before 1970.
+pub fn zone(unix: i64) -> i64 {
+    offset(unix.max(0) as u64)
+}
+
+/// "Nov 2026"
+pub fn month_text(unix: i64, zone: impl Fn(i64) -> i64) -> String {
+    let c = civil(unix + zone(unix));
+    format!("{} {}", MONTHS[c.month as usize - 1], c.year)
+}
+
+/// "18 Dec 2026"
+pub fn date_text(unix: i64, zone: impl Fn(i64) -> i64) -> String {
+    let c = civil(unix + zone(unix));
+    format!("{} {}", c.day, month_text(unix, zone))
 }
 
 /// "23:05"

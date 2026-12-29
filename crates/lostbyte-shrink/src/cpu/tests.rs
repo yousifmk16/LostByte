@@ -24,6 +24,37 @@ fn slots_and_rest_follow_the_percent() {
     assert_eq!(l.slots(), 8);
 }
 
+/// A proof by trying everything: each limit that can be asked for, on every PC up to the 2,048
+/// processors that Windows supports.
+#[test]
+fn every_limit_on_every_pc_stays_within_its_share() {
+    let worked = Duration::from_secs(1);
+    for cores in 1..=2048usize {
+        let l = CpuLimit::with_cores(100, cores);
+        for asked in 0..=u8::MAX {
+            l.set(asked);
+            let percent = l.percent();
+            assert_eq!(percent, asked.min(100));
+            assert_eq!(CpuLimit::with_cores(asked, 1).percent(), percent);
+            // The cap of ffmpeg and qpdf: hundredths of a percent, and never 0, which Windows refuses.
+            #[cfg(windows)]
+            assert_eq!(windows::cpu_rate(asked), (u32::from(percent) * 100).max(1));
+            let (allowed, slots) = (l.processors(), l.slots());
+            assert!((0.0..=cores as f64).contains(&allowed));
+            assert!((1..=20).contains(&l.slowdown()));
+            assert!(l.child_threads() <= cores);
+            let Some(rest) = l.rest_after(worked) else {
+                assert_eq!((percent, slots), (0, 0), "only a pause has no rest");
+                continue;
+            };
+            assert!((1..=cores).contains(&slots));
+            // All workers together: the share of the time each one works, times how many there are.
+            let used = slots as f64 * worked.as_secs_f64() / (worked + rest).as_secs_f64();
+            assert!((used - allowed).abs() < 1e-6 * cores as f64, "{used} of {allowed} at {percent}% of {cores}");
+        }
+    }
+}
+
 #[test]
 fn slowdown_stretches_stall_timeouts() {
     assert_eq!(CpuLimit::new(100).slowdown(), 1);

@@ -25,7 +25,7 @@ export global PreviewState {
     in property <bool> can-play;
     in property <bool> playing;
     in property <bool> has-sound;
-    // Shrink button: 0 not for this file, 1 adds it to the Shrink list, 2 it is on the list.
+    // Shrink button: 0 not for this file, 1 asks how, 2 it waits to be shrunk.
     in property <int> shrink-state;
     in property <float> position;
     in property <string> time-text;
@@ -103,9 +103,11 @@ component SeekBar inherits Rectangle {
 }
 
 export component PreviewOverlay inherits Rectangle {
-    property <bool> shown;
+    // From 0 to 1. Set, not bound: a binding first read after `init` would start at its end.
+    property <float> here: 0;
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
     init => {
-        shown = true;
+        here = 1;
         keys.focus();
     }
     // The keyboard comes back after the delete question.
@@ -113,12 +115,14 @@ export component PreviewOverlay inherits Rectangle {
     changed asking => {
         if (!root.asking) { keys.focus(); }
     }
-    background: Theme.c.canvas.with-alpha(shown ? 0.78 : 0);
-    animate background { duration: Theme.anim-fast; }
+    // Dim at once: fading the whole window would cost a full picture every time.
+    background: Theme.c.canvas.with-alpha(0.78);
     TouchArea {
         clicked => { PreviewState.close(); }
     }
     keys := FocusScope {
+        // A click next to the card closes; it must not only move the keyboard here.
+        focus-on-click: false;
         key-pressed(e) => {
             // The delete question is about the file on show: nothing may change it meanwhile.
             if (root.asking) { return reject; }
@@ -140,8 +144,8 @@ export component PreviewOverlay inherits Rectangle {
             width: min(1180px, root.width - 64px);
             height: root.height - 64px;
             x: (root.width - self.width) / 2;
-            y: (root.height - self.height) / 2 + (root.shown ? 0px : 10px);
-            animate y { duration: Theme.anim-fast; easing: ease-out; }
+            y: (root.height - self.height) / 2 + (1 - root.here) * 14px;
+            opacity: root.here;
             background: Theme.c.panel;
             border-radius: Theme.radius-card + 2px;
             border-width: 1px;
@@ -202,8 +206,8 @@ export component PreviewOverlay inherits Rectangle {
                         ThemedButton {
                             width: self.min-width;
                             height: 32px;
-                            text: PreviewState.shrink-state == 2 ? "On Shrink list" : "Add to Shrink";
-                            accessible-name: PreviewState.shrink-state == 2 ? "This file is on the Shrink list" : "Add to the Shrink list";
+                            text: PreviewState.shrink-state == 2 ? "Waiting to shrink" : "Shrink…";
+                            accessible-name: PreviewState.shrink-state == 2 ? "This file waits to be shrunk" : "Shrink this file";
                             enabled: PreviewState.shrink-state == 1;
                             clicked => { PreviewState.shrink-file(); }
                         }

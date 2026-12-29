@@ -1109,6 +1109,30 @@ mod tests {
     }
 
     #[test]
+    fn see_through_videos_are_left_alone() {
+        use crate::video::probe::{check_basic, check_structural};
+        let base = parse_probe_json(PHONE_JSON).unwrap();
+        let i = base.streams.iter().position(|s| s.kind == StreamKind::Video).unwrap();
+        let check = |pix_fmt: &str, tag: Option<(&str, &str)>| {
+            let mut info = base.clone();
+            info.streams[i].pix_fmt = pix_fmt.into();
+            info.streams[i].tags.extend(tag.map(|(k, v)| (k.to_string(), v.to_string())));
+            assert_eq!(check_basic(&info).is_ok(), check_structural(&info).is_ok());
+            check_basic(&info).is_ok()
+        };
+        // As ffprobe names them: ProRes 4444, QuickTime Animation, PNG, FFV1, Ut Video.
+        for p in ["yuva420p", "yuva444p12le", "argb", "rgba", "rgba64be", "bgra", "gbrap", "gbrap12le"] {
+            assert!(!check(p, None), "{p}");
+        }
+        for p in ["yuv420p", "yuvj420p", "yuv444p12le", "yuv420p10le", "bgr0", "0rgb", "rgb24", "gbrp", "nv12", "pal8", ""] {
+            assert!(check(p, None), "{p}");
+        }
+        assert!(!check("yuv420p", Some(("alpha_mode", "1"))));
+        assert!(!check("yuv420p", Some(("ALPHA_MODE", "1"))));
+        assert!(check("yuv420p", Some(("alpha_mode", "0"))));
+    }
+
+    #[test]
     fn data_streams_skip_or_drop() {
         let mut info = parse_probe_json(PHONE_JSON).unwrap();
         let mut d = info.streams[0].clone();

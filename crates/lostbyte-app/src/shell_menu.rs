@@ -22,17 +22,26 @@ pub fn entries(base: &str, exe: &str) -> Vec<(String, String)> {
 /// closing quote and arrives as `D:"`; normalising bare `D:` back to `D:\` fixes it.
 pub fn shrink_arg(args: &[String]) -> Option<String> {
     let i = args.iter().position(|a| a == "--shrink")?;
-    args.get(i + 1)
-        .map(|p| {
-            let clean = p.trim().trim_matches('"');
-            let b = clean.as_bytes();
-            if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-                format!("{clean}\\")
-            } else {
-                clean.to_string()
-            }
-        })
-        .filter(|p| !p.is_empty())
+    args.get(i + 1).map(|p| place(p)).filter(|p| !p.is_empty())
+}
+
+/// The place to scan when started as `lostbyte <place>`: a folder, or words the picker knows.
+pub fn place_arg(args: &[String]) -> Option<String> {
+    args.get(1).filter(|a| !a.starts_with("--")).map(|a| place(a)).filter(|p| !p.is_empty())
+}
+
+/// A folder from the command line, in full: `..\Photos` means something else after a restart.
+fn place(arg: &str) -> String {
+    let clean = arg.trim().trim_matches('"');
+    let b = clean.as_bytes();
+    if b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return format!("{clean}\\");
+    }
+    match std::path::absolute(clean) {
+        // Not words like "All drives", nor several places in one.
+        Ok(full) if std::path::Path::new(clean).exists() => full.display().to_string(),
+        _ => clean.to_string(),
+    }
 }
 
 #[cfg(windows)]
@@ -186,6 +195,21 @@ mod tests {
         assert_eq!(shrink_arg(&a(&["lostbyte", "--shrink", "C:"])).as_deref(), Some(r"C:\"));
         assert_eq!(shrink_arg(&a(&["lostbyte", "--shrink"])), None);
         assert_eq!(shrink_arg(&a(&["lostbyte", r"C:\"])), None);
+    }
+
+    #[test]
+    fn reads_the_place_to_start_with() {
+        let place = |v: &str| place_arg(&["lostbyte".to_string(), v.to_string()]);
+        // `lostbyte "Q:\"` arrives like this.
+        assert_eq!(place("Q:\"").as_deref(), Some(r"Q:\"));
+        assert_eq!(place("D:\\Videos\"").as_deref(), Some(r"D:\Videos"));
+        assert_eq!(place("All drives").as_deref(), Some("All drives"));
+        assert_eq!(place("C:\\; D:\\").as_deref(), Some("C:\\; D:\\"));
+        assert_eq!((place("--auto-resume"), place(""), place("\"")), (None, None, None));
+        // Tests start in this crate's folder.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(place("src").map(std::path::PathBuf::from), Some(here.join("src")));
+        assert_eq!(place("..").map(std::path::PathBuf::from), here.parent().map(Into::into));
     }
 
     #[cfg(windows)]

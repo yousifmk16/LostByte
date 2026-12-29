@@ -2,12 +2,15 @@
 //! an item to the Recycle Bin (asked for on Analyze). The UI polls `Control` for progress and
 //! gets one `Done` at the end.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use lostbyte_core::classify;
 use lostbyte_core::format;
+
+use crate::recycle_bin::{self, Bin};
 
 /// Places that never go to the bin, warning or not: the bin itself, System Volume Information
 /// and the NTFS metadata files at a drive's top (Windows would refuse or break).
@@ -72,6 +75,8 @@ pub enum Op {
         size: u64,
         log: PathBuf,
     },
+    /// Deletes everything in the Recycle Bin of every drive for good.
+    EmptyBin { bin: Bin, log: PathBuf },
 }
 
 impl Op {
@@ -83,6 +88,7 @@ impl Op {
             Op::Pack { undo: false, .. } => "COMPRESSING",
             Op::Pack { undo: true, .. } => "UNCOMPRESSING",
             Op::CleanTemp { .. } => "CLEANING",
+            Op::EmptyBin { .. } => "EMPTYING",
         }
     }
 
@@ -100,6 +106,7 @@ impl Op {
             Op::Pack { items, .. } if items.len() == 1 => name(&items[0]),
             Op::TrashMany { items, .. } | Op::Erase { items, .. } => format!("{} items", items.len()),
             Op::Pack { items, .. } => format!("{} items", items.len()),
+            Op::EmptyBin { .. } => "Recycle Bin".into(),
             Op::CleanTemp { places, builds, .. } => match (places.as_slice(), builds.as_slice()) {
                 ([(p, _)], []) => p.label().to_string(),
                 ([], [b]) => b.display().to_string(),
@@ -115,6 +122,7 @@ impl Op {
             Op::Trash { path, .. } => vec![path.clone()],
             Op::TrashMany { items, .. } | Op::Erase { items, .. } => items.iter().map(|(p, _)| p.clone()).collect(),
             Op::Pack { .. } => Vec::new(),
+            Op::EmptyBin { .. } => recycle_bin::folders(),
             Op::CleanTemp { places, builds, .. } => places.iter().map(|(_, p)| p).chain(builds).cloned().collect(),
         }
     }
@@ -122,7 +130,7 @@ impl Op {
     /// Whether the run can be stopped part way, and what the button says.
     pub fn cancel_text(&self) -> Option<&'static str> {
         match self {
-            Op::Trash { .. } | Op::TrashMany { .. } => None,
+            Op::Trash { .. } | Op::TrashMany { .. } | Op::EmptyBin { .. } => None,
             Op::Erase { .. } | Op::Pack { .. } | Op::CleanTemp { .. } => Some("Stop"),
         }
     }
@@ -169,7 +177,41 @@ fn run(op: Op, c: &Control) -> Done {
         Op::Erase { items, log } => erase(items, &log, c),
         Op::Pack { items, undo } => pack(&items, undo, c),
         Op::CleanTemp { places, builds, size, log } => clean_temp(&places, &builds, size, &log, c),
+        Op::EmptyBin { bin, log } => empty_bin(bin, &log, c),
     }
+}
+
+fn empty_bin(asked: Bin, log: &Path, c: &Control) -> Done {
+    // What was in it a moment ago, which can be more than when the question opened.
+    let before = recycle_bin::measure().unwrap_or(asked);
+    c.total.store(before.bytes.max(1), Ordering::Relaxed);
+    let (left, problem) = match recycle_bin::empty() {
+        Ok(left) => (left, None),
+        Err(e) => (recycle_bin::measure().unwrap_or(before), Some(e)),
+    };
+    let entry = super::temp::LogEntry {
+        time: lostbyte_core::cache::now().max(0) as u64,
+        place: super::temp::BIN.into(),
+        path: "All drives".into(),
+        freed: before.bytes.saturating_sub(left.bytes),
+        deleted: before.items.saturating_sub(left.items),
+        skipped: left.items,
+    };
+    let mut message = if entry.deleted == 0 && left.items == 0 {
+        "The Recycle Bin was empty already.".to_string()
+    } else if left.items == 0 {
+        format!("Emptied the Recycle Bin. Freed {}.", format::bytes(entry.freed))
+    } else {
+        format!("Freed {} from the Recycle Bin. {} could not be deleted.", format::bytes(entry.freed), format::count(left.items))
+    };
+    let mut problems: Vec<String> = problem.map(|e| format!("Windows says: {e}")).into_iter().collect();
+    if entry.deleted > 0
+        && let Err(e) = super::temp::append_log(log, &entry)
+    {
+        problems.push(format!("History not updated: {e}"));
+    }
+    add_problems(&mut message, &problems);
+    Done { ok: problems.is_empty() && left.items == 0, message, ..Done::default() }
 }
 
 /// Deletes each item for good; one that is refused or fails does not stop the rest.
@@ -453,16 +495,10 @@ fn norm_path(p: &Path) -> PathBuf {
 /// the already-moved child or double-count its size.
 pub fn prune_nested<T>(items: Vec<(PathBuf, T)>) -> Vec<(PathBuf, T)> {
     let norms: Vec<PathBuf> = items.iter().map(|(p, _)| norm_path(p)).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        let p = &norms[idx];
-        let nested = norms.iter().enumerate().any(|(j, other)| j != idx && other != p && p.starts_with(other));
-        if !nested && seen.insert(p.clone()) {
-            out.push(item);
-        }
-    }
-    out
+    let all: HashSet<&Path> = norms.iter().map(PathBuf::as_path).collect();
+    let mut seen = HashSet::new();
+    let nested = |p: &Path| p.ancestors().skip(1).any(|a| all.contains(a));
+    std::iter::zip(items, &norms).filter(|(_, p)| !nested(p) && seen.insert(p.as_path())).map(|(item, _)| item).collect()
 }
 
 /// Moves each item to the Recycle Bin; one that is refused or fails does not stop the rest.
@@ -530,6 +566,72 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn emptying_the_bin_says_what_came_back_and_goes_into_history() {
+        use crate::recycle_bin::pretend;
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log.jsonl");
+        pretend::set(Bin { bytes: 3 << 20, items: 4 });
+        // The question was asked when less was in it.
+        let done = run(Op::EmptyBin { bin: Bin { bytes: 1, items: 1 }, log: log.clone() }, &Control::default());
+        assert!(done.ok);
+        assert_eq!(done.message, "Emptied the Recycle Bin. Freed 3.0 MB.");
+        assert_eq!(pretend::get(), Some(Bin::default()));
+        let logged = super::super::temp::read_log(&log);
+        assert_eq!(logged.len(), 1);
+        assert_eq!((logged[0].freed, logged[0].deleted), (3 << 20, 4));
+        // Empty already: nothing new in History.
+        let done = run(Op::EmptyBin { bin: Bin { bytes: 1, items: 1 }, log: log.clone() }, &Control::default());
+        assert_eq!(done.message, "The Recycle Bin was empty already.");
+        assert_eq!(super::super::temp::read_log(&log).len(), 1);
+    }
+
+    /// Stopped halfway, every file is either gone and counted or whole, and History says so.
+    #[test]
+    fn a_clean_up_stopped_halfway_counts_what_went_and_leaves_the_rest_whole() {
+        use super::super::temp::{Place, read_log};
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, log) = (tmp.path().join("Temp"), tmp.path().join("log.jsonl"));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 24 * 3600);
+        const FILES: usize = 3000;
+        for i in 0..FILES {
+            let f = dir.join(format!("d{}", i % 30)).join(format!("{i}.tmp"));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, [7u8; 100]).unwrap();
+            let times = std::fs::FileTimes::new().set_modified(old).set_accessed(old);
+            #[cfg(windows)]
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, old);
+            std::fs::File::options().write(true).open(&f).unwrap().set_times(times).unwrap();
+        }
+        std::fs::write(dir.join("new.tmp"), "today").unwrap();
+        let op = Op::CleanTemp { places: vec![(Place::UserTemp, dir.clone())], builds: Vec::new(), size: 300_000, log: log.clone() };
+        let control = Control::default();
+        let done = std::thread::scope(|s| {
+            s.spawn(|| {
+                while control.done.load(Ordering::Relaxed) == 0 {
+                    std::hint::spin_loop();
+                }
+                control.cancel.store(true, Ordering::Relaxed);
+            });
+            run(op.clone(), &control)
+        });
+        assert!(done.ok && done.message.contains("Stopped before the end."), "{}", done.message);
+        let left = || {
+            let folders = std::fs::read_dir(&dir).unwrap().filter_map(|e| std::fs::read_dir(e.unwrap().path()).ok());
+            folders.flatten().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect::<Vec<_>>()
+        };
+        let rest = left();
+        assert!(!rest.is_empty() && rest.len() < FILES, "{} left", rest.len());
+        assert!(rest.iter().all(|f| f == &[7u8; 100]));
+        let went = (FILES - rest.len()) as u64;
+        let logged = read_log(&log);
+        assert_eq!((logged.len(), logged[0].deleted, logged[0].freed), (1, went, went * 100));
+        // And once more, to the end.
+        assert!(run(op, &Control::default()).ok);
+        assert!(left().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("new.tmp")).unwrap(), "today", "a new file stays");
     }
 
     #[test]
@@ -612,6 +714,14 @@ mod tests {
                 assert!(left.iter().enumerate().all(|(j, b)| i == j || !under(a.1, b.1)), "{picks:?} -> {left:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_very_long_selection_is_pruned_quickly() {
+        let items: Vec<(PathBuf, u64)> = (0..100_000).map(|i| (PathBuf::from(format!(r"C:\d{}\f{i}.tmp", i / 100)), 1)).collect();
+        let t = std::time::Instant::now();
+        assert_eq!(prune_nested(items).len(), 100_000);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     #[test]

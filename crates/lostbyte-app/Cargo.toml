@@ -71,3 +71,4 @@ tempfile = "3"
 
 [build-dependencies]
 slint-build = "1.19"
+ttf-parser = "0.25"

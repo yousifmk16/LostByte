@@ -17,7 +17,7 @@ pub const MATCHES: usize = 12;
 /// Searches shorter than this find nothing (too many matches to be useful).
 pub const MIN_QUERY: usize = 2;
 
-/// Whether `id` is shown with the Show hidden files switch as given: it and every folder
+/// Whether `id` is shown with the Show hidden and Windows files switch as given: it and every folder
 /// above it are not marked hidden.
 pub fn shown(tree: &Tree, id: NodeId, show_hidden: bool) -> bool {
     show_hidden || (!tree.node(id).hidden && tree.ancestors(id).all(|a| !tree.node(a).hidden))
@@ -144,6 +144,13 @@ pub fn item(tree: &Tree, kinds: &[u8], id: NodeId) -> FileItem {
         is_dir: node.is_dir,
         selected: false,
     }
+}
+
+/// The row of a file made on another thread, which does not know whether the window is dark.
+pub fn colored(mut item: FileItem) -> FileItem {
+    let [r, g, b] = crate::filetype::file_rgb(&item.name);
+    item.swatch = slint::Color::from_rgb_u8(r, g, b);
+    item
 }
 
 #[cfg(test)]

@@ -154,6 +154,44 @@ fn verify_failure_leaves_original_and_no_temp() {
     assert!(env.journal.entries().unwrap().is_empty());
 }
 
+/// Someone saves over the file, or deletes it, while it is being shrunk.
+struct Meanwhile(fn(&Path));
+
+impl Shrinker for Meanwhile {
+    fn name(&self) -> &'static str {
+        "meanwhile"
+    }
+    fn accepts(&self, _: &Path) -> bool {
+        true
+    }
+    fn estimate_ratio(&self, _: &Path) -> f64 {
+        0.5
+    }
+    fn shrink(&self, input: &Path, output: &Path) -> Result<Candidate, Skip> {
+        let made = Fake::lossless(0.5).shrink(input, output);
+        self.0(input);
+        made
+    }
+    fn verify(&self, _: &Path, _: &Path) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_file_saved_over_or_deleted_meanwhile_is_left_as_it_is() {
+    let env = env();
+    let newer = |p: &Path| fs::write(p, [9u8; 12_345]).unwrap();
+    let out = run(&Meanwhile(newer), &env.file, &env.opts, &env.journal);
+    assert!(matches!(out.status, Status::Skipped(_)), "{out:?}");
+    assert_eq!(fs::read(&env.file).unwrap(), [9u8; 12_345]);
+    let gone = |p: &Path| fs::remove_file(p).unwrap();
+    let out = run(&Meanwhile(gone), &env.file, &env.opts, &env.journal);
+    assert!(!out.is_replaced(), "{out:?}");
+    assert!(!env.file.exists(), "a deleted file does not come back");
+    assert!(env.stray_files().is_empty());
+    assert!(env.journal.entries().unwrap().is_empty());
+}
+
 #[test]
 fn shrinker_failure_cleans_partial_output() {
     let env = env();

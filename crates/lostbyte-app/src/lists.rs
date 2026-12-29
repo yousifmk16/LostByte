@@ -107,20 +107,12 @@ struct Lists {
     menu: Option<(i32, Vec<Item>)>,
     menu_serial: u64,
     menu_cancel: Option<Arc<AtomicBool>>,
-    /// Opens the menu a moment after a click, unless a second click makes it a double-click.
-    click_menu: Option<slint::Timer>,
-    last_click: Option<(i32, u64, std::time::Instant)>,
-    /// The file whose menu the mouse button now down closed: its click does not open it again.
-    menu_shut: Option<(i32, u64)>,
+    /// A command names its files itself, with no map on show.
+    by_name: bool,
 }
 
 /// Least distance of the menu to the edges of the window, as in app.slint.
 const MENU_EDGE: f32 = 8.0;
-
-/// Windows' usual time between the two clicks of a double-click.
-const DOUBLE_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
-/// How long a click waits for a second one before its menu opens.
-const MENU_AFTER: std::time::Duration = std::time::Duration::from_millis(260);
 
 thread_local! {
     static LISTS_STATE: RefCell<Lists> = RefCell::new(Lists {
@@ -238,6 +230,35 @@ pub fn select_only(id: i32, key: u64) {
     });
 }
 
+/// Puts `key` into the selection, or takes it out.
+pub fn toggle(id: i32, key: u64) {
+    change(id, |s, keys| {
+        if let Some(i) = keys.iter().position(|&k| k == key) {
+            s.toggle(keys, i);
+        }
+    });
+}
+
+/// Selects exactly `wanted`, as far as the list has them.
+pub fn select_keys(id: i32, wanted: &[u64]) {
+    change(id, |s, keys| {
+        s.clear();
+        let wanted: std::collections::HashSet<u64> = wanted.iter().copied().collect();
+        for (i, k) in keys.iter().enumerate() {
+            if wanted.contains(k) {
+                s.toggle(keys, i);
+            }
+        }
+    });
+}
+
+/// Keys of the selected rows that are in the list, top to bottom.
+pub fn selected_keys(id: i32) -> Vec<u64> {
+    let Some(l) = list(id) else { return Vec::new() };
+    let keys = l.keys();
+    sel_of(id).indices(&keys).into_iter().map(|i| keys[i]).collect()
+}
+
 /// The selected items, top to bottom.
 pub fn selection(id: i32) -> Vec<Item> {
     let Some(l) = list(id) else { return Vec::new() };
@@ -284,29 +305,38 @@ pub fn connect(ui: &AppWindow) {
             && let Some(l) = list(id)
         {
             l.clicked(row);
-            click_menu(id, row, &*l);
         }
+        shared(id);
     });
     s.on_dragged(|id, from, y, h| {
         cancel_menu_estimate();
-        no_click_menu();
         let Some(to) = list(id).map(|l| l.row_at(y, h)) else { return };
         change(id, |s, keys| s.drag(keys, i64::from(from), to));
+        shared(id);
     });
     s.on_row_span(|id, row, h| {
         let (top, height) = list(id).map_or((0.0, 0.0), |l| l.row_span(row.max(0) as usize, h));
         RowSpan { top, height }
     });
     s.on_activated(|id, row| {
-        no_click_menu();
         let item = list(id).and_then(|l| l.item(row.max(0) as usize));
         if item.is_some_and(|i| !i.is_dir) {
             preview(id);
         }
     });
-    s.on_key(key);
-    s.on_page(page);
-    s.on_menu(|id, row, x, y| open_menu(id, row.max(0) as usize, x, y));
+    s.on_key(|id, name, ctrl, shift| {
+        let done = key(id, name, ctrl, shift);
+        shared(id);
+        done
+    });
+    s.on_page(|id, down, shift, view, h| {
+        page(id, down, shift, view, h);
+        shared(id);
+    });
+    s.on_menu(|id, row, x, y| {
+        open_menu(id, row.max(0) as usize, x, y);
+        shared(id);
+    });
     s.on_menu_closed(|| {
         cancel_menu_estimate();
         with(|l| l.menu = None);
@@ -324,36 +354,14 @@ pub fn connect(ui: &AppWindow) {
     });
 }
 
-fn no_click_menu() {
-    with(|l| l.click_menu = None);
-}
-
-/// A plain click on a file of the scan: its menu opens beside the pointer. Folders open or close
-/// instead, and a double-click shows the preview.
-fn click_menu(id: i32, row: usize, l: &dyn FileList) {
-    no_click_menu();
-    let Some(item) = l.item(row).filter(|i| l.is_scan() && !i.is_dir) else { return };
-    let now = std::time::Instant::now();
-    let before = with(|s| s.last_click.replace((id, item.key, now)));
-    if before.is_some_and(|(list, key, at)| (list, key) == (id, item.key) && now - at < DOUBLE_CLICK) {
-        return;
+/// With the map, the folder list and the biggest files show one selection. After the person
+/// changed it in the biggest files, the folder list, which the map follows, takes it over.
+fn shared(id: i32) {
+    if id == BIGGEST
+        && let Some(ui) = ui()
+    {
+        crate::map::view::biggest_picked(&ui, &selected_keys(BIGGEST));
     }
-    if with(|s| s.menu_shut.take()) == Some((id, item.key)) {
-        return;
-    }
-    let timer = slint::Timer::default();
-    timer.start(slint::TimerMode::SingleShot, MENU_AFTER, move || {
-        let Some(ui) = ui() else { return };
-        let busy = ui.global::<crate::PreviewState>().get_open() || ui.global::<crate::TempFilesState>().get_confirm_open() || ui.get_page() != 0;
-        // The rows may have changed since.
-        let same = list(id).and_then(|l| l.item(row)).is_some_and(|i| i.key == item.key && i.path == item.path);
-        // So may the selection, with the keyboard.
-        if !busy && same && selected_count(id) == 1 && is_selected(id, item.key) {
-            let s = ui.global::<ListSel>();
-            open_menu(id, row, s.get_click_x() + 10.0, s.get_click_y() + 6.0);
-        }
-    });
-    with(|s| s.click_menu = Some(timer));
 }
 
 /// The pointer moved to `y` in the window. While rows are being selected by dragging, the list
@@ -367,12 +375,10 @@ pub fn pointer_moved(y: f32) {
 }
 
 /// A mouse button went down at `x`, `y` in the window, before Slint sees it. Slint would use up
-/// a click beside the open menu to close it, and every click on a file opens one: it closes here,
-/// so that the click still reaches the row under it.
+/// a click beside the open menu to close it: it closes here, so that the click still reaches the row under it.
 pub fn pointer_pressed(x: f32, y: f32) {
-    with(|l| l.menu_shut = None);
     let Some(ui) = ui() else { return };
-    let Some((list, only)) = with(|l| l.menu.as_ref().map(|(id, items)| (*id, (items.len() == 1).then(|| items[0].key)))) else { return };
+    let Some(list) = with(|l| l.menu.as_ref().map(|(id, _)| *id)) else { return };
     let s = ui.global::<ListSel>();
     let window = ui.window().size().to_logical(ui.window().scale_factor());
     let (w, h) = (s.get_menu_width(), s.get_menu_height());
@@ -383,7 +389,6 @@ pub fn pointer_pressed(x: f32, y: f32) {
         return;
     }
     close_scan_menu(&ui);
-    with(|l| l.menu_shut = only.map(|key| (list, key)));
 }
 
 /// The left button came up, or the window lost the pointer: ends a drag.
@@ -453,7 +458,6 @@ fn rows_in_view(l: &dyn FileList, from: usize, last: usize, down: bool, view: f3
 /// Page Up and Page Down: as many rows as the list shows at once.
 fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
     cancel_menu_estimate();
-    no_click_menu();
     let Some(l) = list(id) else { return };
     let at = change(id, |s, keys| {
         let rows = s.focus_index(keys).map_or(1, |from| rows_in_view(&*l, from, keys.len() - 1, down, view, h));
@@ -466,7 +470,6 @@ fn page(id: i32, down: bool, shift: bool, view: f32, h: f32) {
 
 fn key(id: i32, name: slint::SharedString, ctrl: bool, shift: bool) -> bool {
     cancel_menu_estimate();
-    no_click_menu();
     let Some(l) = list(id) else { return false };
     let step = |delta: i64| {
         let at = change(id, |s, keys| s.step(keys, delta, shift)).flatten();
@@ -618,7 +621,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         }
     }
     let shrinkable: Vec<(PathBuf, u64, crate::shrink_view::Kind)> = if l.can_shrink() {
-        l.shrink_files(&items)
+        files_to_shrink(id, &items)
             .into_iter()
             .filter_map(|(path, size)| Some((path.clone(), size, modes::kind_of(&path)?)))
             .collect()
@@ -633,7 +636,7 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
     }
     if l.is_scan() {
         if !menu_modes.is_empty() {
-            let line = entry("shrink-list", "Add to Shrink list", String::new(), "", true, false);
+            let line = entry("shrink-list", "Shrink…", "Choose how first".into(), "", true, false);
             let at = lines.len() - menu_modes.len();
             lines.insert(at, MenuEntry { gap: true, ..line });
             lines[at + 1].gap = false;
@@ -658,6 +661,12 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
         let mut line = entry(e.id, &e.label, e.detail, keys, true, n == 0);
         line.danger = e.danger;
         lines.push(line);
+    }
+    if refusal(id, &items).is_some() {
+        for line in lines.iter_mut().filter(|l| CHANGES_ALL.contains(&l.id.as_str())) {
+            line.enabled = false;
+            line.detail = "Only part of it is on the map".into();
+        }
     }
     let size = crate::analyze_lists::total_size(&items);
     let title = if items.len() == 1 {
@@ -684,6 +693,32 @@ fn open_menu(id: i32, row: usize, x: f32, y: f32) {
     if !menu_modes.is_empty() {
         estimate(serial, cancel, shrinkable, menu_modes);
     }
+}
+
+/// The files `items` cover that can shrink, without those that are not on the map while one part
+/// of the total has it.
+pub fn files_to_shrink(id: i32, items: &[Item]) -> Vec<(PathBuf, u64)> {
+    let mut files = match list(id) {
+        Some(l) => l.shrink_files(items),
+        None => items.iter().filter(|i| !i.is_dir).map(|i| (i.path.clone(), i.size)).collect(),
+    };
+    if follows_the_map(id) {
+        let paths: Vec<&Path> = files.iter().map(|f| f.0.as_path()).collect();
+        let mut shown = crate::map::view::shows_all_of(&paths).into_iter();
+        files.retain(|_| shown.next().unwrap_or(false));
+    }
+    files
+}
+
+/// The lists of the Explore page, which share their selection with the map.
+fn follows_the_map(id: i32) -> bool {
+    matches!(id, TREE | BIGGEST) && !with(|l| l.by_name)
+}
+
+/// Why `items` of list `id` must be left alone now, see [`crate::map::view::refusal`].
+fn refusal(id: i32, items: &[Item]) -> Option<String> {
+    let paths: Vec<&Path> = items.iter().map(|i| i.path.as_path()).collect();
+    follows_the_map(id).then(|| crate::map::view::refusal(&paths)).flatten()
 }
 
 /// Works out each mode's saving on a thread and fills it into the open menu.
@@ -788,7 +823,24 @@ pub fn run_command(what: &str, items: &[Item]) {
     }
 }
 
+/// [`run_command`] for files that were typed by name on Free up. What part the map of Explore
+/// was left with says nothing about them.
+pub fn run_by_name(what: &str, items: &[Item]) {
+    with(|l| l.by_name = true);
+    run_command(what, items);
+    with(|l| l.by_name = false);
+}
+
+/// Actions that change everything in the items they are for.
+const CHANGES_ALL: [&str; 4] = ["recycle", "erase", "pack", "unpack"];
+
+/// Every way to act on files of a list ends here: its menu, keys, buttons and typed commands.
 fn run(id: i32, what: &str, items: &[Item]) {
+    if CHANGES_ALL.contains(&what)
+        && let Some(why) = refusal(id, items)
+    {
+        return status(why);
+    }
     match what {
         "name" => {
             let names: Vec<_> = items.iter().map(|i| i.path.file_name().unwrap_or(i.path.as_os_str()).to_string_lossy()).collect();
@@ -813,10 +865,14 @@ fn run(id: i32, what: &str, items: &[Item]) {
             }
         }
         "shrink-list" => {
-            let files = list(id).map(|l| l.shrink_files(items)).unwrap_or_default();
-            status(match crate::shrink_view::add_to_list(files.into_iter().map(|f| f.0).collect()) {
-                Ok(0) => "Already on the Shrink list.".into(),
-                Ok(n) => format!("Added {} to the Shrink list. Start it on the Shrink page.", plural(n, "file", "files")),
+            let files = files_to_shrink(id, items);
+            if files.is_empty()
+                && let Some(why) = refusal(id, items)
+            {
+                return status(why);
+            }
+            status(match crate::shrink_view::ask_for(files.into_iter().map(|f| f.0).collect()) {
+                Ok(n) => format!("{} to shrink. Choose how, then press Shrink.", plural(n, "file", "files")),
                 Err(e) => e,
             });
         }
@@ -858,14 +914,24 @@ fn run(id: i32, what: &str, items: &[Item]) {
         }
         other => {
             if let Some(mode) = Mode::from_id(other) {
-                let files: Vec<(PathBuf, u64)> = list(id)
-                    .map(|l| l.shrink_files(items))
-                    .unwrap_or_else(|| items.iter().filter(|i| !i.is_dir).map(|i| (i.path.clone(), i.size)).collect());
+                let files = files_to_shrink(id, items);
+                if files.is_empty()
+                    && let Some(why) = refusal(id, items)
+                {
+                    return status(why);
+                }
+                let deletes = crate::shrink_view::deletes_originals(&files, mode);
                 let msg = match crate::shrink_view::start_files(files, mode) {
-                    Ok(n) => format!(
-                        "{}: {} sent to the shrink queue. Follow it on the Shrink tab; History can undo each one.",
+                    Ok((n, waits)) => format!(
+                        "{}: {} {}. {}",
                         mode.label(),
-                        plural(n, "file", "files")
+                        plural(n, "file", "files"),
+                        if waits { "waiting in line, see the Schedule page" } else { "sent to be shrunk" },
+                        if deletes {
+                            "Tight-disk mode is on: files that lose no quality cannot be undone."
+                        } else {
+                            "History can undo each one."
+                        }
                     ),
                     Err(e) => e,
                 };

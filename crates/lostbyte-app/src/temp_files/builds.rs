@@ -1,6 +1,6 @@
 //! Build folders a developer's tools can make again: Cargo's `target` and npm's
 //! `node_modules`. Found in the last scan (no disk walk) and deleted for good when ticked on
-//! the Temporary files page.
+//! the Free up page.
 //!
 //! A folder counts only with proof next to it that it can be rebuilt, and never inside
 //! installed programs or a program's own data, where a `node_modules` is part of the program.
@@ -39,8 +39,8 @@ impl Kind {
 
     pub fn note(self) -> &'static str {
         match self {
-            Kind::Cargo => "Rust build output. The next build takes longer. Keeps files your programs left next to them, but not files inside Cargo's own folders, like deps or doc.",
-            Kind::Node => "Installed packages, with any files you changed or added in them. Your package manager's install command brings the originals back.",
+            Kind::Cargo => "Rust build output",
+            Kind::Node => "Installed packages",
         }
     }
 
@@ -430,6 +430,40 @@ mod tests {
         // Also when the scan starts inside such a folder.
         let inside = ["package.json", "package-lock.json", "node_modules/x/index.js"];
         assert!(names(r"C:\Program Files\Tool", &inside).is_empty());
+    }
+
+    /// A proof by trying everything: all ways to put these folders into each other, up to five deep,
+    /// each with everything that would make a build folder of it.
+    #[cfg(windows)]
+    #[test]
+    fn no_build_folder_is_ever_part_of_windows_or_a_program() {
+        use lostbyte_core::classify::{Label, Places, Rules, path_label_with};
+        const NAMES: [&str; 8] = ["Windows", "Program Files", "AppData", "Users", ".cargo", "code", "target", "node_modules"];
+        const PROOF: [&str; 5] = ["Cargo.toml", "package.json", "yarn.lock", "CACHEDIR.TAG", "a.bin"];
+        let rules = Rules::compile(lostbyte_core::classify::rules::BUILT_IN, &Places::standard('C')).0;
+        let (mut ways, mut found) = (0, 0);
+        for depth in 1..=5u32 {
+            for mut way in 0..NAMES.len().pow(depth) {
+                let mut files: Vec<String> = PROOF.iter().map(|f| (*f).to_string()).collect();
+                let mut at = String::new();
+                for _ in 0..depth {
+                    at = format!("{at}{}/", NAMES[way % NAMES.len()]);
+                    way /= NAMES.len();
+                    files.extend(PROOF.iter().map(|f| format!("{at}{f}")));
+                }
+                let files: Vec<&str> = files.iter().map(String::as_str).collect();
+                let all = find(&tree(r"C:\", &files));
+                for f in &all {
+                    assert!(!in_off_limits(&f.path), "{}", f.path.display());
+                    let label = path_label_with(&rules, &f.path);
+                    assert!(!matches!(label, Label::Windows | Label::Program), "{} is {label:?}", f.path.display());
+                    assert!(all.iter().all(|o| o == f || !f.path.starts_with(&o.path)), "one inside another");
+                }
+                ways += 1;
+                found += all.len();
+            }
+        }
+        assert!(ways == 37_448 && found > 5000, "{ways} {found}");
     }
 
     fn put(p: PathBuf) -> PathBuf {

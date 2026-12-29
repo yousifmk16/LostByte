@@ -4,7 +4,7 @@
 //! estimates go through the engine's `queue::Registry::plan` (in parallel); videos keep their
 //! ffprobe result so a preset change can re-estimate without probing again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -230,17 +230,29 @@ pub struct Item {
     pub user_override: Option<bool>,
     /// See [`Found::done`].
     pub done: bool,
+    /// What to say about it when the last run left it as it was.
+    pub tried: Option<String>,
+    /// A run that is going, was stopped or waits will shrink it: it cannot be asked for again.
+    pub queued: bool,
 }
 
 impl Item {
     /// `found` with its estimated size, ticked.
     fn new(found: Found, after: u64) -> Item {
         let video = found.origin.map(|o| Box::new(VideoItemData { origin: Some(o), ..Default::default() }));
-        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done }
+        Item { path: found.path, rel: found.rel, size: found.size, after, selected: true, video, warn_kind: 0, user_override: None, done: found.done, tried: None, queued: false }
     }
 
     pub fn saving(&self) -> u64 {
         self.size.saturating_sub(self.after)
+    }
+    /// The next run takes it.
+    pub fn ticked(&self) -> bool {
+        self.selected && !self.queued
+    }
+    /// LostByte ticks it by itself: worth shrinking, nothing is lost, and it belongs to no game or app.
+    pub fn suggested(&self) -> bool {
+        !self.done && self.tried.is_none() && self.after < self.size && self.origin().is_none() && self.warnings().is_empty()
     }
     pub fn probe(&self) -> Option<&ProbeInfo> {
         self.video.as_ref().and_then(|v| v.probe.as_ref())
@@ -295,8 +307,15 @@ impl Group {
     pub fn after(&self) -> u64 {
         self.items.iter().map(|i| i.after).sum()
     }
+    /// Whether a ticked `item` really goes into the queue.
+    pub fn takes(&self, item: &Item) -> bool {
+        self.kind == Kind::Video
+            || self.explicit
+            || matches!(self.kind, Kind::Pdf | Kind::Png)
+            || worth_it(item.size, item.after, self.min_saving)
+    }
     pub fn selected_items(&self) -> impl Iterator<Item = &Item> {
-        self.items.iter().filter(|i| i.selected)
+        self.items.iter().filter(|i| i.ticked())
     }
     fn sort(&mut self) {
         if self.kind == Kind::Video {
@@ -390,6 +409,11 @@ pub fn collect(tree: &Tree, labels: &Labels, opts: &Options) -> Collected {
     let mut stack: Vec<(NodeId, PathBuf, String, bool)> =
         vec![(root, root_path, String::new(), root_lbl == Label::Program)];
     let excluded = opts.exclude_matcher();
+    // The scan can be of a folder that is left out, or of one inside it. Over several drives
+    // only a name stands there.
+    if !tree.virtual_root && excluded.matches(&stack[0].1) {
+        return out;
+    }
     while let Some((dir, dir_path, dir_rel, in_program)) = stack.pop() {
         for id in tree.children(dir) {
             let node = tree.node(id);
@@ -451,7 +475,8 @@ fn join_rel(parent: &str, name: &str) -> String {
     if parent.is_empty() {
         name.to_string()
     } else {
-        format!("{parent}\\{name}")
+        // A drive's own name ends with one: "C:\".
+        format!("{}\\{name}", parent.trim_end_matches('\\'))
     }
 }
 
@@ -841,7 +866,7 @@ pub fn reestimate_photos(group: &mut Group, ratio: f64) {
     group.sort();
 }
 
-/// Applies a new minimum-saving threshold in place without reloading the Shrink page.
+/// Applies a new minimum-saving threshold in place without working out the plan again.
 pub fn reapply_min_saving(
     groups: &mut [Group],
     min_saving: f64,
@@ -862,7 +887,7 @@ fn scaled(size: u64, ratio: f64) -> u64 {
     (size as f64 * ratio.clamp(0.0, 1.0)).round() as u64
 }
 
-/// Instant zero-I/O estimate using fallback ratios so the Shrink page opens immediately.
+/// Instant zero-I/O estimate using fallback ratios so the pop-up opens immediately.
 /// No `ffprobe` spawns and no image header reads happen here.
 pub fn estimate_fast(
     collected: &Collected,
@@ -1133,12 +1158,7 @@ pub fn queue(groups: &[Group], page: VideoSettings) -> Vec<Job> {
         .filter(|g| g.runnable())
         .flat_map(|g| {
             g.selected_items()
-                .filter(|i| {
-                    g.kind == Kind::Video
-                        || g.explicit
-                        || matches!(g.kind, Kind::Pdf | Kind::Png)
-                        || worth_it(i.size, i.after, g.min_saving)
-                })
+                .filter(|i| g.takes(i))
                 .map(move |i| Job {
                     kind: g.kind,
                     path: i.path.clone(),
@@ -1161,10 +1181,33 @@ pub fn remove_path(groups: &mut [Group], path: &Path) {
     }
 }
 
+/// A run left `path` as it was: it is no longer ticked or suggested, but can be ticked again.
+pub fn mark_tried(groups: &mut [Group], path: &Path, note: String) {
+    for i in groups.iter_mut().flat_map(|g| &mut g.items).filter(|i| i.path == path) {
+        i.selected = false;
+        i.user_override = Some(false);
+        i.tried = Some(note.clone());
+    }
+}
+
+/// Marks the files of `queued` (paths as [`norm_path`] writes them), and only those. Their ticks
+/// stay as they are, for when a file leaves the queue without being shrunk.
+pub fn mark_queued(groups: &mut [Group], queued: &std::collections::HashSet<PathBuf>) {
+    for i in groups.iter_mut().flat_map(|g| &mut g.items) {
+        i.queued = !queued.is_empty() && queued.contains(&norm_path(&i.path));
+    }
+}
+
+/// The file at `path` no longer waits.
+pub fn release(groups: &mut [Group], path: &Path) {
+    groups.iter_mut().flat_map(|g| &mut g.items).filter(|i| i.path == path).for_each(|i| i.queued = false);
+}
+
 /// Removes what is no longer on disk at `deleted` or inside those folders.
 pub fn remove_deleted(groups: &mut [Group], deleted: &[PathBuf]) {
+    let deleted: HashSet<&Path> = deleted.iter().map(PathBuf::as_path).collect();
     for g in groups {
-        g.items.retain(|i| !(deleted.iter().any(|p| i.path.starts_with(p)) && is_gone(&i.path)));
+        g.items.retain(|i| !(i.path.ancestors().any(|p| deleted.contains(p)) && is_gone(&i.path)));
     }
 }
 
@@ -1173,6 +1216,22 @@ mod tests {
     use super::*;
     use lostbyte_core::classify;
     use lostbyte_core::tree::{NO_PARENT, RawEntry};
+
+    #[test]
+    fn many_deletes_leave_a_very_long_list_quickly() {
+        let there = tempfile::tempdir().unwrap();
+        std::fs::write(there.path().join("kept.avi"), b"x").unwrap();
+        let path = |i: usize| there.path().join(format!("d{}", i / 100)).join(format!("f{i}.avi"));
+        let item = |path: PathBuf| Item::new(Found { path, rel: String::new(), size: 1, origin: None, done: false }, 0);
+        let items = (0..100_000).map(|i| item(path(i))).chain([item(there.path().join("kept.avi"))]).collect();
+        let mut groups = [Group { kind: Kind::Video, items, selected: true, unavailable: None, already_small: 0, min_saving: 0.0, explicit: false }];
+        let mut deleted: Vec<PathBuf> = (0..2000).map(path).collect();
+        deleted.push(there.path().join("kept.avi"));
+        let t = std::time::Instant::now();
+        remove_deleted(&mut groups, &deleted);
+        assert_eq!(groups[0].items.len(), 98_001);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    }
 
     fn entry(name: &str, parent: NodeId, size: u64, is_dir: bool, modified: i64) -> RawEntry {
         RawEntry {
@@ -1290,6 +1349,8 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
+            queued: false,
         };
         let mut groups = vec![
             finish_group(
@@ -1370,6 +1431,20 @@ mod tests {
         assert_eq!(c.groups[Kind::Video.index()].len(), 1);
     }
 
+    /// The files right in the folder that was scanned count too, not only those in its folders.
+    #[test]
+    fn a_scan_of_a_folder_that_is_left_out_offers_nothing() {
+        let tree = Tree::build(vec![entry("/data/Photos", NO_PARENT, 0, true, 0), entry("a.jpg", 0, 4 * MB, false, OLD)], 0);
+        let offered = |left_out: &[&str]| {
+            let exclude = left_out.iter().map(PathBuf::from).collect();
+            collect(&tree, &Labels::default(), &Options { exclude, ..Options::default() }).total_files()
+        };
+        assert_eq!(offered(&[]), 1);
+        assert_eq!(offered(&["/data/Photos"]), 0);
+        assert_eq!(offered(&["/data"]), 0);
+        assert_eq!(offered(&["/data/Photos/Old", "/data/Photo"]), 1);
+    }
+
     #[test]
     fn min_saving_option_filters_the_plan() {
         let item = |name: &str, size: u64, after: u64| Item {
@@ -1382,6 +1457,8 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
+            queued: false,
         };
         let g = finish_group(Kind::Jpeg, vec![item("a", 100, 92), item("b", 100, 70)], None, 0.05, 0, false);
         assert_eq!((g.items.len(), g.already_small), (2, 0));
@@ -1617,6 +1694,8 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
+            queued: false,
         };
         apply_video_tradeoff(&mut item, VideoSettings { mode: 4, ..page() }, 0.10);
         assert!(!item.selected, "warned video starts unchecked");
@@ -1645,6 +1724,8 @@ mod tests {
             warn_kind: 0,
             user_override: None,
             done: false,
+            tried: None,
+            queued: false,
         };
         assert_eq!(item.settings(page()).tuning, Tuning { kind: VideoKind::Game, ..Tuning::default() });
         item.video.as_mut().unwrap().own = OwnSettings { mode: Some(0), lower_fps: Some(true), ..OwnSettings::default() };
@@ -1666,6 +1747,8 @@ mod tests {
             warn_kind: 0,
             user_override: ov,
             done: false,
+            tried: None,
+            queued: false,
         };
         let mut jpeg_g = Group {
             kind: Kind::Jpeg,

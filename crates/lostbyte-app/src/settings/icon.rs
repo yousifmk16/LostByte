@@ -7,14 +7,14 @@ use slint::{Image, Rgba8Pixel, SharedPixelBuffer};
 
 fn png_bytes(palette_id: &str) -> &'static [u8] {
     match palette_id {
+        "graphite" => include_bytes!("../../assets/icons/graphite.png"),
         "midnight" => include_bytes!("../../assets/icons/midnight.png"),
         "nord" => include_bytes!("../../assets/icons/nord.png"),
         "ember" => include_bytes!("../../assets/icons/ember.png"),
         "neon" => include_bytes!("../../assets/icons/neon.png"),
         "forest" => include_bytes!("../../assets/icons/forest.png"),
-        "daylight" => include_bytes!("../../assets/icons/daylight.png"),
         "contrast" => include_bytes!("../../assets/icons/contrast.png"),
-        _ => include_bytes!("../../assets/icons/graphite.png"),
+        _ => include_bytes!("../../assets/icons/tide.png"),
     }
 }
 
@@ -68,37 +68,6 @@ pub fn slint_image(palette_id: &str, size_px: u32) -> Image {
     Image::from_rgba8(buf)
 }
 
-fn wordmark_png_bytes(dark: bool) -> &'static [u8] {
-    if dark {
-        include_bytes!("../../assets/wordmark_dark.png")
-    } else {
-        include_bytes!("../../assets/wordmark_light.png")
-    }
-}
-
-pub fn decode_wordmark_rgba(dark: bool, height_px: u32) -> Option<(Vec<u8>, u32, u32)> {
-    let img = image::load_from_memory_with_format(wordmark_png_bytes(dark), image::ImageFormat::Png)
-        .ok()?
-        .into_rgba8();
-    let target_h = height_px.clamp(20, 160);
-    let img = if img.height() != target_h {
-        let target_w = ((img.width() as f32 * target_h as f32 / img.height() as f32).round() as u32).max(1);
-        resize(&img, target_w, target_h, FilterType::Lanczos3)
-    } else {
-        img
-    };
-    let (w, h) = img.dimensions();
-    Some((img.into_raw(), w, h))
-}
-
-pub fn wordmark_slint_image(dark: bool, height_px: u32) -> Image {
-    let Some((rgba, w, h)) = decode_wordmark_rgba(dark, height_px) else {
-        return Image::default();
-    };
-    let buf = SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(&rgba, w, h);
-    Image::from_rgba8(buf)
-}
-
 #[cfg(windows)]
 pub fn winit_icons(
     palette_id: &str,
@@ -135,16 +104,6 @@ mod tests {
             assert_eq!((sw, sh), (32, 32), "{}", p.id);
             assert_eq!(s32[3], 0, "{} 32px corner should be transparent", p.id);
             assert_eq!(s32[((16 * 32 + 16) * 4) + 3], 255, "{} 32px center should be opaque", p.id);
-        }
-    }
-
-    #[test]
-    fn both_wordmarks_decode_with_transparent_corner() {
-        for dark in [true, false] {
-            let (rgba, w, h) = decode_wordmark_rgba(dark, 28).expect("wordmark");
-            assert_eq!(h, 28);
-            assert!(w > h * 3, "expected wide wordmark, got {w}x{h}");
-            assert_eq!(rgba[3], 0, "dark={dark} top-left corner should be transparent");
         }
     }
 }

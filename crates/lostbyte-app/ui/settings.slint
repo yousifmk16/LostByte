@@ -4,7 +4,6 @@ import { FocusRing, Theme, ThemedButton, Card, Enter } from "theme.slint";
 export struct PaletteInfo {
     id: string,
     name: string,
-    dark: bool,
     canvas: color,
     surface: color,
     panel: color,
@@ -23,14 +22,16 @@ export struct AccentInfo {
 export global Prefs {
     in property <[PaletteInfo]> palettes;
     in property <[AccentInfo]> accents;
-    in-out property <string> palette: "graphite";
+    in-out property <string> palette: "tide";
+    // 0 follow Windows, 1 light, 2 dark; every palette has both.
+    in-out property <int> appearance: 0;
     in-out property <string> accent: "palette";
     in-out property <int> motion: 0;
     in-out property <float> animation-speed: 1;
     in-out property <float> ui-scale: 1;
     in-out property <int> density: 1;
     in-out property <int> font: 0;
-    out property <string> font-family: font == 1 ? "Inter" : font == 2 ? "Geist" : font == 3 ? "IBM Plex Sans" : font == 4 ? "Figtree" : font == 5 ? "Segoe UI Variable Text" : "Manrope";
+    out property <string> font-family: font == 1 ? "Manrope" : font == 2 ? "Inter" : font == 3 ? "Geist" : font == 4 ? "IBM Plex Sans" : font == 5 ? "Figtree" : font == 6 ? "Segoe UI Variable Text" : "Mona Sans VF";
     in-out property <string> default-path;
     in-out property <bool> start-with-last-scan: true;
     in-out property <bool> remember-tab;
@@ -46,10 +47,7 @@ export global Prefs {
     out property <int> cpu-threads: max(1, round(cpu-cores * cpu-percent / 100));
     // Shows manual CRF quality, encoding speed preset, and audio bitrate controls on Shrink.
     in-out property <bool> shrink-expert: false;
-    // Analyze splits (shares; see Settings::split_top in Rust). Saved through changed().
-    in-out property <float> split-top: 0.8;
-    in-out property <float> split-tree: 0.66;
-    in-out property <float> split-side: 0.5;
+    in-out property <float> split-list: 0.36;
     in property <string> settings-path;
     in property <string> save-note;
     in property <string> memory-text;
@@ -153,6 +151,8 @@ export component Slider inherits Rectangle {
         }
     }
     fs := FocusScope {
+        // It lies over the touch area and would take the first click for itself.
+        focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
             if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.nudge(-root.step); return accept; }
@@ -204,6 +204,8 @@ export component Toggle inherits Rectangle {
         clicked => { fs.focus(); root.flip(); }
     }
     fs := FocusScope {
+        // It lies over the touch area and would take the first click for itself.
+        focus-on-click: false;
         enabled: root.enabled;
         key-pressed(e) => {
             if (e.text == " " || e.text == "\n") { root.flip(); return accept; }
@@ -220,7 +222,7 @@ export component Segmented inherits Rectangle {
     callback picked(int);
     property <length> seg-w: (self.width - 6px) / max(1, options.length);
 
-    min-width: options.length * 92px;
+    min-width: options.length * 104px;
     height: 34px;
     border-radius: 10px;
     background: Theme.c.surface;
@@ -268,11 +270,11 @@ export component Segmented inherits Rectangle {
 
 component SectionTitle inherits Text {
     in property <string> title;
-    text: root.title.to-uppercase();
-    font-size: Theme.font-small;
+    text: root.title;
+    font-size: Theme.font-title;
     font-weight: 700;
-    letter-spacing: 0.8px;
-    color: Theme.text-muted;
+    letter-spacing: 0px;
+    color: Theme.text;
 }
 
 component Row inherits Rectangle {
@@ -431,7 +433,7 @@ component AccentDot inherits Rectangle {
 
 export component SettingsPage inherits Rectangle {
     callback changed();
-    callback about();
+    in property <string> app-version;
 
     ScrollView {
         width: parent.width;
@@ -449,23 +451,11 @@ export component SettingsPage inherits Rectangle {
                         horizontal-stretch: 1;
                         spacing: 4px;
                         Text {
-                            text: "Settings";
-                            font-size: Theme.font-heading + 6px;
-                            font-weight: 700;
-                            color: Theme.text;
-                        }
-                        Text {
+                            vertical-stretch: 1;
+                            vertical-alignment: center;
                             text: Prefs.save-note != "" ? Prefs.save-note : "Changes apply right away and are saved automatically.";
                             color: Theme.text-muted;
                             font-size: Theme.font-body;
-                        }
-                    }
-                    VerticalLayout {
-                        alignment: center;
-                        ThemedButton {
-                            text: "About LostByte";
-                            width: self.min-width;
-                            clicked => { root.about(); }
                         }
                     }
                     VerticalLayout {
@@ -483,7 +473,22 @@ export component SettingsPage inherits Rectangle {
                         VerticalLayout {
                             padding: 20px;
                             spacing: 12px;
-                            SectionTitle { title: "Color palette"; }
+                            SectionTitle { title: "Colors"; }
+                            Row {
+                                title: "Light or dark";
+                                hint: "Every color theme below has both.";
+                                Segmented {
+                                    width: 390px;
+                                    options: ["Like Windows", "Light", "Dark"];
+                                    accessible-name: "Light or dark";
+                                    index: Prefs.appearance;
+                                    picked(i) => {
+                                        Prefs.appearance = i;
+                                        Prefs.changed();
+                                    }
+                                }
+                            }
+                            Divider { }
                             palette-wrap := Rectangle {
                                 property <int> per-row: max(1, floor(self.width / 152px));
                                 height: ceil(Prefs.palettes.length / self.per-row) * 116px;
@@ -517,8 +522,8 @@ export component SettingsPage inherits Rectangle {
                             }
                             Divider { }
                             Row {
-                                title: "Interface size";
-                                hint: "Scales the whole window: " + round(Prefs.ui-scale * 100) + "%. Applies after a restart.";
+                                title: "Interface size: " + round(Prefs.ui-scale * 100) + "%";
+                                hint: "Scales the whole window. Applies after a restart.";
                                 Slider {
                                     width: 240px;
                                     minimum: 0.75;
@@ -536,7 +541,7 @@ export component SettingsPage inherits Rectangle {
                                 title: "Density";
                                 hint: "Row height in lists.";
                                 Segmented {
-                                    width: 320px;
+                                    width: 390px;
                                     options: ["Compact", "Comfortable", "Spacious"];
                                     accessible-name: "Density";
                                     index: Prefs.density;
@@ -548,10 +553,9 @@ export component SettingsPage inherits Rectangle {
                             }
                             Row {
                                 title: "Font";
-                                hint: "Used for all text in the window.";
                                 Segmented {
-                                    width: 540px;
-                                    options: ["Manrope", "Inter", "Geist", "IBM Plex", "Figtree", "Segoe UI"];
+                                    width: 740px;
+                                    options: ["Mona Sans", "Manrope", "Inter", "Geist", "IBM Plex", "Figtree", "Segoe UI"];
                                     accessible-name: "Font";
                                     index: Prefs.font;
                                     picked(i) => {
@@ -710,9 +714,10 @@ export component SettingsPage inherits Rectangle {
                             spacing: 12px;
                             SectionTitle { title: "Safety and performance"; }
                             Row {
-                                title: "Confirm before deleting or moving files";
+                                title: "Ask before moving files to the Recycle Bin";
+                                hint: "LostByte always asks before it deletes something for good.";
                                 Toggle {
-                                    accessible-name: "Confirm before deleting or moving files";
+                                    accessible-name: "Ask before moving files to the Recycle Bin";
                                     checked: Prefs.confirm-before-delete;
                                     toggled(v) => {
                                         Prefs.confirm-before-delete = v;
@@ -734,7 +739,7 @@ export component SettingsPage inherits Rectangle {
                             Row {
                                 title: "CPU use for shrinking";
                                 hint: Prefs.cpu-percent + "% of the PC (about " + Prefs.cpu-threads + " of " + Prefs.cpu-cores + " threads, detected automatically for this PC), at low priority. "
-                                    + "Each shrink starts here; the slider on the Shrink page changes it while one runs.";
+                                    + "Each shrink starts here; the CPU button in the box at the bottom changes it while one runs.";
                                 Slider {
                                     width: 240px;
                                     minimum: 1;
@@ -751,10 +756,10 @@ export component SettingsPage inherits Rectangle {
                             }
                             Divider { }
                             Row {
-                                title: "Expert mode on Shrink page";
-                                hint: "Shows manual CRF quality, encoding speed preset, and audio bitrate controls in the Shrink options rail.";
+                                title: "Expert mode for shrinking";
+                                hint: "Shows video quality (CRF), encoding speed and audio bitrate when you press Shrink.";
                                 Toggle {
-                                    accessible-name: "Expert mode on Shrink page";
+                                    accessible-name: "Expert mode for shrinking";
                                     checked: Prefs.shrink-expert;
                                     toggled(v) => {
                                         Prefs.shrink-expert = v;
@@ -764,7 +769,7 @@ export component SettingsPage inherits Rectangle {
                             }
                             Divider { }
                             Row {
-                                title: "Updates";
+                                title: "Updates · LostByte " + root.app-version;
                                 hint: UpdateState.status-text;
                                 ThemedButton {
                                     text: UpdateState.action-label;

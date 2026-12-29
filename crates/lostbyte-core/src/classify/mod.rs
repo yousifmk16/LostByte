@@ -8,16 +8,19 @@
 //! out only when asked ([`runtimes::what_breaks`]).
 
 pub mod installed;
+pub mod needed;
 pub mod rules;
 pub mod runtimes;
 pub mod store;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use rayon::prelude::*;
 
 use crate::tree::{NO_PARENT, NodeId, Tree};
 pub use installed::Installed;
+pub use needed::Needed;
 pub use rules::{Places, Rules};
 pub use runtimes::Runtime;
 
@@ -221,6 +224,19 @@ struct Frame {
     drive_root: bool,
 }
 
+/// What one part of a level gave: the folders to go into, file labels and anchors.
+#[derive(Default)]
+struct Found {
+    next: Vec<Frame>,
+    files: Vec<(NodeId, u8)>,
+    anchors: Vec<(NodeId, u32)>,
+}
+
+fn as_atomic(labels: &mut [u8]) -> &[AtomicU8] {
+    // SAFETY: an AtomicU8 has the layout of a u8, and the exclusive borrow lasts as long.
+    unsafe { &*(std::ptr::from_mut(labels) as *const [AtomicU8]) }
+}
+
 impl Pass<'_> {
     fn run(&self, labels: &mut [u8], file_labels: &mut HashMap<NodeId, u8>, anchors: &mut HashMap<NodeId, u32>) {
         let tree = self.tree;
@@ -236,9 +252,27 @@ impl Pass<'_> {
         } else {
             self.start(root, &mut stack, labels, anchors);
         }
+        // Level by level: folders of one level do not need each other, and their items lie side by
+        // side in the tree, so each name block is unpacked only a few times.
+        let cells = as_atomic(labels);
+        while !stack.is_empty() {
+            let done: Vec<Found> = stack.par_chunks(128).map(|frames| self.level(frames, cells)).collect();
+            stack = Vec::new();
+            for d in done {
+                stack.extend(d.next);
+                file_labels.extend(d.files);
+                anchors.extend(d.anchors);
+            }
+        }
+    }
+
+    /// Labels what lies directly in `frames`.
+    fn level(&self, frames: &[Frame], labels: &[AtomicU8]) -> Found {
+        let tree = self.tree;
+        let mut found = Found::default();
         let mut lower = String::new();
         let mut next = Vec::new();
-        while let Some(f) = stack.pop() {
+        for f in frames {
             let live = self.rules.live(&f.at);
             for c in tree.children(f.id) {
                 let node = tree.node(c);
@@ -257,7 +291,7 @@ impl Pass<'_> {
                         label = Label::Windows;
                     }
                     if label != f.label {
-                        file_labels.insert(c, label as u8);
+                        found.files.push((c, label as u8));
                     }
                     continue;
                 }
@@ -276,7 +310,7 @@ impl Pass<'_> {
                     label = h.label;
                     if h.owner != NO_OWNER {
                         owner = h.owner;
-                        anchors.insert(c, h.owner);
+                        found.anchors.push((c, h.owner));
                     }
                 }
                 if let Some(&o) = self.found.get(&c)
@@ -284,14 +318,15 @@ impl Pass<'_> {
                 {
                     label = Label::Runtime;
                     owner = o;
-                    anchors.insert(c, o);
+                    found.anchors.push((c, o));
                 }
                 if let Some(di) = tree.dir_index(c) {
-                    labels[di] = label as u8;
+                    labels[di].store(label as u8, Ordering::Relaxed);
                 }
-                stack.push(Frame { id: c, label, owner, at, drive_root: false });
+                found.next.push(Frame { id: c, label, owner, at, drive_root: false });
             }
         }
+        found
     }
 
     /// Whether a tool found at `dir` is a program's own copy rather than a shared one: it lies

@@ -13,14 +13,23 @@ mod crash;
 mod filetype;
 mod drop_files;
 mod finder;
+mod choices;
+mod cleanup;
+mod gain;
 mod folder_picker;
+mod frames;
 mod history_view;
 mod lists;
+mod map;
 #[cfg(test)]
 mod list_scroll_tests;
+#[cfg(test)]
+mod shell_tests;
+#[cfg(test)]
+mod map_tests;
 mod places;
 mod preview;
-mod render;
+mod recycle_bin;
 mod rows;
 mod scan_task;
 mod selection;
@@ -41,13 +50,14 @@ use std::time::{Duration, Instant};
 use lostbyte_core::classify::Labels;
 use lostbyte_core::format;
 use lostbyte_core::tree::{NodeId, Tree};
-use lostbyte_core::treemap::{self, Block};
-use slint::{ComponentHandle, Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use lostbyte_core::treemap;
+use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use crate::filetype::{Bucket, bucket_for_ext};
+use crate::map::motion::Way;
 use crate::rows::TreeModel;
 use crate::scan_task::{Derived, Outcome, Running};
-use crate::settings::Settings;
+use crate::settings::{Mode, Settings};
 use crate::settings::view::{Env, View};
 
 struct App {
@@ -59,18 +69,15 @@ struct App {
     labels: Arc<Labels>,
     /// Folder the treemap shows.
     focus: NodeId,
-    /// Last treemap layout, in physical pixels, for hover and double-click.
-    blocks: Vec<Block>,
-    last_hover: Option<NodeId>,
+    map: map::view::State,
     /// Physical pixels per logical pixel at the last render.
     scale: f32,
     running: Option<Running>,
     progress_timer: Timer,
     /// The scan thread drops its result here, then wakes the UI thread.
     inbox: Arc<Mutex<Option<Outcome>>>,
-    style: render::Style,
+    show_hidden: bool,
     motion: f32,
-    zoom_timer: Rc<Timer>,
     /// Lets rows shown by opening a folder slide in a moment after they are added.
     fresh_timer: Timer,
     /// Debounces the search box.
@@ -83,6 +90,8 @@ struct App {
     biggest: Vec<NodeId>,
     biggest_visible: Vec<NodeId>,
     biggest_all: Vec<NodeId>,
+    /// The rows of the two, until they are shown or the colors change.
+    biggest_items: [Vec<FileItem>; 2],
     biggest_model: Rc<VecModel<FileItem>>,
     /// Precomputed visible sizes when the tree contains hidden items.
     visible_sizes: Option<Arc<Vec<u64>>>,
@@ -108,22 +117,20 @@ enum Zoom {
 }
 
 impl App {
-    fn new(model: Rc<TreeModel>, style: render::Style, motion: f32) -> Shared {
+    fn new(model: Rc<TreeModel>, show_hidden: bool, motion: f32) -> Shared {
         Rc::new(RefCell::new(App {
             model,
             tree: None,
             kinds: Rc::default(),
             labels: Arc::default(),
             focus: 0,
-            blocks: Vec::new(),
-            last_hover: None,
+            map: map::view::State::default(),
             scale: 1.0,
             running: None,
             progress_timer: Timer::default(),
             inbox: Arc::new(Mutex::new(None)),
-            style,
+            show_hidden,
             motion,
-            zoom_timer: Rc::new(Timer::default()),
             fresh_timer: Timer::default(),
             search_timer: Timer::default(),
             found: Vec::new(),
@@ -131,6 +138,7 @@ impl App {
             biggest: Vec::new(),
             biggest_visible: Vec::new(),
             biggest_all: Vec::new(),
+            biggest_items: Default::default(),
             biggest_model: Rc::new(VecModel::default()),
             visible_sizes: None,
             has_hidden: false,
@@ -151,8 +159,7 @@ impl App {
         self.kinds = Rc::default();
         self.labels = Arc::default();
         self.visible_sizes = None;
-        self.blocks.clear();
-        self.blocks.shrink_to_fit();
+        self.map.forget();
 
         d.kinds.shrink_to_fit();
         self.kinds = Rc::new(d.kinds);
@@ -166,6 +173,7 @@ impl App {
         self.has_hidden = d.hidden_bytes > 0 || self.visible_sizes.is_some();
         self.biggest_visible = d.biggest_visible;
         self.biggest_all = if self.has_hidden { d.biggest_all } else { Vec::new() };
+        self.biggest_items = d.biggest_items;
         self.breakdown = d.breakdown;
         self.tree = (!tree.is_empty()).then_some(tree);
         self.last_treemap_size = (0, 0);
@@ -173,6 +181,16 @@ impl App {
 }
 
 type Shared = Rc<RefCell<App>>;
+
+/// Lets this thread, which draws the window, go before those of a scan, which use every core.
+fn draw_first() {
+    #[cfg(windows)]
+    // SAFETY: plain Win32 calls on this very thread.
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
 
 fn main() -> Result<(), slint::PlatformError> {
     #[cfg(windows)]
@@ -186,6 +204,7 @@ fn main() -> Result<(), slint::PlatformError> {
         return Ok(());
     }
     let launched = Instant::now();
+    draw_first();
     crash::install();
     let dir = settings::store::default_dir();
     let (prefs, load_note) = match dir.as_deref() {
@@ -197,24 +216,34 @@ fn main() -> Result<(), slint::PlatformError> {
         // SAFETY: still single-threaded; nothing else reads the environment yet.
         unsafe { std::env::set_var("SLINT_SCALE_FACTOR", f.to_string()) };
     }
-    settings::window::select_backend(&prefs.palette, settings::palette::palette(&prefs.palette).dark);
+    settings::window::select_backend(&prefs.palette, settings::view::title_theme(&prefs));
 
+    filetype::set_dark(prefs.dark());
     let ui = AppWindow::new()?;
     let drop_weak = ui.as_weak();
+    let view_slot: Rc<std::cell::OnceCell<Rc<View>>> = Rc::default();
+    let themed = view_slot.clone();
     size_guard::install(ui.window(), move |event| {
         let Some(ui) = drop_weak.upgrade() else { return };
         if let size_guard::DropEvent::Maximized(is_max) = event {
             ui.set_window_maximized(is_max);
             return;
         }
-        if ui.get_page() != 1 {
+        if let size_guard::DropEvent::ThemeChanged = event {
+            // Later: the window is still handling the change.
+            let view = themed.get().cloned();
+            Timer::single_shot(Duration::ZERO, move || {
+                if let Some(view) = view {
+                    view.system_theme_changed(&ui);
+                }
+            });
             return;
         }
         match event {
             size_guard::DropEvent::Hover => shrink_view::on_drop_hover(&ui, true),
             size_guard::DropEvent::Cancel => shrink_view::on_drop_hover(&ui, false),
             size_guard::DropEvent::Drop(path) => shrink_view::on_file_dropped(&ui, path),
-            size_guard::DropEvent::Maximized(_) => {}
+            size_guard::DropEvent::Maximized(_) | size_guard::DropEvent::ThemeChanged => {}
         }
     });
     // Frameless integrated title bar controls (drag, double-click maximize, min/max/close, 8-way resize).
@@ -310,6 +339,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
 
     let view = settings::view::connect(&ui, Env { dir });
+    let _ = view_slot.set(view.clone());
 
     if let settings::store::LoadNote::Corrupt(p) = &load_note {
         ui.global::<Prefs>().set_save_note(
@@ -325,24 +355,26 @@ fn main() -> Result<(), slint::PlatformError> {
     let auto_resume = args.iter().any(|a| a == "--auto-resume");
     shrink_view::set_auto_resume(auto_resume);
     let shrink_path = shell_menu::shrink_arg(&args);
-    let arg_path = shrink_path.clone().or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned());
+    let arg_path = shrink_path.clone().or_else(|| shell_menu::place_arg(&args));
     let start_path = arg_path
         .clone()
         .or_else(|| (!prefs.default_path.is_empty()).then(|| prefs.default_path.clone()))
         .unwrap_or_else(default_path);
+    ui.global::<Names>().on_places(|text| places::in_words(&text).into());
     ui.set_path(start_path.into());
     if prefs.remember_tab {
-        ui.set_page(prefs.last_page);
+        // The Schedule page is empty most of the time, and page 2 is gone.
+        ui.set_page(if matches!(prefs.last_page, 1 | 2) { 0 } else { prefs.last_page });
     }
-    // Screenshot hook: open page 0..4 right away.
-    if let Some(page) = std::env::var("LOSTBYTE_PAGE").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| (0..5).contains(p)) {
+    // Screenshot hook: open page 0, 1, 3 or 4 right away.
+    if let Some(page) = std::env::var("LOSTBYTE_PAGE").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| matches!(p, 0 | 1 | 3 | 4)) {
         ui.set_page(page);
     }
     if shrink_path.is_some() {
-        ui.set_page(1);
+        ui.set_page(0);
     }
 
-    let app = App::new(model, treemap_style(&prefs), prefs.motion_factor());
+    let app = App::new(model, prefs.show_hidden, prefs.motion_factor());
 
     ui.set_biggest(ModelRc::from(app.borrow().biggest_model.clone()));
     lists::connect(&ui);
@@ -353,7 +385,11 @@ fn main() -> Result<(), slint::PlatformError> {
     shrink_view::connect(&ui);
     updater::connect(&ui);
     temp_files_view::connect(&ui);
-    analyze_actions::connect(&ui, &app, &view);
+    map::view::connect(&ui, &app);
+    gain::connect(&ui);
+    cleanup::connect(&ui);
+    open_main_page(&ui, &view);
+    analyze_actions::connect(&ui, &view);
     shell_menu::connect(&ui);
     history_view::connect(&ui);
     preview::connect(&ui);
@@ -365,8 +401,14 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Started with a path (for example after "Restart as administrator"): scan right away.
     // Otherwise show the last scan of the default drive right away, if one was saved.
-    if let Some(path) = arg_path {
+    // "Shrink with LostByte" in Explorer opens the pop-up; a single file needs no scan for it.
+    if let Some(file) = shrink_path.as_ref().map(std::path::PathBuf::from).filter(|p| p.is_file()) {
+        shrink_view::show_files(&ui, vec![file]);
+    } else if let Some(path) = arg_path {
         start_scan(&ui, &app, &path);
+        if shrink_path.is_some() {
+            shrink_view::ask(&ui);
+        }
     } else if prefs.start_with_last_scan {
         load_cached(&ui, &app, &ui.get_path());
     }
@@ -407,21 +449,7 @@ fn log_first_frame(ui: &AppWindow, launched: Instant) {
     }
 }
 
-fn treemap_style(s: &Settings) -> render::Style {
-    let t = settings::palette::tokens(&s.palette, &s.accent);
-    render::Style {
-        cushion: s.treemap_style == settings::TreemapStyle::Cushion,
-        frames: s.treemap_frames,
-        by_age: s.treemap_color == settings::TreemapColor::Age,
-        background: [t.canvas.0, t.canvas.1, t.canvas.2],
-        now: now_secs(),
-        show_hidden: s.show_hidden,
-        // Set in physical pixels at each render (it follows the window scale).
-        header: 0.0,
-    }
-}
-
-/// Applies the Show hidden files switch to the tree rows, and leaves a treemap focus that just
+/// Applies the Show hidden and Windows files switch to the tree rows, and leaves a treemap focus that just
 /// went out of sight for the scan's top.
 fn show_hidden(ui: &AppWindow, app: &Shared, show: bool) {
     let (model, tree, focus) = {
@@ -432,7 +460,7 @@ fn show_hidden(ui: &AppWindow, app: &Shared, show: bool) {
     lists::refreshed(lists::TREE);
     if let Some(tree) = tree {
         if !show && std::iter::once(focus).chain(tree.ancestors(focus)).any(|id| tree.node(id).hidden) {
-            set_focus(ui, app, tree.root(), false);
+            map::view::show_folder(ui, app, tree.root(), Zoom::None);
         }
         show_biggest(app, &tree, show);
     }
@@ -460,7 +488,8 @@ fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
     } else {
         cached
     };
-    let items: Vec<FileItem> = ids.iter().map(|&id| finder::item(tree, &kinds, id)).collect();
+    let made = std::mem::take(&mut app.borrow_mut().biggest_items[usize::from(show_hidden)]);
+    let items: Vec<FileItem> = if made.len() == ids.len() { made.into_iter().map(finder::colored).collect() } else { ids.iter().map(|&id| finder::item(tree, &kinds, id)).collect() };
     let model = {
         let mut a = app.borrow_mut();
         a.biggest = ids;
@@ -472,30 +501,8 @@ fn fill_biggest(app: &Shared, tree: &Tree, show_hidden: bool) {
 /// Shows `id` from Biggest files or the search: selects it in the tree (opening its folders),
 /// and zooms the treemap to its folder.
 fn find(ui: &AppWindow, app: &Shared, id: NodeId) {
-    let (model, zoom, folder) = {
-        let a = app.borrow();
-        let Some(tree) = a.tree.as_ref() else { return };
-        let node = tree.node(id);
-        let folder = if node.is_dir || node.parent == lostbyte_core::tree::NO_PARENT { id } else { node.parent };
-        let zoom = if folder == a.focus {
-            Zoom::None
-        } else {
-            a.blocks
-                .iter()
-                .find(|b| b.node == folder)
-                .map(|b| Zoom::In(frac_of(&b.rect, ui.get_treemap_width() * a.scale, ui.get_treemap_height() * a.scale)))
-                .unwrap_or(Zoom::None)
-        };
-        (a.model.clone(), zoom, folder)
-    };
-    app.borrow_mut().focus = folder;
-    model.select(Some(id));
-    if let Some(row) = model.reveal(id) {
-        ui.invoke_scroll_to_row(row as i32);
-    }
-    lists::select_only(lists::TREE, u64::from(id));
-    render_treemap(ui, app, zoom);
-    analyze_actions::show_selection(ui, app);
+    ui.set_explore(true);
+    map::view::reveal(ui, app, id);
 }
 
 /// Lets the rows of a folder that was just opened slide in.
@@ -505,35 +512,44 @@ fn settle_rows(app: &Shared) {
     a.fresh_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || m.settle());
 }
 
+/// Opens the main page that was used last, and remembers it when it changes.
+fn open_main_page(ui: &AppWindow, view: &Rc<View>) {
+    ui.set_explore(settings::current().mode == Mode::Explore);
+    let (w, v) = (ui.as_weak(), view.clone());
+    ui.on_explore_changed(move |explore| {
+        let Some(ui) = w.upgrade() else { return };
+        let mode = if explore { Mode::Explore } else { Mode::FreeUp };
+        let s = settings::current();
+        if s.mode != mode {
+            v.apply(&ui, Settings { mode, ..s });
+        }
+    });
+}
+
 fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     let a = app.clone();
     view.on_change(move |ui, s| {
-        let style = treemap_style(s);
-        let hidden_changed = a.borrow().style.show_hidden != style.show_hidden;
-        let restyle = {
+        let hidden_changed = a.borrow().show_hidden != s.show_hidden;
+        let recolor = filetype::set_dark(s.dark());
+        {
             let mut app = a.borrow_mut();
             app.motion = s.motion_factor();
-            let changed = render::Style {
-                now: 0,
-                ..app.style
-            } != render::Style { now: 0, ..style };
-            app.style = style;
-            changed
-        };
+            app.show_hidden = s.show_hidden;
+        }
         if hidden_changed {
-            show_hidden(ui, &a, style.show_hidden);
+            show_hidden(ui, &a, s.show_hidden);
+            cleanup::refresh(ui);
         }
-        if restyle {
-            render_treemap(ui, &a, Zoom::None);
+        if recolor {
+            show_kind_colors(ui, &a);
         }
-        shrink_view::on_settings_changed(ui, s);
+        // The map also shows the palette.
+        render_treemap(ui, &a, Zoom::None);
+        shrink_view::on_settings_changed(ui, s, recolor);
     });
     let (w, v) = (ui.as_weak(), view.clone());
     ui.on_page_changed(move |page| {
         let Some(ui) = w.upgrade() else { return };
-        if page == temp_files_view::PAGE {
-            temp_files_view::page_opened();
-        }
         let s = settings::current();
         if s.last_page != page {
             v.apply(
@@ -603,6 +619,13 @@ fn connect(ui: &AppWindow, app: &Shared) {
     });
 
     let (w, a) = (ui.as_weak(), app.clone());
+    ui.on_search_closed(move || {
+        if let Some(ui) = w.upgrade() {
+            map::view::light_found(&ui, &a, &[]);
+        }
+    });
+
+    let (w, a) = (ui.as_weak(), app.clone());
     ui.on_search_edited(move |text| {
         let (w, a2) = (w.clone(), a.clone());
         a.borrow().search_timer.start(TimerMode::SingleShot, Duration::from_millis(40), move || {
@@ -662,8 +685,8 @@ fn connect(ui: &AppWindow, app: &Shared) {
         if is_dir {
             model.toggle(index as usize);
             settle_rows(&a);
-            set_focus(&ui, &a, entry.id, false);
         }
+        map::view::follow(&ui, &a, entry.id);
         analyze_actions::show_selection(&ui, &a);
     });
 
@@ -705,119 +728,6 @@ fn connect(ui: &AppWindow, app: &Shared) {
         a.borrow().resize_timer.stop();
         render_treemap(&ui, &a, Zoom::None);
     });
-
-    let (w, a) = (ui.as_weak(), app.clone());
-    ui.on_treemap_hover(move |x, y| {
-        let Some(ui) = w.upgrade() else { return };
-        let mut app = a.borrow_mut();
-        let Some(tree) = app.tree.clone() else {
-            return;
-        };
-        let hit = treemap::hit(&app.blocks, x * app.scale, y * app.scale).cloned();
-        let hit_id = hit.as_ref().map(|b| b.node);
-        if hit_id == app.last_hover {
-            return;
-        }
-        app.last_hover = hit_id;
-        match hit {
-            Some(b) => {
-                ui.set_hover_block(frac_of(
-                    &b.rect,
-                    ui.get_treemap_width() * app.scale,
-                    ui.get_treemap_height() * app.scale,
-                ));
-                ui.set_has_hover_block(true);
-                let node = tree.node(b.node);
-                let name = tree.name(b.node);
-                let kind = if node.is_dir {
-                    format!("Folder · {} files", format::count(u64::from(node.files)))
-                } else {
-                    let bucket = lostbyte_core::tree::extension_of(name.as_ref()).map_or(Bucket::Other, bucket_for_ext);
-                    let modified = rows::modified_text(node.modified, now_secs());
-                    if modified.is_empty() {
-                        bucket.label().to_string()
-                    } else {
-                        format!("{} · modified {modified}", bucket.label())
-                    }
-                };
-                let [r, g, bl] = render::block_rgb_styled(&tree, &app.kinds, b.node, &app.style);
-                ui.set_hover_name(name.as_ref().into());
-                ui.set_hover_size(format::bytes(node.size).into());
-                ui.set_hover_kind(kind.into());
-                ui.set_hover_swatch(slint::Color::from_rgb_u8(r, g, bl));
-            }
-            None => {
-                ui.set_has_hover_block(false);
-                ui.set_hover_name(SharedString::default());
-            }
-        }
-    });
-
-    let (w, a) = (ui.as_weak(), app.clone());
-    ui.on_treemap_left(move || {
-        a.borrow_mut().last_hover = None;
-        if let Some(ui) = w.upgrade() {
-            ui.set_has_hover_block(false);
-            ui.set_hover_name(SharedString::default());
-        }
-    });
-
-    let (w, a) = (ui.as_weak(), app.clone());
-    ui.on_treemap_clicked(move |x, y| {
-        let Some(ui) = w.upgrade() else { return };
-        enum Click {
-            Zoom(NodeId, Option<Frac>),
-            Select(NodeId),
-        }
-        let click = {
-            let app = a.borrow();
-            let Some(tree) = app.tree.as_ref() else {
-                return;
-            };
-            treemap::hit(&app.blocks, x * app.scale, y * app.scale)
-                .and_then(|b| render::child_of_focus(tree, app.focus, b.node))
-                .map(|c| {
-                    if tree.node(c).is_dir && !tree.children(c).is_empty() {
-                        let from = app.blocks.iter().find(|b| b.node == c).map(|b| {
-                            frac_of(
-                                &b.rect,
-                                ui.get_treemap_width() * app.scale,
-                                ui.get_treemap_height() * app.scale,
-                            )
-                        });
-                        Click::Zoom(c, from)
-                    } else {
-                        Click::Select(c)
-                    }
-                })
-        };
-        match click {
-            Some(Click::Zoom(c, from)) => set_focus_zoom(&ui, &a, c, true, from.map_or(Zoom::None, Zoom::In)),
-            Some(Click::Select(c)) => {
-                let model = a.borrow().model.clone();
-                if let Some(row) = model.reveal(c) {
-                    ui.invoke_scroll_to_row(row as i32);
-                }
-                lists::select_only(lists::TREE, u64::from(c));
-            }
-            None => {}
-        }
-    });
-
-    let (w, a) = (ui.as_weak(), app.clone());
-    ui.on_go_up(move || {
-        let Some(ui) = w.upgrade() else { return };
-        let parent = {
-            let app = a.borrow();
-            let Some(tree) = app.tree.as_ref() else {
-                return;
-            };
-            tree.ancestors(app.focus).next().map(|p| (p, app.focus))
-        };
-        if let Some((p, from)) = parent {
-            set_focus_zoom(&ui, &a, p, true, Zoom::Out(from));
-        }
-    });
 }
 
 /// Result `i` was clicked, or Enter pressed on it (`enter`): runs the typed command on it (Enter:
@@ -831,8 +741,11 @@ fn choose_found(ui: &AppWindow, app: &Shared, i: i32, enter: bool) {
     let Some((command, all)) = command else { return find(ui, app, id) };
     let ids = all.filter(|_| enter).unwrap_or_else(|| vec![id]);
     let items: Vec<lists::Item> = ids.iter().filter_map(|&id| analyze_lists::item_of(app, id)).collect();
+    // The selection was made on the map, so what the map shows still counts for it.
+    let by_name = !ui.get_explore() && command.target != commands::Target::Selection;
+    let run = if by_name { lists::run_by_name } else { lists::run_command };
     // Later: the popup is still closing, and a question opens in its place.
-    Timer::single_shot(Duration::ZERO, move || lists::run_command(command.verb.action(), &items));
+    Timer::single_shot(Duration::ZERO, move || run(command.verb.action(), &items));
 }
 
 /// Runs the search box's query over the scan and shows the best matches, or what a typed command
@@ -840,7 +753,7 @@ fn choose_found(ui: &AppWindow, app: &Shared, i: i32, enter: bool) {
 fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
     let (tree, show) = {
         let a = app.borrow();
-        (a.tree.clone(), a.style.show_hidden)
+        (a.tree.clone(), a.show_hidden)
     };
     let Some(tree) = tree else { return };
     // A file really called "scan 001.pdf" is looked for, not scanned.
@@ -852,6 +765,7 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
         let all = found.all.then(|| found.ids.clone());
         found.ids.truncate(finder::MATCHES);
         show_found(ui, app, &tree, &found.ids);
+        map::view::light_found(ui, app, &found.ids);
         ui.set_search_current(0);
         ui.set_search_note(found.note.into());
         let mut a = app.borrow_mut();
@@ -871,6 +785,7 @@ fn run_search(ui: &AppWindow, app: &Shared, text: &str) {
         String::new()
     };
     show_found(ui, app, &tree, &ids);
+    map::view::light_found(ui, app, &ids);
     ui.set_search_current(0);
     ui.set_search_note(note.into());
     let mut a = app.borrow_mut();
@@ -974,10 +889,11 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         a.tree = None;
         a.kinds = Rc::default();
         a.labels = Arc::default();
-        a.blocks.clear();
+        map::view::scan_begins(ui, &mut a.map, &path);
         a.biggest.clear();
         a.biggest_visible.clear();
         a.biggest_all.clear();
+        a.biggest_items = Default::default();
         a.visible_sizes = None;
         a.has_hidden = false;
         a.breakdown.clear();
@@ -991,31 +907,36 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
     lists::clear(lists::BIGGEST);
     lists::clear(lists::TREE);
     ui.set_search_results(ModelRc::default());
-    ui.set_treemap_labels(ModelRc::default());
     shrink_view::on_tree(ui, None, None);
     history_view::on_tree(ui, None);
     temp_files_view::on_tree(ui, None);
     analyze_actions::show_selection(ui, app);
-    ui.set_treemap_image(Image::default());
     ui.set_types(ModelRc::default());
     ui.set_kinds(ModelRc::default());
-    ui.set_focus_path(SharedString::default());
-    ui.set_treemap_info(SharedString::default());
     ui.set_volume_text(SharedString::default());
-    ui.set_scanned_text(SharedString::default());
-    ui.set_capacity(ModelRc::default());
     ui.set_has_tree(false);
-    ui.set_can_go_up(false);
 
-    let running = match scan_task::spawn(PathBuf::from(&path), deliver(ui, app)) {
+    let weak = ui.as_weak();
+    let live = move |now: map::view::LiveMap| {
+        weak.upgrade_in_event_loop(move |ui| {
+            if let Some(app) = map::view::app() {
+                map::view::show_live(&ui, &app, Some(now));
+            }
+        })
+        .is_ok()
+    };
+    let running = match scan_task::spawn(PathBuf::from(&path), !app.borrow().show_hidden, live, deliver(ui, app)) {
         Ok(r) => r,
         Err(e) => {
+            map::view::clear(ui, &mut app.borrow_mut().map);
             ui.set_status(format!("Could not start the scan: {e}").into());
             return;
         }
     };
 
     ui.set_scanning(true);
+    ui.set_scan_share(-1.0);
+    ui.set_scan_text(SharedString::default());
     ui.set_status(format!("Scanning {path} ...").into());
     let progress = running.progress.clone();
     let started = running.started;
@@ -1025,6 +946,13 @@ fn start_scan(ui: &AppWindow, app: &Shared, path: &str) {
         .start(TimerMode::Repeated, Duration::from_millis(100), move || {
             if let Some(ui) = weak.upgrade() {
                 let found = progress.found.load(Ordering::Relaxed);
+                let (read, all) = (progress.live.read(), progress.live.expected.load(Ordering::Relaxed));
+                ui.set_scan_share(if all > 0 { (read as f64 / all as f64).min(1.0) as f32 } else { -1.0 });
+                ui.set_scan_text(match (read, all) {
+                    (0, _) => SharedString::default(),
+                    (_, 0) => format!("{} so far", format::bytes(read)).into(),
+                    _ => format!("{} of {}", format::bytes(read.min(all)), format::bytes(all)).into(),
+                });
                 ui.set_status(
                     format!(
                         "Scanning {path} ...   {} entries found   {:.1} s",
@@ -1050,6 +978,7 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
         }
         a.progress_timer.stop();
         a.running = None;
+        a.map.live = false;
         outcome
     };
     ui.set_scanning(false);
@@ -1057,6 +986,7 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     let timed = match outcome.result {
         Ok(t) => t,
         Err(e) => {
+            map::view::clear(ui, &mut app.borrow_mut().map);
             ui.set_status(format!("Scan failed: {e}").into());
             return;
         }
@@ -1064,18 +994,14 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     let derived = outcome.derived;
     let tree = Arc::new(timed.result.tree);
     let root = tree.root();
+    let files = if tree.is_empty() { 0 } else { u64::from(tree.node(root).files) };
+    let folders = (tree.len() as u64).saturating_sub(files);
     let mut status = format!(
-        "{} files · {} folders · scanned in {:.2} s by {}",
-        format::count(if tree.is_empty() {
-            0
-        } else {
-            u64::from(tree.node(root).files)
-        }),
-        format::count(tree.len().saturating_sub(if tree.is_empty() {
-            0
-        } else {
-            u64::from(tree.node(root).files) as usize
-        }) as u64),
+        "{} {} · {} {} · scanned in {:.2} s by {}",
+        format::count(files),
+        if files == 1 { "file" } else { "files" },
+        format::count(folders),
+        if folders == 1 { "folder" } else { "folders" },
         timed.elapsed.as_secs_f64(),
         timed.result.method.label(),
     );
@@ -1097,13 +1023,6 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
             rows::modified_text(at, now_secs())
         );
     }
-    status.push_str(&format!(
-        " · memory {} · types {:.0} ms · labels {:.0} ms{}",
-        format::bytes(tree.approx_bytes() as u64),
-        derived.breakdown_ms,
-        derived.labels_timing.ms,
-        if derived.labels_timing.from_cache { " (saved)" } else { "" },
-    ));
     ui.set_status(status.into());
 
     {
@@ -1120,27 +1039,40 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
         (a.tree.clone(), Some(a.labels.clone()))
     };
     if let Some(t) = &tree {
-        let show = app.borrow().style.show_hidden;
+        let show = app.borrow().show_hidden;
         show_biggest(app, t, show);
     }
     ui.set_search_note("Type at least two letters of a file or folder name.".into());
     shrink_view::on_tree(ui, tree.clone(), labels);
     history_view::on_tree(ui, tree.clone());
     temp_files_view::on_tree(ui, tree);
-    set_focus(ui, app, root, false);
+    cleanup::refresh(ui);
+    map::view::show_folder(ui, app, root, Zoom::None);
     trim_memory();
     demo_select(ui, app);
     after_delete::catch_up(ui, app);
 }
 
-/// The drive's used and free space, and the bar of what the scan found on it.
+/// The drive's used and free space, and the size of the scan.
 fn show_volume(ui: &AppWindow, app: &Shared) {
     let a = app.borrow();
     let (scanned, path) = a.tree.as_ref().map_or_else(Default::default, |t| (t.node(t.root()).size, t.path(t.root())));
-    let (volume_text, scanned_text, capacity) = volume_summary(&a.breakdown, scanned, &path);
-    ui.set_volume_text(volume_text.into());
-    ui.set_scanned_text(scanned_text.into());
-    ui.set_capacity(ModelRc::new(VecModel::from(capacity)));
+    ui.set_volume_text(volume_text(scanned, &path).into());
+    ui.set_place_size(if a.tree.is_some() { format::bytes(scanned).into() } else { Default::default() });
+}
+
+/// The window turned light or dark: everything that shows kinds of files gets their new colors.
+fn show_kind_colors(ui: &AppWindow, app: &Shared) {
+    let (model, tree, show_hidden) = {
+        let a = app.borrow();
+        (a.model.clone(), a.tree.clone(), a.show_hidden)
+    };
+    model.recolor();
+    app.borrow_mut().biggest_items = Default::default();
+    let Some(tree) = tree else { return };
+    fill_biggest(app, &tree, show_hidden);
+    show_volume(ui, app);
+    show_kinds(ui, app);
 }
 
 /// The By kind card and the hidden total.
@@ -1152,34 +1084,34 @@ fn show_kinds(ui: &AppWindow, app: &Shared) {
     ui.set_hidden_text(if a.hidden_bytes > 0 { format::bytes(a.hidden_bytes).into() } else { Default::default() });
 }
 
-/// Asks the Windows heap and OS memory manager to compact freed blocks and trim the working set.
-#[cfg(windows)]
+/// Gives the memory that a scan or a plan no longer needs back to Windows, a little later and on
+/// another thread, so that no animation waits for it. The pages in use stay: fetching them again
+/// would hold up the next pictures.
 pub(crate) fn trim_memory() {
-    unsafe extern "system" {
-        fn GetProcessHeap() -> *mut std::ffi::c_void;
-        fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
-        fn GetCurrentProcess() -> *mut std::ffi::c_void;
-        fn SetProcessWorkingSetSize(
-            process: *mut std::ffi::c_void,
-            min_ws: usize,
-            max_ws: usize,
-        ) -> i32;
+    static WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WAITS.swap(true, Ordering::Relaxed) {
+        return;
     }
-    // SAFETY: standard Win32 process heap & working-set trim calls on the current process.
-    unsafe {
-        let heap = GetProcessHeap();
-        if !heap.is_null() {
-            let _ = HeapCompact(heap, 0);
+    let spawned = std::thread::Builder::new().name("trim-memory".into()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(2));
+        WAITS.store(false, Ordering::Relaxed);
+        #[cfg(windows)]
+        // SAFETY: compacting the heap of this very process is allowed at any time.
+        unsafe {
+            unsafe extern "system" {
+                fn GetProcessHeap() -> *mut std::ffi::c_void;
+                fn HeapCompact(heap: *mut std::ffi::c_void, flags: u32) -> usize;
+            }
+            let heap = GetProcessHeap();
+            if !heap.is_null() {
+                HeapCompact(heap, 0);
+            }
         }
-        let proc = GetCurrentProcess();
-        if !proc.is_null() {
-            let _ = SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
-        }
+    });
+    if spawned.is_err() {
+        WAITS.store(false, Ordering::Relaxed);
     }
 }
-
-#[cfg(not(windows))]
-pub(crate) fn trim_memory() {}
 
 /// Screenshot hook: `LOSTBYTE_SELECT=<path below the scanned root, e.g. Windows\System32>`
 /// selects and reveals that item after a scan; with `LOSTBYTE_SELECT_RECYCLE=1` it also asks to
@@ -1198,30 +1130,10 @@ fn demo_select(ui: &AppWindow, app: &Shared) {
         }
         at
     };
-    set_focus(ui, app, id, true);
+    map::view::show_folder(ui, app, id, Zoom::None);
     if std::env::var("LOSTBYTE_SELECT_RECYCLE").as_deref() == Ok("1") {
         ui.invoke_selection_recycle();
     }
-}
-
-/// Makes `id` the treemap's focus and the selected tree row; optionally opens the tree to it.
-fn set_focus(ui: &AppWindow, app: &Shared, id: NodeId, reveal: bool) {
-    set_focus_zoom(ui, app, id, reveal, Zoom::None);
-}
-
-fn set_focus_zoom(ui: &AppWindow, app: &Shared, id: NodeId, reveal: bool, zoom: Zoom) {
-    let model = {
-        let mut a = app.borrow_mut();
-        a.focus = id;
-        a.model.clone()
-    };
-    model.select(Some(id));
-    if reveal && let Some(row) = model.reveal(id) {
-        ui.invoke_scroll_to_row(row as i32);
-    }
-    lists::select_only(lists::TREE, u64::from(id));
-    render_treemap(ui, app, zoom);
-    analyze_actions::show_selection(ui, app);
 }
 
 fn frac_of(r: &treemap::Rect, w: f32, h: f32) -> Frac {
@@ -1234,117 +1146,46 @@ fn frac_of(r: &treemap::Rect, w: f32, h: f32) -> Frac {
     }
 }
 
-fn ease_out_quad(t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-
-fn start_zoom(ui: &AppWindow, app: &mut App, from: Frac, out: bool) {
-    let duration = 150.0 * app.motion;
-    if duration < 1.0 {
-        ui.set_treemap_prev(Image::default());
-        return;
-    }
-    ui.set_zoom_from(from);
-    ui.set_zoom_out(out);
-    ui.set_zoom_t(0.0);
-    ui.set_has_hover_block(false);
-    let started = Instant::now();
-    let w = ui.as_weak();
-    let timer = Rc::downgrade(&app.zoom_timer);
-    app.zoom_timer
-        .start(TimerMode::Repeated, Duration::from_millis(16), move || {
-            let Some(ui) = w.upgrade() else { return };
-            let t = started.elapsed().as_secs_f32() * 1000.0 / duration;
-            if t >= 1.0 {
-                ui.set_zoom_t(1.0);
-                ui.set_treemap_prev(Image::default());
-                if let Some(t) = timer.upgrade() {
-                    t.stop();
-                }
-            } else {
-                ui.set_zoom_t(ease_out_quad(t));
-            }
-        });
-}
-
 fn render_treemap(ui: &AppWindow, app: &Shared, zoom: Zoom) {
     let mut a = app.borrow_mut();
-    a.last_hover = None;
-    if zoom == Zoom::None && a.zoom_timer.running() {
-        a.zoom_timer.stop();
-        ui.set_zoom_t(1.0);
-        ui.set_treemap_prev(Image::default());
-    }
     let Some(tree) = a.tree.clone() else {
-        a.blocks.clear();
-        ui.set_treemap_image(Image::default());
-        ui.set_treemap_prev(Image::default());
-        ui.set_treemap_labels(ModelRc::default());
+        if a.map.live {
+            drop(a);
+            map::view::show_live(ui, app, None);
+        } else {
+            map::view::clear(ui, &mut a.map);
+        }
         return;
     };
     let scale = ui.window().scale_factor();
     let w = (ui.get_treemap_width() * scale).round() as u32;
     let h = (ui.get_treemap_height() * scale).round() as u32;
-    ui.set_focus_path(tree.path(a.focus).into());
-    ui.set_can_go_up(a.focus != tree.root());
     if w == 0 || h == 0 {
         return;
     }
-    let t = Instant::now();
     let kinds = a.kinds.clone();
-    let style = render::Style {
-        header: (ui.get_frame_header() * scale).round(),
-        show_hidden: a.style.show_hidden || !a.has_hidden,
-        ..a.style
-    };
-    let vis = a.visible_sizes.as_deref().map(Vec::as_slice);
-    let (buffer, blocks, framed) = render::render_with_vis(&tree, &kinds, a.focus, w, h, &style, vis);
-    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    let parts = a.map.lights(&tree);
+    let found = a.map.found.clone();
+    let look = map::Look::with(&settings::current(), now_secs());
+    let lit = map::Lit { lens: a.map.lens, parts: &parts, found: found.as_deref() };
+    let focus = a.focus;
+    let drawn = map::view::with_sizes(&mut a, &tree, |sizes| map::draw(&tree, &kinds, focus, w, h, scale, &look, sizes, lit));
+    ui.set_part_empty(lit.lens.part().is_some() && drawn.blocks.is_empty());
+    let new = map::motion::shown(&drawn);
+    a.map.blocks = drawn.blocks.clone();
+    map::view::name(&mut a.map, drawn, 0);
     a.last_render = Instant::now();
     a.last_treemap_size = (w, h);
-    let labels: Vec<TmLabel> = framed
-        .iter()
-        .map(|&i| {
-            let b = &blocks[i];
-            let f = frac_of(&b.rect, w as f32, h as f32);
-            let node = tree.node(b.node);
-            TmLabel {
-                l: f.l,
-                t: f.t,
-                w: f.w,
-                text: format!("{}  {}", tree.name(b.node), format::bytes(node.size)).into(),
-            }
-        })
-        .collect();
-    ui.set_treemap_labels(ModelRc::new(VecModel::from(labels)));
-    if zoom != Zoom::None {
-        ui.set_treemap_prev(ui.get_treemap_image());
-    }
-    ui.set_treemap_image(Image::from_rgba8(buffer));
-    match zoom {
-        Zoom::None => {}
-        Zoom::In(from) => start_zoom(ui, &mut a, from, false),
-        Zoom::Out(child) => {
-            let to = blocks
-                .iter()
-                .find(|b| b.node == child)
-                .map(|b| frac_of(&b.rect, w as f32, h as f32));
-            match to {
-                Some(to) => start_zoom(ui, &mut a, to, true),
-                None => ui.set_treemap_prev(Image::default()),
-            }
-        }
-    }
-    ui.set_treemap_info(
-        format!(
-            "{} blocks · drawn in {ms:.0} ms",
-            format::count(blocks.len() as u64)
-        )
-        .into(),
-    );
-    a.blocks = blocks;
+    let place = |f: Frac| treemap::Rect { x: f.l * w as f32, y: f.t * h as f32, w: f.w * w as f32, h: f.h * h as f32 };
+    let way = match zoom {
+        Zoom::None => Way::Glide,
+        Zoom::In(from) => Way::In(place(from)),
+        Zoom::Out(child) => map::moves::block_near(&tree, &a.map.blocks, child).map_or(Way::Glide, |i| Way::Out(a.map.blocks[i].rect)),
+    };
     a.scale = scale;
+    map::view::bring(ui, &mut a, new, (w, h), way, &look);
+    drop(a);
+    map::view::laid_out(ui, app);
 }
 
 fn now_secs() -> i64 {
@@ -1353,92 +1194,20 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Drive bar texts and capacity segments: used space of the volume split by kind (shares of the
-/// volume total), plus one grey segment for used space outside the scanned folder.
-fn volume_summary(
-    breakdown: &[(String, u64, u64)],
-    scanned: u64,
-    root_path: &str,
-) -> (String, String, Vec<CapSeg>) {
-    let (volume, scanned_text, rows) = volume_rows(breakdown, scanned, root_path);
-    let mut start = 0.0;
-    let segs = rows
-        .into_iter()
-        .map(|r| {
-            let seg = CapSeg {
-                start,
-                share: r.share,
-                color: r.color,
-                label: r.label,
-            };
-            start += r.share;
-            seg
-        })
-        .collect();
-    (volume, scanned_text, segs)
-}
-
-fn volume_rows(
-    breakdown: &[(String, u64, u64)],
-    scanned: u64,
-    root_path: &str,
-) -> (String, String, Vec<TypeRow>) {
-    let kinds = kind_totals(breakdown);
-    let Some((free, total)) =
-        shrink_view::space::free_and_total(std::path::Path::new(root_path)).filter(|&(_, t)| t > 0)
-    else {
-        // Volume size unknown: scale the bar to the scan itself.
-        let total = scanned.max(1);
-        let segs = kinds
-            .iter()
-            .map(|&(b, size, count)| kind_row(b, size, count, size as f64 / total as f64))
-            .collect();
-        return (
-            format!("{} scanned", format::bytes(scanned)),
-            String::new(),
-            segs,
-        );
+/// How full the drive is, and how much of it the scan covers when that is not all.
+fn volume_text(scanned: u64, root_path: &str) -> String {
+    let root = std::path::Path::new(root_path);
+    let Some((free, total)) = shrink_view::space::free_and_total(root).filter(|&(_, t)| t > 0) else {
+        return format!("{} scanned", format::bytes(scanned));
     };
     let used = total.saturating_sub(free);
-    let whole_drive = lostbyte_core::scan::mft::drive_root_letter(std::path::Path::new(root_path)).is_some();
-    if !whole_drive {
-        let denom = scanned.max(1) as f64;
-        let segs: Vec<TypeRow> = kinds
-            .iter()
-            .map(|&(b, size, count)| kind_row(b, size, count, size as f64 / denom))
-            .collect();
-        return (
-            format!("{} in {root_path}", format::bytes(scanned)),
-            format!("{} free of {} on drive", format::bytes(free), format::bytes(total)),
-            segs,
-        );
+    let here = format!("{} in {root_path}", format::bytes(scanned));
+    if lostbyte_core::scan::mft::drive_root_letter(root).is_none() {
+        let drive = if lostbyte_core::scan::place_texts(root_path).len() > 1 { "your drives" } else { "the drive" };
+        return format!("{here} · {} free of {} on {drive}", format::bytes(free), format::bytes(total));
     }
-    let mut segs: Vec<TypeRow> = kinds
-        .iter()
-        .map(|&(b, size, count)| kind_row(b, size, count, size as f64 / total as f64))
-        .collect();
-    let outside = used.saturating_sub(scanned);
-    if outside > 0 {
-        segs.push(TypeRow {
-            label: "Outside this scan".into(),
-            size: format::bytes(outside).into(),
-            count: SharedString::default(),
-            share: (outside as f64 / total as f64) as f32,
-            color: slint::Color::from_rgb_u8(58, 61, 69),
-        });
-    }
-    let volume = format!(
-        "{} used of {} · {} free",
-        format::bytes(used),
-        format::bytes(total),
-        format::bytes(free)
-    );
-    let scanned_text = if outside > total / 100 {
-        format!("{} in {root_path}", format::bytes(scanned))
-    } else {
-        String::new()
-    };
-    (volume, scanned_text, segs)
+    let volume = format!("{} used of {} · {} free", format::bytes(used), format::bytes(total), format::bytes(free));
+    if used.saturating_sub(scanned) > total / 100 { format!("{volume} · {here}") } else { volume }
 }
 
 /// Size and file count per kind, biggest first, empty kinds left out.
@@ -1634,23 +1403,17 @@ mod tests {
         let hidden_total_ms = t.elapsed().as_secs_f64() * 1000.0;
 
         let vis = lostbyte_core::treemap::visible_sizes(&tree, tree.root());
-        let style_off = render::Style {
-            header: 22.0,
-            show_hidden: false,
-            ..render::Style::default()
+        let look = map::Look::of(&Settings::default().tokens());
+        let parts = Default::default();
+        let draw = |vis: Option<&[u64]>| {
+            let t = Instant::now();
+            let lit = map::Lit { lens: Default::default(), parts: &parts, found: None };
+            let d = map::draw(&tree, &kinds, focus_c, 1060, 640, 1.0, &look, vis, lit);
+            let _ = map::paint(&map::motion::shown(&d), 1060, 640, 1.0, &look, false);
+            (d.blocks, t.elapsed().as_secs_f64() * 1000.0)
         };
-        let t = Instant::now();
-        let (_buf_off, blocks_off, _) = render::render_with_vis(&tree, &kinds, focus_c, 1060, 640, &style_off, Some(&vis));
-        let treemap_hidden_off_ms = t.elapsed().as_secs_f64() * 1000.0;
-
-        let style_on = render::Style {
-            header: 22.0,
-            show_hidden: true,
-            ..render::Style::default()
-        };
-        let t = Instant::now();
-        let (_buf_on, blocks_on, _) = render::render(&tree, &kinds, focus_c, 1060, 640, &style_on);
-        let treemap_hidden_on_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let (blocks_off, treemap_hidden_off_ms) = draw(Some(&vis));
+        let (blocks_on, treemap_hidden_on_ms) = draw(None);
 
         let t = Instant::now();
         let found = finder::search(&tree, "system", 12, false);
@@ -1682,7 +1445,7 @@ mod tests {
         let temp_files: u64 = temp_jobs
             .par_iter()
             .filter_map(|(p, keep)| temp_files_view::temp::measure(p, *keep, now).ok())
-            .map(|s| s.files)
+            .map(|(s, _)| s.files)
             .sum();
         let temp_measure_ms = t.elapsed().as_secs_f64() * 1000.0;
 

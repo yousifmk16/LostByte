@@ -8,7 +8,7 @@
 //!   4-slot thread-local LRU cache (~128 KiB/thread) for fast sequential reads.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::{Deref, Range};
 use std::path::PathBuf;
@@ -356,8 +356,24 @@ impl NameArena {
     }
 }
 
+/// What is different on disk since a tree was made; see [`Tree::with`].
+#[derive(Debug, Default)]
+pub struct Changes {
+    pub gone: HashSet<NodeId>,
+    /// Files with another size now, and when they were changed.
+    pub resized: HashMap<NodeId, (u64, i64)>,
+    /// New files; `parent` is the node of the folder they are in.
+    pub added: Vec<RawEntry>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.gone.is_empty() && self.resized.is_empty() && self.added.is_empty()
+    }
+}
+
 /// Flattened input for [`Tree::build_flat`] so cache decode skips allocating millions of `Box<str>`.
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FlatEntries {
     pub parents: Vec<NodeId>,
     pub sizes: Vec<u64>,
@@ -367,6 +383,107 @@ pub struct FlatEntries {
     /// Start offset in `names` for each entry (`len == count + 1`).
     pub name_offs: Vec<u32>,
     pub names: Vec<u8>,
+}
+
+/// What [`Tree::build_flat`] only reads.
+#[derive(Clone, Copy)]
+struct Parts<'a> {
+    parents: &'a [NodeId],
+    flags: &'a [u8],
+    name_offs: &'a [u32],
+    names: &'a [u8],
+}
+
+impl FlatEntries {
+    /// Empty, with room for `n` entries whose names take `name_bytes` together.
+    pub fn with_capacity(n: usize, name_bytes: usize) -> FlatEntries {
+        let mut name_offs = Vec::with_capacity(n + 1);
+        name_offs.push(0);
+        FlatEntries {
+            parents: Vec::with_capacity(n),
+            sizes: Vec::with_capacity(n),
+            modified: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+            name_offs,
+            names: Vec::with_capacity(name_bytes),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.parents.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.parents.is_empty()
+    }
+
+    /// Adds an entry to a list made by [`FlatEntries::with_capacity`].
+    pub fn push(&mut self, name: &str, parent: NodeId, size: u64, modified: i64, is_dir: bool, hidden: bool) {
+        self.names.extend_from_slice(clamp_name(name).as_bytes());
+        self.name_offs.push(u32::try_from(self.names.len()).expect("tree name arena exceeded 4 GiB"));
+        self.parents.push(parent);
+        self.sizes.push(if is_dir { 0 } else { size });
+        self.modified.push(modified);
+        self.flags.push(u8::from(is_dir) | (u8::from(hidden) << 1));
+    }
+
+    pub fn name(&self, i: usize) -> &str {
+        std::str::from_utf8(&self.names[self.name_offs[i] as usize..self.name_offs[i + 1] as usize]).unwrap_or("")
+    }
+
+    pub fn is_dir(&self, i: usize) -> bool {
+        self.flags[i] & 1 != 0
+    }
+
+    pub fn is_hidden(&self, i: usize) -> bool {
+        self.flags[i] & 2 != 0
+    }
+
+    /// Takes out the entries that are `gone`, in place. The parents are left as they are.
+    pub fn remove(&mut self, gone: &[bool]) {
+        let (mut to, mut end) = (0, 0);
+        for i in (0..self.len()).filter(|&i| !gone[i]) {
+            let name = self.name_offs[i] as usize..self.name_offs[i + 1] as usize;
+            let len = name.len();
+            self.names.copy_within(name, end);
+            end += len;
+            self.parents[to] = self.parents[i];
+            self.sizes[to] = self.sizes[i];
+            self.modified[to] = self.modified[i];
+            self.flags[to] = self.flags[i];
+            to += 1;
+            // Never after the start of the next name still to be read: `to <= i + 1`.
+            self.name_offs[to] = end as u32;
+        }
+        self.names.truncate(end);
+        self.name_offs.truncate(to + 1);
+        self.parents.truncate(to);
+        self.sizes.truncate(to);
+        self.modified.truncate(to);
+        self.flags.truncate(to);
+    }
+
+    pub fn from_entries(entries: &[RawEntry]) -> FlatEntries {
+        let n = entries.len();
+        let mut parents = Vec::with_capacity(n);
+        let mut sizes = Vec::with_capacity(n);
+        let mut modified = Vec::with_capacity(n);
+        let mut flags = Vec::with_capacity(n);
+        let mut name_offs = Vec::with_capacity(n + 1);
+        let name_bytes: usize = entries.iter().map(|e| e.name.len().min(u16::MAX as usize)).sum();
+        let mut names = Vec::with_capacity(name_bytes);
+        for e in entries {
+            let s = clamp_name(&e.name);
+            name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
+            names.extend_from_slice(s.as_bytes());
+            parents.push(e.parent);
+            sizes.push(if e.is_dir { 0 } else { e.size });
+            modified.push(e.modified);
+            flags.push(u8::from(e.is_dir) | (u8::from(e.hidden) << 1));
+        }
+        name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
+        FlatEntries { parents, sizes, modified, flags, name_offs, names }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -430,24 +547,7 @@ impl Tree {
         if n == 0 || (root as usize) >= n {
             return Tree::default();
         }
-        let mut parents = Vec::with_capacity(n);
-        let mut sizes = Vec::with_capacity(n);
-        let mut modified = Vec::with_capacity(n);
-        let mut flags = Vec::with_capacity(n);
-        let mut name_offs = Vec::with_capacity(n + 1);
-        let name_bytes: usize = entries.iter().map(|e| e.name.len().min(u16::MAX as usize)).sum();
-        let mut names = Vec::with_capacity(name_bytes);
-        for e in entries {
-            let s = clamp_name(&e.name);
-            name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
-            names.extend_from_slice(s.as_bytes());
-            parents.push(e.parent);
-            sizes.push(if e.is_dir { 0 } else { e.size });
-            modified.push(e.modified);
-            flags.push(u8::from(e.is_dir) | (u8::from(e.hidden) << 1));
-        }
-        name_offs.push(u32::try_from(names.len()).expect("tree name arena exceeded 4 GiB"));
-        Self::build_flat(FlatEntries { parents, sizes, modified, flags, name_offs, names }, root)
+        Self::build_flat(FlatEntries::from_entries(&entries), root)
     }
 
     /// Builds a compact [`Tree`] directly from flat arrays (zero per-entry `Box<str>` allocations).
@@ -456,7 +556,19 @@ impl Tree {
     }
 
     /// [`Tree::build_flat`], with the entry each node came from: `order[node_id]`.
-    fn build_flat_in_order(mut flat: FlatEntries, root: NodeId) -> (Tree, Vec<NodeId>) {
+    fn build_flat_in_order(flat: FlatEntries, root: NodeId) -> (Tree, Vec<NodeId>) {
+        let FlatEntries { parents, sizes, modified, flags, name_offs, names } = flat;
+        Self::build_parts(Parts { parents: &parents, flags: &flags, name_offs: &name_offs, names: &names }, sizes, modified, root)
+    }
+
+    /// [`Tree::build_flat`] that leaves the entries as they are.
+    pub fn build_from(flat: &FlatEntries, root: NodeId) -> Tree {
+        let parts = Parts { parents: &flat.parents, flags: &flat.flags, name_offs: &flat.name_offs, names: &flat.names };
+        Self::build_parts(parts, flat.sizes.clone(), flat.modified.clone(), root).0
+    }
+
+    /// `sizes` and `modified` get those of the folders.
+    fn build_parts(flat: Parts, mut sizes: Vec<u64>, mut modified: Vec<i64>, root: NodeId) -> (Tree, Vec<NodeId>) {
         let n = flat.parents.len();
         if n == 0 || (root as usize) >= n {
             return (Tree::default(), Vec::new());
@@ -491,7 +603,6 @@ impl Tree {
             }
         }
         drop(fill);
-        flat.parents[root as usize] = NO_PARENT;
 
         // 2. Iterative traversal from root to find reachable nodes and roll up sizes/files/modified.
         let mut visited = vec![false; n];
@@ -519,12 +630,12 @@ impl Tree {
         for &id in order.iter().rev() {
             let p = flat.parents[id as usize];
             if id != root && p != NO_PARENT {
-                let sz = flat.sizes[id as usize];
+                let sz = sizes[id as usize];
                 let fc = files[id as usize];
-                let md = flat.modified[id as usize];
-                flat.sizes[p as usize] = flat.sizes[p as usize].saturating_add(sz);
+                let md = modified[id as usize];
+                sizes[p as usize] = sizes[p as usize].saturating_add(sz);
                 files[p as usize] = files[p as usize].saturating_add(fc);
-                flat.modified[p as usize] = flat.modified[p as usize].max(md);
+                modified[p as usize] = modified[p as usize].max(md);
             }
         }
         let orphans = (n - order.len()) as u64;
@@ -541,7 +652,7 @@ impl Tree {
                 runs.push(run);
             }
         }
-        let sizes_ref = &flat.sizes;
+        let sizes_ref = &sizes;
         let name_offs_ref = &flat.name_offs;
         let names_ref = &flat.names;
         runs.par_iter_mut().with_min_len(64).for_each(|run| {
@@ -583,9 +694,9 @@ impl Tree {
             };
             let hidden = if is_hidden(orig_id as usize) { HIDDEN_BIT } else { 0 };
             nodes.push(CompactNode {
-                size_or_idx: encode_size(flat.sizes[orig_id as usize], big_sizes),
+                size_or_idx: encode_size(sizes[orig_id as usize], big_sizes),
                 parent: parent_new,
-                modified: encode_modified(flat.modified[orig_id as usize]),
+                modified: encode_modified(modified[orig_id as usize]),
                 name_off,
                 dir_and_flags: dir_idx | hidden,
             });
@@ -626,7 +737,7 @@ impl Tree {
         drop(starts);
         drop(visited);
         drop(files);
-        drop(flat);
+        drop((sizes, modified));
 
         nodes.shrink_to_fit();
         dirs.shrink_to_fit();
@@ -636,10 +747,12 @@ impl Tree {
         (Tree { nodes, dirs, big_sizes, names, root: 0, orphans, virtual_root: false }, bfs)
     }
 
-    /// This tree without the nodes in `gone` and what is in them, the sizes above them brought
-    /// up to date. Also tells where the nodes went: `map[old_id]` is the new id, [`NO_PARENT`]
-    /// for one that is not there any more. The root always stays.
-    pub fn without(&self, gone: &HashSet<NodeId>) -> (Tree, Vec<NodeId>) {
+    /// This tree with `changes` made: what is gone and what was in it left out, new sizes and
+    /// files put in, the sizes above them brought up to date. Also tells where the nodes went:
+    /// `map[old_id]` is the new id, [`NO_PARENT`] for one that is not there any more. The root
+    /// always stays.
+    pub fn with(&self, changes: &Changes) -> (Tree, Vec<NodeId>) {
+        let Changes { gone, resized, added } = changes;
         let n = self.nodes.len();
         let mut map = vec![NO_PARENT; n];
         let mut flat = FlatEntries::default();
@@ -658,19 +771,28 @@ impl Tree {
             let (s, e) = self.name_bounds(id);
             flat.name_offs.push(flat.names.len() as u32);
             flat.names.extend_from_slice(&raw[s..e]);
+            let (size, modified) = resized.get(&id).copied().unwrap_or((node.size, node.modified));
             flat.parents.push(parent);
-            flat.sizes.push(if node.is_dir { 0 } else { node.size });
-            flat.modified.push(node.modified);
+            flat.sizes.push(if node.is_dir { 0 } else { size });
+            flat.modified.push(modified);
             flat.flags.push(u8::from(node.is_dir) | (u8::from(node.hidden) << 1));
         }
         flat.name_offs.push(flat.names.len() as u32);
         drop(raw);
+        for e in added {
+            let parent = map.get(e.parent as usize).copied().unwrap_or(NO_PARENT);
+            if parent != NO_PARENT {
+                flat.push(&e.name, parent, e.size, e.modified, e.is_dir, e.hidden);
+            }
+        }
         let (mut tree, order) = Self::build_flat_in_order(flat, 0);
         tree.virtual_root = self.virtual_root;
         tree.orphans = self.orphans;
         map.fill(NO_PARENT);
         for (new, &entry) in order.iter().enumerate() {
-            map[kept[entry as usize] as usize] = new as NodeId;
+            if let Some(&old) = kept.get(entry as usize) {
+                map[old as usize] = new as NodeId;
+            }
         }
         (tree, map)
     }
@@ -931,6 +1053,13 @@ impl Tree {
         self.children(id).filter(move |&c| show_hidden || (self.nodes[c as usize].dir_and_flags & HIDDEN_BIT) == 0)
     }
 
+    /// Marks `ids` hidden, as if Windows did.
+    pub fn hide(&mut self, ids: &[NodeId]) {
+        for &id in ids {
+            self.nodes[id as usize].dir_and_flags |= HIDDEN_BIT;
+        }
+    }
+
     /// The hidden items that are not inside another hidden folder: how many files they hold
     /// and their size.
     pub fn hidden_total(&self) -> (u64, u64) {
@@ -1146,6 +1275,115 @@ mod tests {
 
     fn e(name: &str, parent: NodeId, size: u64, is_dir: bool) -> RawEntry {
         RawEntry { name: name.into(), parent, size, is_dir, hidden: false, modified: 0 }
+    }
+
+    /// Checks that every folder is the sum of what is in it, and returns the size of the root.
+    fn sums_up(t: &Tree, entries: &[RawEntry]) -> u64 {
+        // What belongs in the tree: files that reach the root, each added to all folders around it.
+        let mut expected = (0u64, 0u64);
+        for e in entries.iter().skip(1) {
+            let (mut at, mut steps) = (e.parent, 0);
+            while at != 0 && at != NO_PARENT && steps <= entries.len() {
+                at = entries[at as usize].parent;
+                steps += 1;
+            }
+            if at == 0 && !e.is_dir {
+                expected = (expected.0 + e.size, expected.1 + 1);
+            }
+        }
+        for id in (0..t.len() as NodeId).filter(|&id| t.node(id).is_dir && !t.is_orphan(id)) {
+            let inside = t.children(id).map(|c| t.node(c)).fold((0, 0), |(size, files), n| {
+                (size + n.size, files + if n.is_dir { u64::from(n.files) } else { 1 })
+            });
+            assert_eq!((t.node(id).size, u64::from(t.node(id).files)), inside, "folder {id}");
+        }
+        let root = t.node(t.root());
+        assert_eq!((root.size, u64::from(root.files)), expected, "the whole tree");
+        root.size
+    }
+
+    /// A proof by trying everything: all ways to put up to five files and folders into each other,
+    /// loops and missing folders included. For more of them it follows step by step: a folder is
+    /// added up after all that is in it, so it is right when they are.
+    #[test]
+    fn every_small_tree_adds_up() {
+        let mut trees = 0;
+        for n in 1..=5usize {
+            for folders in 0..1u32 << n {
+                let is_dir = |i: usize| i == 0 || folders >> (i - 1) & 1 == 1;
+                // Each lies in the root, in any of the folders, or in one that is missing.
+                let places: Vec<NodeId> = (0..=n).filter(|&i| is_dir(i)).map(|i| i as NodeId).chain([NO_PARENT]).collect();
+                for mut way in 0..places.len().pow(n as u32) {
+                    let mut entries = vec![RawEntry { name: "r".into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: 0 }];
+                    for i in 1..=n {
+                        let parent = places[way % places.len()];
+                        way /= places.len();
+                        let size = if is_dir(i) { 0 } else { 10u64.pow(i as u32) };
+                        entries.push(RawEntry { name: "x".into(), parent, size, is_dir: is_dir(i), hidden: false, modified: 0 });
+                    }
+                    sums_up(&Tree::build(entries.clone(), 0), &entries);
+                    trees += 1;
+                }
+            }
+        }
+        assert!(trees > 50_000, "{trees}");
+    }
+
+    #[test]
+    fn large_trees_add_up_alone_and_together() {
+        let mut seed = 3u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        for round in 0..300 {
+            let mut both = Vec::new();
+            let mut total = 0;
+            for _ in 0..2 {
+                let mut entries = vec![RawEntry { name: "r".into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: 0 }];
+                let mut folders = vec![0 as NodeId];
+                for i in 1..=random(2000) as NodeId {
+                    let is_dir = random(6) == 0;
+                    let parent = folders[random(folders.len() as u64) as usize];
+                    // Also past 4 GB, where sizes are kept in another place.
+                    let (digits, shift) = (1 + random(31), random(12));
+                    let size = if is_dir { 0 } else { random(1 << digits) << shift };
+                    entries.push(RawEntry { name: "x".into(), parent, size, is_dir, hidden: false, modified: 0 });
+                    if is_dir {
+                        folders.push(i);
+                    }
+                }
+                let t = Tree::build(entries.clone(), 0);
+                total += sums_up(&t, &entries);
+                both.push(t);
+            }
+            let t = Tree::combine("both", both);
+            assert_eq!(t.node(t.root()).size, total, "round {round}");
+        }
+    }
+
+    #[test]
+    fn taking_entries_out_leaves_the_others_whole() {
+        for round in 0..300u32 {
+            let n = round % 17;
+            let entry = |i: u32| RawEntry {
+                name: ["", "a", "ü", "a longer name", "日本"][(i * 7 + round) as usize % 5].into(),
+                parent: i / 2,
+                size: u64::from(i * round),
+                is_dir: false,
+                hidden: (i + round).is_multiple_of(3),
+                modified: i64::from(i) - 4,
+            };
+            let gone: Vec<bool> = (0..n).map(|i| (round.wrapping_mul(2_654_435_761) >> (i % 32)) & 1 == 1).collect();
+            let mut flat = FlatEntries::with_capacity(0, 0);
+            for e in (0..n).map(entry) {
+                flat.push(&e.name, e.parent, e.size, e.modified, e.is_dir, e.hidden);
+            }
+            assert_eq!(flat, FlatEntries::from_entries(&(0..n).map(entry).collect::<Vec<_>>()));
+            flat.remove(&gone);
+            let left: Vec<_> = (0..n).filter(|&i| !gone[i as usize]).map(entry).collect();
+            assert_eq!(flat, FlatEntries::from_entries(&left), "{gone:?}");
+        }
     }
 
     #[test]

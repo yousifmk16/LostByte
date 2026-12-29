@@ -295,6 +295,13 @@ impl TreeModel {
 
     /// Shows or leaves out what Windows marks hidden. The rows start over from the root, with
     /// the selection opened again if it is still shown.
+    /// The colors of the kinds changed.
+    pub fn recolor(&self) {
+        for i in 0..self.row_count() {
+            self.notify.row_changed(i);
+        }
+    }
+
     pub fn set_show_hidden(&self, show: bool) {
         if self.show_hidden.replace(show) == show {
             return;
@@ -483,37 +490,20 @@ fn swatch(tree: &Tree, kinds: &[u8], id: NodeId) -> slint::Color {
     slint::Color::from_rgb_u8(r, g, b)
 }
 
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// Year and month (1-12) of a Unix time, in UTC (days-from-civil inverse, Howard Hinnant).
-fn year_month(secs: i64) -> (i64, u32) {
-    let z = secs.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    (y, m)
-}
-
 /// Short "modified" text: "today", "yesterday", "5 days ago", else "Nov 2026". Empty if unknown.
 pub fn modified_text(modified: i64, now: i64) -> String {
+    modified_text_in(modified, now, crate::clock::zone)
+}
+
+fn modified_text_in(modified: i64, now: i64, zone: impl Fn(i64) -> i64 + Copy) -> String {
     if modified <= 0 {
         return String::new();
     }
-    let days = now.div_euclid(86_400) - modified.div_euclid(86_400);
-    match days {
+    match crate::clock::days_ago(modified, now, zone) {
         i64::MIN..=0 => "today".into(),
         1 => "yesterday".into(),
-        2..=6 => format!("{days} days ago"),
-        _ => {
-            let (y, m) = year_month(modified);
-            format!("{} {y}", MONTHS[(m - 1) as usize])
-        }
+        days @ 2..=6 => format!("{days} days ago"),
+        _ => crate::clock::month_text(modified, zone),
     }
 }
 
@@ -596,6 +586,22 @@ pub(crate) mod tests {
         assert_eq!(modified_text(now - 40 * day, now), "Nov 2026");
         assert_eq!(modified_text(951_782_400, now), "Feb 2000"); // 2000-02-29
     }
+
+    /// Days and months end at midnight where the person is, not in London.
+    #[test]
+    fn modified_text_goes_by_the_local_day() {
+        let three_ahead = |_| 3 * 3600;
+        let five_behind = |_| -5 * 3600;
+        let one_at_night = 1_797_544_800; // 2026-12-17 22:00 UTC, 01:00 on the 18th three hours ahead
+        assert_eq!(modified_text_in(one_at_night - 2 * 3600, one_at_night, three_ahead), "yesterday");
+        assert_eq!(modified_text_in(one_at_night - 1800, one_at_night, three_ahead), "today");
+        assert_eq!(modified_text_in(one_at_night + 1800, one_at_night + 3 * 3600, three_ahead), "today");
+        assert_eq!(modified_text_in(one_at_night, one_at_night + 3 * 3600, five_behind), "today");
+        let new_month = 1_793_484_000; // 2026-10-31 22:00 UTC
+        assert_eq!(modified_text_in(new_month, one_at_night, three_ahead), "Nov 2026");
+        assert_eq!(modified_text_in(new_month, one_at_night, five_behind), "Oct 2026");
+    }
+
     use lostbyte_core::tree::RawEntry;
 
     /// A file or folder as a scanner reports it, never modified.

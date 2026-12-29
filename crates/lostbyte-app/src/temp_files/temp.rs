@@ -1,4 +1,4 @@
-//! Windows temporary-file locations for the Temporary files page: where they are, how much they
+//! Windows temporary-file locations for the Free up page: where they are, how much they
 //! hold, and deleting their contents safely. No UI.
 //!
 //! Rules for every clean: only what is inside the folder goes, never the folder itself;
@@ -12,6 +12,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use lostbyte_core::safe_dir::{Dir, Freed, is_link};
@@ -103,6 +104,12 @@ impl Place {
         }
     }
 
+    /// Counts in the total of what can be freed without a tick. The other two cost something:
+    /// the lists of recent files, and slower starts.
+    pub fn suggested(self) -> bool {
+        !matches!(self, Place::Recent | Place::Prefetch)
+    }
+
     pub fn ticked_by_default(self) -> bool {
         matches!(self, Place::UserTemp | Place::WindowsTemp)
     }
@@ -126,7 +133,7 @@ impl Place {
 /// empty (see [`safe_to_empty`]).
 pub fn path_of(place: Place) -> Option<PathBuf> {
     let p = match place {
-        Place::UserTemp => Some(std::env::temp_dir()),
+        Place::UserTemp => Some(std::env::temp_dir()).filter(|p| is_for_temp(p)),
         Place::WindowsTemp => windows_dir().map(|w| w.join("Temp")),
         Place::Prefetch => windows_dir().map(|w| w.join("Prefetch")),
         Place::Recent => recent_dir(),
@@ -154,6 +161,25 @@ fn shader_cache_dir(place: Place) -> Option<PathBuf> {
         Place::SteamShader => join(lostbyte_core::classify::installed::steam_dir(), &["steamapps", "shadercache"]),
         Place::UserTemp | Place::WindowsTemp | Place::Recent | Place::Prefetch => None,
     }
+}
+
+/// Whether the folder that `TEMP` names is one for temporary files. The setting can be anything,
+/// and a wrong one (`C:\Users\Ann`, `C:\Windows\System32`) must not get that folder emptied. So
+/// its own name has to say it, or it is a session's number inside such a folder (`Temp\2`), and
+/// nobody's profile counts, whatever their name.
+fn is_for_temp(p: &Path) -> bool {
+    const NAMES: [&str; 5] = ["temp", "tmp", "temporary", "temp files", "temporary files"];
+    let (Some(name), Some(folder)) = (p.file_name(), p.parent()) else { return false };
+    let name = name.to_string_lossy().to_lowercase();
+    if name.bytes().all(|c| c.is_ascii_digit()) {
+        return is_for_temp(folder);
+    }
+    let same = |a: &Path, b: &Path| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+    let users = std::env::var_os("USERPROFILE").map(PathBuf::from).and_then(|u| u.parent().map(Path::to_path_buf));
+    let profile = folder.file_name().is_some_and(|n| n.eq_ignore_ascii_case("users")) || users.is_some_and(|u| same(&u, folder));
+    NAMES.contains(&name.as_str())
+        && !profile
+        && lostbyte_core::classify::path_label_here(p) != lostbyte_core::classify::Label::Windows
 }
 
 /// Refuses drive roots and very short paths, so a strange `TEMP=C:\` can never empty a drive.
@@ -231,13 +257,20 @@ impl Stats {
     }
 }
 
-/// Counts the files under `dir` (links are not followed). Fails when `dir` itself cannot be
-/// read, for example without administrator rights.
-pub fn measure(dir: &Path, keep: Option<Duration>, now: SystemTime) -> io::Result<Stats> {
-    measure_dir(dir, keep, now, true)
+/// Counts the files under `dir` (links are not followed), and lists those that a clean would keep
+/// because they changed recently, with their sizes. Fails when `dir` itself cannot be read, for
+/// example without administrator rights.
+pub fn measure(dir: &Path, keep: Option<Duration>, now: SystemTime) -> io::Result<(Stats, Vec<(PathBuf, u64)>)> {
+    let kept = Mutex::new(Vec::new());
+    let note = |path: PathBuf, size| kept.lock().unwrap_or_else(PoisonError::into_inner).push((path, size));
+    let stats = measure_dir(dir, keep, now, true, &note)?;
+    let mut kept = kept.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // The threads finish in any order.
+    kept.sort_unstable();
+    Ok((stats, kept))
 }
 
-fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) -> io::Result<Stats> {
+fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool, kept: &(impl Fn(PathBuf, u64) + Sync)) -> io::Result<Stats> {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) if root => return Err(e),
@@ -258,13 +291,14 @@ fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) 
             if is_recent(&meta, keep, now) {
                 stats.recent_files += 1;
                 stats.recent_bytes += meta.len();
+                kept(entry.path(), meta.len());
             }
         }
     }
     if subdirs.len() >= 2 {
         let sub_stats: Vec<Stats> = subdirs
             .par_iter()
-            .filter_map(|p| measure_dir(p, keep, now, false).ok())
+            .filter_map(|p| measure_dir(p, keep, now, false, kept).ok())
             .collect();
         for s in sub_stats {
             stats.files += s.files;
@@ -274,7 +308,7 @@ fn measure_dir(dir: &Path, keep: Option<Duration>, now: SystemTime, root: bool) 
         }
     } else {
         for p in subdirs {
-            if let Ok(s) = measure_dir(&p, keep, now, false) {
+            if let Ok(s) = measure_dir(&p, keep, now, false, kept) {
                 stats.files += s.files;
                 stats.bytes += s.bytes;
                 stats.recent_files += s.recent_files;
@@ -362,8 +396,11 @@ fn clean_dir(
             if dir.dir(name).and_then(|inside| clean_dir(&inside, keep, now, cancel, freed, r)).is_err() {
                 r.in_use += 1;
             }
-            // Only goes when empty; a folder still holding kept files stays.
-            let _ = dir.remove_empty(name);
+            // Only goes when empty: a folder still holding kept files stays. So does a recent one,
+            // which a program may have made for what it is about to write.
+            if !is_recent(&meta, keep, now) {
+                let _ = dir.remove_empty(name);
+            }
             continue;
         }
         if is_recent(&meta, keep, now) {
@@ -392,6 +429,7 @@ fn clean_dir(
 /// folder; otherwise it names the temporary-file folder.
 pub const ERASED: &str = "Deleted permanently";
 pub const BUILD: &str = "Build folder";
+pub const BIN: &str = "Recycle Bin";
 
 /// One temp clean, as listed in History (cannot be undone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -444,7 +482,11 @@ mod tests {
     }
 
     fn age(p: &Path, by: Duration) {
-        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        let mut open = fs::OpenOptions::new();
+        // Folders open only with this flag.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut open, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
+        let f = open.write(true).open(p).unwrap();
         let t = SystemTime::now() - by;
         let times = fs::FileTimes::new().set_modified(t);
         #[cfg(windows)]
@@ -511,9 +553,10 @@ mod tests {
         fs::set_permissions(&ro, p).unwrap();
 
         let now = SystemTime::now();
-        let m = measure(&dir, Some(KEEP_NEWER_THAN), now).unwrap();
+        let (m, kept) = measure(&dir, Some(KEEP_NEWER_THAN), now).unwrap();
         assert_eq!((m.files, m.bytes, m.recent_files, m.recent_bytes), (4, 190, 1, 30));
         assert_eq!(m.removable_bytes(), 160);
+        assert_eq!(kept, [(c.clone(), 30)]);
 
         let freed = AtomicU64::new(0);
         let r = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &Freed::new(&freed)).unwrap();
@@ -522,7 +565,29 @@ mod tests {
         assert!(dir.is_dir(), "the folder itself stays");
         assert!(c.exists(), "recent file kept");
         assert!(!a.exists() && !b.exists() && !ro.exists());
-        assert!(!dir.join("sub").exists(), "emptied subfolder removed");
+        assert!(dir.join("sub").exists(), "it is as recent as the files that are kept");
+        age(&dir.join("sub"), OLD);
+        let gone = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &Freed::new(&freed)).unwrap();
+        assert_eq!((gone.deleted, gone.recent), (0, 1));
+        assert!(!dir.join("sub").exists(), "an old empty subfolder goes");
+    }
+
+    /// Old folders go with their old files, however deep, and every recent folder stays.
+    #[test]
+    fn a_folder_a_program_just_made_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        let old = dir.join("old").join("deeper");
+        write(&old.join("x.log"), 5);
+        age(&old.join("x.log"), OLD);
+        age(&old, OLD);
+        age(&dir.join("old"), OLD);
+        // Made just now by an installer, and nothing in it yet.
+        fs::create_dir_all(dir.join("is-AB12.tmp").join("unpacked")).unwrap();
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0))).unwrap();
+        assert_eq!((r.deleted, r.in_use), (1, 0));
+        assert!(dir.join("is-AB12.tmp").join("unpacked").is_dir());
+        assert!(!dir.join("old").exists());
     }
 
     #[test]
@@ -548,7 +613,7 @@ mod tests {
             eprintln!("skipped: could not create a directory link");
             return;
         }
-        let m = measure(&dir, Some(KEEP_NEWER_THAN), SystemTime::now()).unwrap();
+        let (m, _) = measure(&dir, Some(KEEP_NEWER_THAN), SystemTime::now()).unwrap();
         assert_eq!(m.files, 0, "the link's target is not counted");
         let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0)))
             .unwrap();
@@ -603,6 +668,96 @@ mod tests {
             assert!(clean(&link, None, SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0))).is_err());
         }
         assert!(measure(&tmp.path().join("missing"), None, SystemTime::now()).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_wrong_temp_setting_empties_nothing() {
+        let win = windows_dir().unwrap();
+        let system = win.ancestors().last().unwrap().to_path_buf();
+        for bad in [
+            "Users\\Ann",
+            "Users\\Ann\\Documents",
+            "Program Files\\Game",
+            "Games\\Template",
+            "Work\\Attempt 2",
+            // Only a folder above is named so.
+            "Users\\Temp\\Documents",
+            "Temp Projects\\work",
+            "Ann\\Temp\\work",
+            "Work\\Temp Projects",
+            // Somebody called Temp.
+            "Users\\Temp",
+            "Users\\tmp\\2",
+            "Work\\2",
+        ] {
+            assert!(!is_for_temp(&system.join(bad)), "{bad}");
+        }
+        for bad in ["System32", "SysWOW64\\drivers", "WinSxS\\Temp"] {
+            assert!(!is_for_temp(&win.join(bad)), "{bad}");
+        }
+        for good in ["Users\\Ann\\AppData\\Local\\Temp", "Users\\ANN~1\\AppData\\Local\\Temp\\2", "Users\\Temp\\AppData\\Local\\Temp", "Cache\\tmp", "Ann\\TEMP", "Ann\\Temporary files"] {
+            assert!(is_for_temp(&system.join(good)), "{good}");
+        }
+        assert!(is_for_temp(&win.join("Temp")));
+        // Wherever this PC keeps its profiles.
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert!(!is_for_temp(&profile) && !is_for_temp(&profile.with_file_name("Temp")));
+    }
+
+    /// Folders of random shape, with links that lead out of them at every depth: a clean takes
+    /// exactly the old files inside, and nothing outside changes.
+    #[test]
+    fn a_clean_never_leaves_its_folder() {
+        let mut seed = 5u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let mut links = 0;
+        for round in 0..40 {
+            let tmp = tempfile::tempdir().unwrap();
+            let (dir, outside) = (tmp.path().join("Temp"), tmp.path().join("Temp2"));
+            // Next to the folder, with nearly its name, and as old as what goes.
+            let precious: Vec<PathBuf> = ["a.tmp", "sub/b.tmp", "sub/deep/c.tmp"].iter().map(|f| outside.join(f)).collect();
+            for f in &precious {
+                write(f, 10);
+                age(f, OLD);
+            }
+            fs::create_dir(&dir).unwrap();
+            let mut folders = vec![dir.clone()];
+            let (mut old, mut new, mut ours) = (Vec::new(), Vec::new(), Vec::new());
+            for i in 0..25 {
+                let place = folders[random(folders.len() as u64) as usize].join(format!("n{i}"));
+                match random(10) {
+                    0..=3 => {
+                        fs::create_dir(&place).unwrap();
+                        folders.push(place);
+                    }
+                    4..=6 => {
+                        write(&place, 5);
+                        age(&place, OLD);
+                        old.push(place);
+                    }
+                    7..=8 => {
+                        write(&place, 5);
+                        new.push(place);
+                    }
+                    _ if ours.len() < 2 && dir_link(&place, &if random(2) == 0 { outside.clone() } else { outside.join("sub") }) => ours.push(place),
+                    _ => {}
+                }
+            }
+            links += ours.len();
+            let freed = AtomicU64::new(0);
+            let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&freed)).unwrap();
+            let counts = (r.deleted, r.recent, r.links, r.freed);
+            assert_eq!(counts, (old.len() as u64, new.len() as u64, ours.len() as u64, 5 * old.len() as u64), "round {round}");
+            assert!(old.iter().all(|f| !f.exists()), "round {round}: an old file stayed");
+            assert!(new.iter().all(|f| f.exists()), "round {round}: a recent file went");
+            assert!(ours.iter().all(|l| fs::symlink_metadata(l).is_ok()), "round {round}: a link went");
+            assert!(precious.iter().all(|f| fs::read(f).is_ok_and(|d| d == [7u8; 10])), "round {round}: a file outside changed");
+        }
+        assert!(links > 20, "{links} links made");
     }
 
     #[cfg(windows)]

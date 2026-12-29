@@ -246,6 +246,7 @@ mod tests {
                 skipped: 0,
             },
             table,
+            links: Vec::new(),
         };
         let back = crate::cache::VolumeCache::decode(&cache.encode()).unwrap();
         let shape = super::super::changes::tests::shape;

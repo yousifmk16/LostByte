@@ -1,0 +1,682 @@
+// What every page shares: the top bar, its menu and the status line.
+
+import { Theme, FocusRing, Enter } from "theme.slint";
+import { ShrinkState, RunBar } from "shrink.slint";
+import { HistoryState } from "history.slint";
+import { Prefs, Toggle } from "settings.slint";
+
+export global Icons {
+    in property <string> font: "Segoe Fluent Icons";
+}
+
+// 24 x 24 stroke icon.
+export component Glyph inherits Path {
+    in property <color> tone: Theme.text-muted;
+    in property <length> size: 16px;
+    width: size;
+    height: size;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: tone;
+    stroke-width: 1.8px;
+    fill: transparent;
+}
+
+// Chevron that turns (0 = pointing right, 1 = down) instead of swapping glyphs.
+export component Chevron inherits Path {
+    in property <float> turn;
+    in property <color> tone: Theme.text-faint;
+    property <angle> a: turn * 90deg;
+    width: 12px;
+    height: 12px;
+    viewbox-width: 12;
+    viewbox-height: 12;
+    stroke: tone;
+    stroke-width: 1.6px;
+    fill: transparent;
+    MoveTo { x: 6 - 2 * cos(a) + 4 * sin(a); y: 6 - 2 * sin(a) - 4 * cos(a); }
+    LineTo { x: 6 + 2 * cos(a); y: 6 + 2 * sin(a); }
+    LineTo { x: 6 - 2 * cos(a) - 4 * sin(a); y: 6 - 2 * sin(a) + 4 * cos(a); }
+}
+
+// Popup body: panel color, crisp edge, and a fast drop-in.
+export component PopBody inherits Rectangle {
+    // Where it comes from: above its place, or below for one that opens upwards.
+    in property <length> lift: -10px;
+    property <float> here: 0;
+    init => { here = 1; }
+    animate here { duration: Theme.anim-enter; easing: cubic-bezier(0.2, 0.8, 0.2, 1); }
+    Rectangle {
+        y: Theme.animate ? (1 - root.here) * root.lift : 0px;
+        width: parent.width;
+        height: parent.height;
+        opacity: Theme.animate ? root.here : 1;
+        background: Theme.c.panel;
+        border-radius: 12px;
+        border-width: 1px;
+        border-color: Theme.popover-border;
+        @children
+    }
+}
+
+component CaptionButton inherits Rectangle {
+    in property <bool> is-close;
+    in property <string> label;
+    in property <string> glyph;
+    callback clicked();
+    width: 48px;
+    background: !ta.has-hover ? transparent
+        : root.is-close ? (ta.pressed ? #a62317 : #c42b1c)
+        : (ta.pressed ? Theme.track : Theme.hover);
+    animate background { duration: Theme.anim-fast; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea {
+        mouse-cursor: default;
+        clicked => { root.clicked(); }
+    }
+    Text {
+        x: 0;
+        y: 0;
+        width: parent.width;
+        height: parent.height;
+        text: root.glyph;
+        font-family: Icons.font;
+        font-size: 11px;
+        color: root.is-close && ta.has-hover ? #ffffff : ta.has-hover ? Theme.text : Theme.text-soft;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Minimize, maximize and close.
+export component CaptionButtons inherits HorizontalLayout {
+    in property <bool> maximized;
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+    width: 144px;
+    CaptionButton { label: "Minimize"; glyph: "\u{E921}"; clicked => { root.minimize(); } }
+    CaptionButton {
+        label: root.maximized ? "Restore" : "Maximize";
+        glyph: root.maximized ? "\u{E923}" : "\u{E922}";
+        clicked => { root.toggle-maximize(); }
+    }
+    CaptionButton { is-close: true; label: "Close"; glyph: "\u{E8BB}"; clicked => { root.close(); } }
+}
+
+// A quiet button of the top bar and the status line: whatever is put inside, a hover fill and
+// the keyboard ring.
+export component BarButton inherits Rectangle {
+    in property <string> label;
+    in property <bool> enabled: true;
+    // Draws an edge, for the search box.
+    in property <bool> boxed;
+    callback clicked();
+    height: 36px;
+    border-radius: Theme.radius-large;
+    border-width: boxed ? 1px : 0px;
+    border-color: ta.has-hover && enabled ? Theme.line-strong.mix(Theme.text, 0.75) : Theme.control-border;
+    background: ta.pressed && enabled ? Theme.track : ta.has-hover && enabled ? Theme.hover : boxed ? Theme.control : transparent;
+    animate background { duration: Theme.anim-fast; }
+    accessible-role: button;
+    accessible-label: label;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    forward-focus: fs;
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == " " || e.text == "\n") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        clicked => { root.clicked(); }
+    }
+    @children
+    FocusRing { visible: fs.has-focus; radius: Theme.radius-large + 3px; }
+}
+
+// The two main pages, in the middle of the top bar. On another page neither is marked, and a press
+// goes to the one chosen.
+component PageSwitch inherits Rectangle {
+    // 0 Free up, 1 Explore, -1 neither.
+    in property <int> current;
+    callback chosen(int);
+    property <length> each: 98px * Theme.zoom;
+    property <int> last;
+    changed current => { if (root.current >= 0) { root.last = root.current; } }
+    init => { root.last = max(0, root.current); }
+    width: 2 * root.each + 6px;
+    height: 38px;
+    border-radius: 11px;
+    background: Theme.track;
+    accessible-role: tab-list;
+    accessible-label: "Page";
+    forward-focus: fs;
+    fs := FocusScope {
+        focus-on-click: false;
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow) { root.chosen(0); return accept; }
+            if (e.text == Key.RightArrow) { root.chosen(1); return accept; }
+            if (e.text == " " || e.text == "\n") { root.chosen(root.current < 0 ? root.last : 1 - root.current); return accept; }
+            reject
+        }
+    }
+    Rectangle {
+        x: 3px + root.last * root.each;
+        y: 3px;
+        width: root.each;
+        height: parent.height - 6px;
+        border-radius: 8px;
+        background: Theme.accent-fill;
+        border-width: 1px;
+        border-color: Theme.accent-ring;
+        opacity: root.current < 0 ? 0 : 1;
+        animate x { duration: Theme.anim-glide; easing: cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+        animate opacity { duration: Theme.anim-fast; }
+    }
+    for name[i] in ["Free up", "Explore"]: Rectangle {
+        x: 3px + i * root.each;
+        y: 3px;
+        width: root.each;
+        height: parent.height - 6px;
+        accessible-role: tab;
+        accessible-label: name;
+        accessible-item-selected: i == root.current;
+        accessible-action-default => { root.chosen(i); }
+        ta := TouchArea { mouse-cursor: pointer; clicked => { root.chosen(i); } }
+        Text {
+            text: name;
+            font-weight: 600;
+            color: i == root.current || ta.has-hover ? Theme.text : Theme.text-soft;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    FocusRing { visible: fs.has-focus; radius: 14px; }
+}
+
+// A folder on the way to the one on show.
+export struct Crumb {
+    id: int,
+    name: string,
+}
+
+component CrumbButton inherits BarButton {
+    in property <string> text;
+    width: min(root.most, t.preferred-width + 16px);
+    in property <length> most: 180px;
+    t := Text {
+        x: 8px;
+        width: parent.width - 16px;
+        text: root.text;
+        color: Theme.text-soft;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+}
+
+export component TopBar inherits Rectangle {
+    // 0 is the map or the clean-up list; the others are named by `page-title`.
+    in property <int> page;
+    in property <string> place;
+    in property <string> place-size;
+    in property <bool> scanning;
+    in property <bool> has-tree;
+    in property <bool> has-place;
+    in property <bool> maximized;
+    // Where the place button is, for its menu.
+    out property <length> place-x: place-btn.absolute-position.x;
+    out property <length> search-x: search.absolute-position.x;
+    // Folders around the one on show; empty when the whole scan shows.
+    in property <[Crumb]> crumbs;
+    in property <string> here;
+    in property <string> here-size;
+    callback crumb-chosen(int);
+    // The page switch is in the middle; each side has this much.
+    property <length> side: (self.width - switch.width) / 2 - 12px;
+    // Of the left side, what the menu button leaves.
+    property <length> room: root.side - 8px - menu-btn.width - 12px;
+    property <length> search-width: clamp(root.side - (root.tight ? 242px : 360px) * Theme.zoom, 110px, 330px);
+    // The first folder is always there, then as many of the last ones as fit.
+    property <int> last-crumbs: root.room > 560px ? 1 : 0;
+    property <length> crumb-most: root.last-crumbs > 0 ? 130px : 90px;
+    property <bool> inside: root.page == 0 && root.crumbs.length > 0;
+    callback drag();
+    callback back();
+    callback open-places();
+    callback rescan();
+    callback open-search();
+    in property <bool> list-open;
+    // Explore has a list beside the map.
+    in property <bool> has-list: true;
+    // Which main page is on: Explore, or Free up.
+    in property <bool> exploring;
+    callback main-chosen(bool);
+    callback toggle-list();
+    callback open-menu();
+    callback minimize();
+    callback toggle-maximize();
+    callback close();
+
+    // Too narrow for everything.
+    in property <bool> tight;
+    property <string> page-title: page == 1 ? "Schedule" : page == 3 ? "History" : "Settings";
+
+    height: 60px;
+    background: Theme.window;
+    TouchArea {
+        pointer-event(ev) => {
+            if (ev.kind == PointerEventKind.down && ev.button == PointerEventButton.left) { root.drag(); }
+        }
+    }
+    HorizontalLayout {
+        // Placed by hand, so that `tight` does not depend on itself.
+        x: 0px;
+        y: 0px;
+        width: root.side;
+        height: parent.height;
+        padding-left: 8px;
+        spacing: 8px;
+        alignment: start;
+        VerticalLayout {
+            alignment: center;
+            menu-btn := BarButton {
+                width: 72px;
+                height: 52px;
+                label: "LostByte menu";
+                clicked => { root.open-menu(); }
+                // As many pixels as the picture has (settings/icon.rs), so that it stays sharp.
+                Image { x: 4px; y: 4px; width: 44px; height: 44px; source: Theme.app-icon; }
+                Chevron { x: 54px; y: 20px; turn: 1; tone: Theme.text-muted; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            place-btn := BarButton {
+                visible: root.page == 0 && !root.inside;
+                width: self.visible ? place-row.preferred-width : 0px;
+                enabled: !root.scanning;
+                label: root.has-place ? "What to scan: " + root.place + (root.place-size == "" ? "" : ", " + root.place-size) : "Choose what to scan";
+                clicked => { root.open-places(); }
+                place-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 8px;
+                    spacing: 8px;
+                    Text {
+                        max-width: max(60px, root.room - 140px);
+                        text: root.has-place ? root.place : "Choose what to scan";
+                        font-size: Theme.font-title;
+                        font-weight: 700;
+                        color: Theme.text;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.place-size != "": Text {
+                        text: root.place-size;
+                        font-size: Theme.font-title;
+                        color: Theme.text-soft;
+                        vertical-alignment: center;
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Chevron { turn: 1; tone: root.scanning ? Theme.text-faint : Theme.text-muted; }
+                    }
+                }
+            }
+        }
+        if root.inside: VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: start;
+                height: 36px;
+                spacing: 2px;
+                BarButton {
+                    width: 36px;
+                    label: "Go back out (Backspace)";
+                    clicked => { root.crumb-chosen(-1); }
+                    Glyph { x: 8px; y: 8px; size: 20px; commands: "M12 19 L12 5.5 M6 11.5 L12 5.5 L18 11.5"; tone: Theme.text; }
+                }
+                CrumbButton {
+                    most: root.crumb-most;
+                    text: root.crumbs[0].name;
+                    label: "Out to " + self.text;
+                    clicked => { root.crumb-chosen(root.crumbs[0].id); }
+                }
+                Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
+                if root.crumbs.length > root.last-crumbs + 1: CrumbButton {
+                    text: "…";
+                    label: "Out to " + root.crumbs[root.crumbs.length - 1 - root.last-crumbs].name;
+                    clicked => { root.crumb-chosen(root.crumbs[root.crumbs.length - 1 - root.last-crumbs].id); }
+                }
+                if root.crumbs.length > root.last-crumbs + 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
+                if root.last-crumbs > 0 && root.crumbs.length > 1: CrumbButton {
+                    most: root.crumb-most;
+                    text: root.crumbs[root.crumbs.length - 1].name;
+                    label: "Out to " + self.text;
+                    clicked => { root.crumb-chosen(root.crumbs[root.crumbs.length - 1].id); }
+                }
+                if root.last-crumbs > 0 && root.crumbs.length > 1: Text { text: "›"; color: Theme.text-muted; vertical-alignment: center; }
+                Rectangle { width: 6px; }
+                Text {
+                    max-width: max(60px, root.room - (root.tight ? 170px : root.last-crumbs > 0 ? 450px : 280px));
+                    text: root.here;
+                    font-size: Theme.font-title;
+                    font-weight: 700;
+                    color: Theme.text;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                if !root.tight: Rectangle { width: 6px; }
+                if !root.tight: Text {
+                    text: root.here-size;
+                    font-size: Theme.font-title;
+                    color: Theme.text-soft;
+                    vertical-alignment: center;
+                }
+            }
+        }
+        if root.page != 0: VerticalLayout {
+            alignment: center;
+            BarButton {
+                width: back-row.preferred-width;
+                label: "Back from " + root.page-title;
+                clicked => { root.back(); }
+                back-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: 10px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph { size: 20px; commands: "M14.5 5 L7.5 12 L14.5 19"; tone: Theme.text; }
+                    }
+                    Text { text: root.page-title; font-size: Theme.font-title; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+    HorizontalLayout {
+        x: parent.width - self.width;
+        y: 0px;
+        width: root.side;
+        height: parent.height;
+        spacing: 8px;
+        alignment: end;
+        if root.page == 0: VerticalLayout {
+            alignment: center;
+            BarButton {
+                width: scan-row.preferred-width;
+                enabled: !root.scanning && root.has-place;
+                label: root.scanning ? "Scanning" : root.has-tree ? "Rescan" : "Scan";
+                clicked => { root.rescan(); }
+                scan-row := HorizontalLayout {
+                    padding-left: root.tight ? 8px : 10px;
+                    padding-right: root.tight ? 8px : 12px;
+                    spacing: 8px;
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph {
+                            size: 20px;
+                            commands: "M19.5 12 A7.5 7.5 0 1 1 17.2 6.6 M18 2.5 L18 7.2 L13.3 7.2";
+                            tone: root.scanning || !root.has-place ? Theme.text-faint : Theme.text;
+                        }
+                    }
+                    if !root.tight: Text {
+                        text: root.scanning ? "Scanning…" : root.has-tree ? "Rescan" : "Scan";
+                        color: root.scanning || !root.has-place ? Theme.text-faint : Theme.text;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            search := BarButton {
+                width: root.search-width;
+                boxed: true;
+                enabled: root.has-tree;
+                label: "Search this scan, or type a command (Control K)";
+                clicked => { root.open-search(); }
+                HorizontalLayout {
+                    padding-left: 12px;
+                    padding-right: 10px;
+                    spacing: 9px;
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph { size: 20px; commands: "M16 10.5 A5.5 5.5 0 1 1 5 10.5 A5.5 5.5 0 1 1 16 10.5 Z M14.6 14.6 L20 20"; }
+                    }
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.search-width < 310px ? "Search" : "Search or type a command";
+                        color: root.has-tree ? Theme.text-muted : Theme.text-faint;
+                        overflow: elide;
+                        vertical-alignment: center;
+                    }
+                    if root.search-width > 160px: Text { text: "Ctrl K"; font-size: Theme.font-small; color: root.has-tree ? Theme.text-muted : Theme.text-faint; vertical-alignment: center; }
+                }
+            }
+        }
+        if root.page == 0 && root.has-list: VerticalLayout {
+            alignment: center;
+            BarButton {
+                width: list-row.preferred-width;
+                enabled: root.has-tree;
+                label: root.list-open ? "Close the list" : "Show the list of folders and biggest files";
+                clicked => { root.toggle-list(); }
+                if root.list-open: Rectangle { border-radius: 8px; background: Theme.track; }
+                list-row := HorizontalLayout {
+                    padding-left: 8px;
+                    padding-right: root.tight ? 8px : 10px;
+                    spacing: 7px;
+                    VerticalLayout {
+                        alignment: center;
+                        Glyph { size: 20px; commands: "M8.5 7 L20 7 M8.5 12 L20 12 M8.5 17 L20 17 M3.8 7 L4.6 7 M3.8 12 L4.6 12 M3.8 17 L4.6 17"; tone: root.has-tree ? Theme.text : Theme.text-faint; }
+                    }
+                    if !root.tight: Text { text: "List"; color: root.has-tree ? Theme.text : Theme.text-faint; vertical-alignment: center; }
+                }
+            }
+        }
+        VerticalLayout {
+            CaptionButtons {
+                height: 40px;
+                maximized: root.maximized;
+                minimize => { root.minimize(); }
+                toggle-maximize => { root.toggle-maximize(); }
+                close => { root.close(); }
+            }
+            Rectangle { }
+        }
+    }
+    switch := PageSwitch {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        current: root.page != 0 ? -1 : root.exploring ? 1 : 0;
+        chosen(i) => { root.main-chosen(i == 1); }
+    }
+}
+
+// What can be freed, the same numbers on both main pages (src/gain.rs).
+export struct GainPart {
+    size: string,
+    // Of the total, 0 to 1.
+    share: float,
+    any: bool,
+    // What its button frees now.
+    ticked: string,
+    ticked-count: int,
+}
+
+// A part as it is on show: while numbers count, on the way to the real one.
+export struct GainShown {
+    size: string,
+    share: float,
+}
+
+// How paths are written for reading.
+export global Names {
+    // Several places at once: "C: and D:". Empty for a single one, which reads well as it is.
+    pure callback places(string) -> string;
+}
+
+export global GainState {
+    in property <string> total;
+    // The same in two pieces, for the large type.
+    in property <string> number;
+    in property <string> unit;
+    in property <bool> any;
+    in property <bool> measuring;
+    in property <GainPart> shrink;
+    in property <GainPart> builds;
+    in property <GainPart> temp;
+    in property <GainPart> bin;
+    // The same for the eye. What is read aloud and what buttons do goes by the ones above.
+    in property <string> shown-total;
+    in property <string> shown-number;
+    in property <string> shown-unit;
+    in property <[GainShown]> shown: [{}, {}, {}, {}];
+}
+
+component AppMenuRow inherits Rectangle {
+    in property <string> text;
+    in property <string> detail;
+    in property <bool> current;
+    in property <bool> enabled: true;
+    in property <bool> has-switch;
+    in property <bool> on;
+    callback chosen();
+    callback entered();
+    height: 38px;
+    border-radius: 7px;
+    background: current && enabled ? Theme.hover : transparent;
+    accessible-role: button;
+    accessible-label: text + (detail == "" ? "" : ", " + detail) + (has-switch ? (on ? ", on" : ", off") : "");
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.chosen(); } }
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? pointer : default;
+        changed has-hover => { if (self.has-hover) { root.entered(); } }
+        clicked => { root.chosen(); }
+    }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 12px;
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            color: root.enabled ? Theme.text : Theme.text-faint;
+            overflow: elide;
+            vertical-alignment: center;
+        }
+        if root.detail != "": Text {
+            text: root.detail;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            vertical-alignment: center;
+        }
+        if root.has-switch: VerticalLayout {
+            alignment: center;
+            Toggle {
+                accessible-name: root.text;
+                checked: root.on;
+                toggled(v) => { root.chosen(); }
+            }
+        }
+    }
+}
+
+// The menu's lines (its PopupWindow lives in AppWindow). Up, Down, Enter and Escape work.
+export component AppMenu inherits VerticalLayout {
+    in property <bool> can-export;
+    in property <string> hidden-text;
+    callback open-page(int);
+    callback export-csv();
+    callback done();
+    property <int> current: -1;
+    property <int> last: root.can-export ? 3 : 2;
+    function choose(i: int) {
+        if (i == 0 || i == 1) { root.open-page(i + 3); root.done(); }
+        if (i == 2) { Prefs.show-hidden = !Prefs.show-hidden; Prefs.changed(); }
+        if (i == 3 && root.can-export) { root.export-csv(); root.done(); }
+    }
+    padding: 6px;
+    FocusScope {
+        height: 0px;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == Key.DownArrow) { root.current = root.current >= root.last ? 0 : root.current + 1; return accept; }
+            if (e.text == Key.UpArrow) { root.current = root.current <= 0 ? root.last : root.current - 1; return accept; }
+            if (e.text == "\n" || e.text == " ") { root.choose(root.current); return accept; }
+            if (e.text == Key.Escape) { root.done(); return accept; }
+            reject
+        }
+    }
+    AppMenuRow { text: "History"; detail: HistoryState.badge; current: root.current == 0; entered => { root.current = 0; } chosen => { root.choose(0); } }
+    AppMenuRow { text: "Settings"; current: root.current == 1; entered => { root.current = 1; } chosen => { root.choose(1); } }
+    Rectangle { height: 9px; Rectangle { y: 4px; height: 1px; background: Theme.line; } }
+    AppMenuRow {
+        text: "Show hidden and Windows files";
+        detail: root.hidden-text;
+        has-switch: true;
+        on: Prefs.show-hidden;
+        current: root.current == 2;
+        entered => { root.current = 2; }
+        chosen => { root.choose(2); }
+    }
+    AppMenuRow { text: "Export CSV to Documents"; enabled: root.can-export; current: root.current == 3; entered => { root.current = 3; } chosen => { root.choose(3); } }
+}
+
+// The line at the bottom of every page: what happened last, the drive, and a run that goes on.
+export component StatusLine inherits Rectangle {
+    // Not where the total stands in large type already.
+    in property <bool> show-total: true;
+    in property <string> text;
+    in property <string> drive;
+    in property <bool> busy;
+    height: 28px;
+    background: Theme.window;
+    HorizontalLayout {
+        padding-left: 16px;
+        padding-right: 16px;
+        spacing: 16px;
+        if root.busy: VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 8px;
+                height: 8px;
+                border-radius: 4px;
+                background: Theme.accent;
+                opacity: Theme.animate ? 0.45 + 0.55 * abs(sin(animation-tick() / 900ms * 180deg)) : 1;
+            }
+        }
+        Text {
+            horizontal-stretch: 1;
+            text: root.text;
+            overflow: elide;
+            vertical-alignment: center;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+            accessible-role: AccessibleRole.text;
+        }
+        if GainState.any && root.show-total: Text {
+            text: GainState.shown-total + " you could free" + (GainState.measuring ? " so far" : "");
+            vertical-alignment: center;
+            color: Theme.text;
+            font-weight: 600;
+            font-size: Theme.font-small;
+            accessible-role: AccessibleRole.text;
+        }
+        if root.drive != "": Text {
+            text: root.drive;
+            vertical-alignment: center;
+            color: Theme.text-muted;
+            font-size: Theme.font-small;
+        }
+    }
+}

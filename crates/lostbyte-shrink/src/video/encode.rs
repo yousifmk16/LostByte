@@ -484,8 +484,22 @@ pub fn run_ffmpeg(
             let tail = last_lines(&stderr_text, 6);
             Err(EncodeError::Failed(if tail.is_empty() { msg } else { format!("{msg}: {tail}") }))
         }
+        Ok(()) => match unread_input(&stderr_text) {
+            Some(why) => Err(EncodeError::Failed(why)),
+            None => Ok(()),
+        },
         other => other,
     }
+}
+
+/// Why the output would be missing the end, when ffmpeg says that it did not get all of its input:
+/// it carries on with what it has and reports success. ffprobe often says nothing at all.
+pub(crate) fn unread_input(stderr: &str) -> Option<String> {
+    const SIGNS: [&str; 5] =
+        ["partial file", "File ended prematurely", "Error during demuxing", "I/O error", "Input/output error"];
+    // Only ffmpeg's own lines: "[in#0/matroska,webm @ 0000015d] File ended prematurely".
+    let line = stderr.lines().map(str::trim).find(|l| l.starts_with('[') && SIGNS.iter().any(|s| l.contains(s)))?;
+    Some(format!("stopped, the video is cut off or could not be read to its end: {}", line.rsplit("] ").next().unwrap_or(line)))
 }
 
 fn last_lines(s: &str, n: usize) -> String {

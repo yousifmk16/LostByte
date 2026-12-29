@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -32,6 +32,7 @@ pub enum Density {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Font {
+    MonaSans,
     Manrope,
     Inter,
     Geist,
@@ -41,7 +42,8 @@ pub enum Font {
 }
 
 impl Font {
-    pub const ALL: [Font; 6] = [
+    pub const ALL: [Font; 7] = [
+        Font::MonaSans,
         Font::Manrope,
         Font::Inter,
         Font::Geist,
@@ -58,7 +60,7 @@ impl Font {
         usize::try_from(i)
             .ok()
             .and_then(|i| Font::ALL.get(i).copied())
-            .unwrap_or(Font::Manrope)
+            .unwrap_or(Font::MonaSans)
     }
 }
 
@@ -76,6 +78,26 @@ pub enum TreemapColor {
     Age,
 }
 
+/// The main page that was used last, and opens next time: Free up (`clean-up` in the file, from
+/// when the two were modes) or Explore (`map`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    #[serde(rename = "map")]
+    Explore,
+    #[serde(rename = "clean-up")]
+    FreeUp,
+}
+
+/// Light or dark, whatever the palette. `System` follows the app mode chosen in Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
 /// Older files may still hold `backdrop`, `effect-strength` and `renderer` (the removed glass
 /// backdrop, see `docs/glass-backdrop-removed.md`); `from_value` skips them and the next save
 /// drops them.
@@ -83,7 +105,9 @@ pub enum TreemapColor {
 #[serde(rename_all = "kebab-case")]
 pub struct Settings {
     pub version: u32,
+    pub mode: Mode,
     pub palette: String,
+    pub appearance: Appearance,
     pub accent: String,
     pub motion: Motion,
     pub animation_speed: f32,
@@ -101,23 +125,17 @@ pub struct Settings {
     /// The Analyze tree and treemap show files and folders Windows marks hidden.
     pub show_hidden: bool,
     /// Share of the PC (1..=100 percent) each shrink run starts at;
-    /// the Shrink page's slider changes a run's share live (0 there pauses).
+    /// the slider of a run changes its share live (0 there pauses).
     pub cpu_percent: u8,
     /// Shows manual CRF quality, encoding speed preset, and audio bitrate controls on Shrink.
     pub shrink_expert: bool,
     /// Folders picked with Choose a folder… in the Analyze scan picker, newest first.
     pub saved_folders: Vec<String>,
-    /// Analyze splits, as shares: tree and side column above the treemap (height), tree
-    /// beside the side column (width), By kind above Biggest files (side column height).
-    pub split_top: f32,
-    pub split_tree: f32,
-    pub split_side: f32,
+    /// Width of the list beside the map, as a share.
+    pub split_list: f32,
 }
 
-/// Default Analyze splits (see `Settings::split_top` and the two after it).
-pub const SPLIT_TOP: f32 = 0.8;
-pub const SPLIT_TREE: f32 = 0.66;
-pub const SPLIT_SIDE: f32 = 0.5;
+pub const SPLIT_LIST: f32 = 0.36;
 
 /// Logical processors of this PC.
 pub fn logical_cores() -> usize {
@@ -128,18 +146,20 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             version: VERSION,
+            mode: Mode::FreeUp,
             palette: palette::DEFAULT_PALETTE.into(),
+            appearance: Appearance::System,
             accent: palette::PALETTE_ACCENT.into(),
             motion: Motion::Full,
             animation_speed: 1.0,
             ui_scale: 1.0,
             density: Density::Comfortable,
-            font: Font::Inter,
+            font: Font::MonaSans,
             default_path: String::new(),
             start_with_last_scan: true,
             remember_tab: false,
             last_page: 0,
-            treemap_style: TreemapStyle::Cushion,
+            treemap_style: TreemapStyle::Flat,
             treemap_color: TreemapColor::Type,
             treemap_frames: true,
             confirm_before_delete: true,
@@ -147,9 +167,7 @@ impl Default for Settings {
             cpu_percent: 50,
             shrink_expert: false,
             saved_folders: Vec::new(),
-            split_top: SPLIT_TOP,
-            split_tree: SPLIT_TREE,
-            split_side: SPLIT_SIDE,
+            split_list: SPLIT_LIST,
         }
     }
 }
@@ -171,9 +189,7 @@ impl Settings {
         self.default_path = self.default_path.trim().to_string();
         // A default of 0 would start every run paused.
         self.cpu_percent = self.cpu_percent.clamp(1, 100);
-        self.split_top = finite_clamp(self.split_top, 0.3, 0.92, d.split_top);
-        self.split_tree = finite_clamp(self.split_tree, 0.3, 0.85, d.split_tree);
-        self.split_side = finite_clamp(self.split_side, 0.15, 0.85, d.split_side);
+        self.split_list = finite_clamp(self.split_list, 0.2, 0.6, d.split_list);
         self.saved_folders.retain(|f| !f.trim().is_empty());
         self.saved_folders.truncate(crate::places::MAX_SAVED);
         self.version = VERSION;
@@ -193,7 +209,9 @@ impl Settings {
                 *out = parsed;
             }
         }
+        take(map, "mode", &mut s.mode);
         take(map, "palette", &mut s.palette);
+        take(map, "appearance", &mut s.appearance);
         take(map, "accent", &mut s.accent);
         take(map, "motion", &mut s.motion);
         take(map, "animation-speed", &mut s.animation_speed);
@@ -212,10 +230,22 @@ impl Settings {
         take(map, "cpu-percent", &mut s.cpu_percent);
         take(map, "shrink-expert", &mut s.shrink_expert);
         take(map, "saved-folders", &mut s.saved_folders);
-        take(map, "split-top", &mut s.split_top);
-        take(map, "split-tree", &mut s.split_tree);
-        take(map, "split-side", &mut s.split_side);
+        take(map, "split-list", &mut s.split_list);
         s.sanitized()
+    }
+
+    /// Whether the window is dark now.
+    pub fn dark(&self) -> bool {
+        match self.appearance {
+            Appearance::System => window::system_dark(),
+            Appearance::Light => false,
+            Appearance::Dark => true,
+        }
+    }
+
+    /// The colors in use now.
+    pub fn tokens(&self) -> palette::Tokens {
+        palette::tokens(&self.palette, &self.accent, self.dark())
     }
 
     pub fn motion_factor(&self) -> f32 {
@@ -263,6 +293,20 @@ pub fn migrate(value: Value) -> Value {
                 .or_insert(Value::String("reduced".into()));
         }
     }
+    if version < 3 {
+        // Light or dark came with the palette: Daylight was the light one. Without a palette
+        // the file meant Graphite, the default then.
+        let was = map.get("palette").and_then(Value::as_str).unwrap_or("graphite").to_string();
+        let light = was == "daylight";
+        if light || !map.contains_key("palette") {
+            map.insert("palette".into(), Value::from("graphite"));
+        }
+        // So was the font.
+        map.entry("font").or_insert_with(|| Value::from("inter"));
+        map.entry("appearance").or_insert_with(|| Value::from(if light { "light" } else { "dark" }));
+        // Shaded blocks were the default and saved like a choice. Names read better on flat ones.
+        map.remove("treemap-style");
+    }
     map.insert("version".into(), Value::from(VERSION));
     Value::Object(map)
 }
@@ -285,12 +329,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_page_of_an_older_mode_opens_and_a_bad_value_is_free_up() {
+        let mode = |v| Settings::from_value(v).mode;
+        assert_eq!(mode(json!({"version": 3, "palette": "nord"})), Mode::FreeUp);
+        assert_eq!(mode(json!({"version": 3, "mode": "clean-up"})), Mode::FreeUp);
+        assert_eq!(mode(json!({"version": 3, "mode": "map"})), Mode::Explore);
+        assert_eq!(mode(json!({"version": 3, "mode": "other"})), Mode::FreeUp);
+    }
+
+    #[test]
     fn defaults_round_trip() {
         let s = Settings::default();
         let v = serde_json::to_value(&s).unwrap();
-        assert_eq!(v["palette"], "graphite");
+        assert_eq!(v["palette"], "tide");
+        assert_eq!(v["appearance"], "system");
         assert!(v.get("backdrop").is_none());
-        assert_eq!(v["treemap-style"], "cushion");
+        assert_eq!(v["treemap-style"], "flat");
         assert_eq!(Settings::from_value(v), s);
     }
 
@@ -298,6 +352,7 @@ mod tests {
     fn every_field_round_trips() {
         let s = Settings {
             palette: "nord".into(),
+            appearance: Appearance::Light,
             accent: "teal".into(),
             motion: Motion::Reduced,
             animation_speed: 1.5,
@@ -308,16 +363,13 @@ mod tests {
             start_with_last_scan: false,
             remember_tab: true,
             last_page: 3,
-            treemap_style: TreemapStyle::Flat,
+            treemap_style: TreemapStyle::Cushion,
             treemap_color: TreemapColor::Age,
             treemap_frames: false,
             confirm_before_delete: false,
             show_hidden: true,
             cpu_percent: 25,
             shrink_expert: true,
-            split_top: 0.7,
-            split_tree: 0.5,
-            split_side: 0.4,
             ..Settings::default()
         };
         let text = serde_json::to_string(&s).unwrap();
@@ -328,7 +380,8 @@ mod tests {
     #[test]
     fn bad_values_fall_back_per_field() {
         let s = Settings::from_value(json!({
-            "version": 2,
+            "version": 3,
+            "appearance": "dusk",
             "palette": "nope",
             "accent": 7,
             "animation-speed": -1,
@@ -341,6 +394,7 @@ mod tests {
         }));
         let d = Settings::default();
         assert_eq!(s.palette, d.palette);
+        assert_eq!(s.appearance, d.appearance);
         assert_eq!(s.accent, d.accent);
         assert_eq!(s.animation_speed, 0.25);
         assert_eq!(s.ui_scale, 0.75);
@@ -356,8 +410,8 @@ mod tests {
             assert_eq!(f.index(), i as i32);
             assert_eq!(Font::from_index(i as i32), *f);
         }
-        assert_eq!(Font::from_index(-1), Font::Manrope);
-        assert_eq!(Font::from_index(99), Font::Manrope);
+        assert_eq!(Font::from_index(-1), Font::MonaSans);
+        assert_eq!(Font::from_index(99), Font::MonaSans);
         assert_eq!(
             serde_json::to_value(Font::IbmPlexSans).unwrap(),
             "ibm-plex-sans"
@@ -413,6 +467,8 @@ mod tests {
             s,
             Settings {
                 palette: "nord".into(),
+                appearance: Appearance::Dark,
+                font: Font::Inter,
                 ..Settings::default()
             }
         );
@@ -437,6 +493,37 @@ mod tests {
         assert_eq!(s.motion, Motion::Reduced);
         assert!(!s.confirm_before_delete);
         assert_eq!(s.version, VERSION);
+    }
+
+    #[test]
+    fn light_or_dark_moves_out_of_the_palette() {
+        let from = |v: Value| {
+            let s = Settings::from_value(v);
+            (s.palette.clone(), s.appearance)
+        };
+        assert_eq!(from(json!({"version": 2, "palette": "daylight"})), ("graphite".into(), Appearance::Light));
+        assert_eq!(from(json!({"version": 2, "palette": "nord"})), ("nord".into(), Appearance::Dark));
+        assert_eq!(from(json!({"version": 2})), ("graphite".into(), Appearance::Dark), "the old default stays");
+        assert_eq!(from(json!({"theme": "daylight"})), ("graphite".into(), Appearance::Light), "version 1");
+        assert_eq!(from(json!({"version": 3, "palette": "nord", "appearance": "light"})), ("nord".into(), Appearance::Light));
+    }
+
+    #[test]
+    fn blocks_become_flat_once() {
+        let from = |v: Value| Settings::from_value(v).treemap_style;
+        assert_eq!(from(json!({"version": 2, "treemap-style": "cushion"})), TreemapStyle::Flat);
+        assert_eq!(from(json!({"version": 3, "treemap-style": "cushion"})), TreemapStyle::Cushion, "chosen since");
+        assert_eq!(from(json!({})), TreemapStyle::Flat);
+    }
+
+    #[test]
+    fn every_palette_opens_light_and_dark() {
+        for p in &palette::PALETTES {
+            for (appearance, dark) in [(Appearance::Light, false), (Appearance::Dark, true)] {
+                let s = Settings { palette: p.id.into(), appearance, ..Settings::default() };
+                assert_eq!((s.dark(), s.tokens().dark), (dark, dark), "{}", p.id);
+            }
+        }
     }
 
     #[test]

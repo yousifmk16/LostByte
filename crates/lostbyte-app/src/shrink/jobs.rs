@@ -32,6 +32,10 @@ const JPEG_LOSSY_BELOW: f64 = 0.9;
 /// `$XDG_DATA_HOME/lostbyte/journal.jsonl` (or `~/.local/share/...`) elsewhere.
 /// The one source of truth for the Shrink and History pages.
 pub fn journal_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(p) = TEST_JOURNAL.with(|t| t.borrow().clone()) {
+        return p;
+    }
     if let Some(p) = std::env::var_os(JOURNAL_ENV).filter(|p| !p.is_empty()) {
         return PathBuf::from(p);
     }
@@ -49,10 +53,25 @@ pub fn journal_path() -> PathBuf {
         .join("journal.jsonl")
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The change log of the test on this thread; its originals go to a `bin` folder next to it.
+    pub(crate) static TEST_JOURNAL: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether originals go to a folder instead of the Recycle Bin: a demo or a test.
+fn own_bin() -> bool {
+    #[cfg(test)]
+    if TEST_JOURNAL.with(|t| t.borrow().is_some()) {
+        return true;
+    }
+    std::env::var_os(JOURNAL_ENV).is_some_and(|p| !p.is_empty())
+}
+
 /// Where replaced originals go: the system Recycle Bin, or with [`JOURNAL_ENV`] set a `bin`
 /// folder next to that journal.
 pub fn recycler() -> Arc<dyn Recycler> {
-    if std::env::var_os(JOURNAL_ENV).is_some_and(|p| !p.is_empty()) {
+    if own_bin() {
         let dir = journal_path()
             .parent()
             .map(|d| d.join("bin"))
@@ -64,7 +83,7 @@ pub fn recycler() -> Arc<dyn Recycler> {
     Arc::new(TrashRecycler)
 }
 
-/// Queue settings for a run from the Shrink page. `cpu` is the run's live CPU limit (it
+/// Queue settings for a run. `cpu` is the run's live CPU limit (it
 /// starts at the Settings default; the page's slider changes it while the run goes).
 /// `save` keeps the run on disk (next to the change log) so it can be stopped and resumed.
 pub fn options(opts: &Options, cpu: CpuLimit, save: Option<serde_json::Value>) -> QueueOptions {
