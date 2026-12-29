@@ -74,7 +74,7 @@ fn change(f: impl Fn(&mut OwnSettings, VideoSettings)) {
     update(|c| {
         c.start_error.clear();
         let page = c.video();
-        let keys: Vec<u64> = selected(c).iter().map(|i| path_key(&i.path)).collect();
+        let keys: std::collections::HashSet<u64> = selected(c).iter().map(|i| path_key(&i.path)).collect();
         let g = &mut c.groups[Kind::Video.index()];
         let min_saving = g.min_saving;
         for item in g.items.iter_mut().filter(|i| keys.contains(&path_key(&i.path))) {
