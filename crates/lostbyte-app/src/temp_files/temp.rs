@@ -396,8 +396,11 @@ fn clean_dir(
             if dir.dir(name).and_then(|inside| clean_dir(&inside, keep, now, cancel, freed, r)).is_err() {
                 r.in_use += 1;
             }
-            // Only goes when empty; a folder still holding kept files stays.
-            let _ = dir.remove_empty(name);
+            // Only goes when empty: a folder still holding kept files stays. So does a recent one,
+            // which a program may have made for what it is about to write.
+            if !is_recent(&meta, keep, now) {
+                let _ = dir.remove_empty(name);
+            }
             continue;
         }
         if is_recent(&meta, keep, now) {
@@ -479,7 +482,11 @@ mod tests {
     }
 
     fn age(p: &Path, by: Duration) {
-        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        let mut open = fs::OpenOptions::new();
+        // Folders open only with this flag.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut open, windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS);
+        let f = open.write(true).open(p).unwrap();
         let t = SystemTime::now() - by;
         let times = fs::FileTimes::new().set_modified(t);
         #[cfg(windows)]
@@ -558,7 +565,29 @@ mod tests {
         assert!(dir.is_dir(), "the folder itself stays");
         assert!(c.exists(), "recent file kept");
         assert!(!a.exists() && !b.exists() && !ro.exists());
-        assert!(!dir.join("sub").exists(), "emptied subfolder removed");
+        assert!(dir.join("sub").exists(), "it is as recent as the files that are kept");
+        age(&dir.join("sub"), OLD);
+        let gone = clean(&dir, Some(KEEP_NEWER_THAN), now, &AtomicBool::new(false), &Freed::new(&freed)).unwrap();
+        assert_eq!((gone.deleted, gone.recent), (0, 1));
+        assert!(!dir.join("sub").exists(), "an old empty subfolder goes");
+    }
+
+    /// Old folders go with their old files, however deep, and every recent folder stays.
+    #[test]
+    fn a_folder_a_program_just_made_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("Temp");
+        let old = dir.join("old").join("deeper");
+        write(&old.join("x.log"), 5);
+        age(&old.join("x.log"), OLD);
+        age(&old, OLD);
+        age(&dir.join("old"), OLD);
+        // Made just now by an installer, and nothing in it yet.
+        fs::create_dir_all(dir.join("is-AB12.tmp").join("unpacked")).unwrap();
+        let r = clean(&dir, Some(KEEP_NEWER_THAN), SystemTime::now(), &AtomicBool::new(false), &Freed::new(&AtomicU64::new(0))).unwrap();
+        assert_eq!((r.deleted, r.in_use), (1, 0));
+        assert!(dir.join("is-AB12.tmp").join("unpacked").is_dir());
+        assert!(!dir.join("old").exists());
     }
 
     #[test]
