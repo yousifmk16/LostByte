@@ -4,7 +4,7 @@
 //! estimates go through the engine's `queue::Registry::plan` (in parallel); videos keep their
 //! ffprobe result so a preset change can re-estimate without probing again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1200,8 +1200,9 @@ pub fn release(groups: &mut [Group], path: &Path) {
 
 /// Removes what is no longer on disk at `deleted` or inside those folders.
 pub fn remove_deleted(groups: &mut [Group], deleted: &[PathBuf]) {
+    let deleted: HashSet<&Path> = deleted.iter().map(PathBuf::as_path).collect();
     for g in groups {
-        g.items.retain(|i| !(deleted.iter().any(|p| i.path.starts_with(p)) && is_gone(&i.path)));
+        g.items.retain(|i| !(i.path.ancestors().any(|p| deleted.contains(p)) && is_gone(&i.path)));
     }
 }
 
@@ -1210,6 +1211,22 @@ mod tests {
     use super::*;
     use lostbyte_core::classify;
     use lostbyte_core::tree::{NO_PARENT, RawEntry};
+
+    #[test]
+    fn many_deletes_leave_a_very_long_list_quickly() {
+        let there = tempfile::tempdir().unwrap();
+        std::fs::write(there.path().join("kept.avi"), b"x").unwrap();
+        let path = |i: usize| there.path().join(format!("d{}", i / 100)).join(format!("f{i}.avi"));
+        let item = |path: PathBuf| Item::new(Found { path, rel: String::new(), size: 1, origin: None, done: false }, 0);
+        let items = (0..100_000).map(|i| item(path(i))).chain([item(there.path().join("kept.avi"))]).collect();
+        let mut groups = [Group { kind: Kind::Video, items, selected: true, unavailable: None, already_small: 0, min_saving: 0.0, explicit: false }];
+        let mut deleted: Vec<PathBuf> = (0..2000).map(path).collect();
+        deleted.push(there.path().join("kept.avi"));
+        let t = std::time::Instant::now();
+        remove_deleted(&mut groups, &deleted);
+        assert_eq!(groups[0].items.len(), 98_001);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
+    }
 
     fn entry(name: &str, parent: NodeId, size: u64, is_dir: bool, modified: i64) -> RawEntry {
         RawEntry {

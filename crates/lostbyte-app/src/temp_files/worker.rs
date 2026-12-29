@@ -2,6 +2,7 @@
 //! an item to the Recycle Bin (asked for on Analyze). The UI polls `Control` for progress and
 //! gets one `Done` at the end.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -494,16 +495,10 @@ fn norm_path(p: &Path) -> PathBuf {
 /// the already-moved child or double-count its size.
 pub fn prune_nested<T>(items: Vec<(PathBuf, T)>) -> Vec<(PathBuf, T)> {
     let norms: Vec<PathBuf> = items.iter().map(|(p, _)| norm_path(p)).collect();
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        let p = &norms[idx];
-        let nested = norms.iter().enumerate().any(|(j, other)| j != idx && other != p && p.starts_with(other));
-        if !nested && seen.insert(p.clone()) {
-            out.push(item);
-        }
-    }
-    out
+    let all: HashSet<&Path> = norms.iter().map(PathBuf::as_path).collect();
+    let mut seen = HashSet::new();
+    let nested = |p: &Path| p.ancestors().skip(1).any(|a| all.contains(a));
+    std::iter::zip(items, &norms).filter(|(_, p)| !nested(p) && seen.insert(p.as_path())).map(|(item, _)| item).collect()
 }
 
 /// Moves each item to the Recycle Bin; one that is refused or fails does not stop the rest.
@@ -719,6 +714,14 @@ mod tests {
                 assert!(left.iter().enumerate().all(|(j, b)| i == j || !under(a.1, b.1)), "{picks:?} -> {left:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_very_long_selection_is_pruned_quickly() {
+        let items: Vec<(PathBuf, u64)> = (0..100_000).map(|i| (PathBuf::from(format!(r"C:\d{}\f{i}.tmp", i / 100)), 1)).collect();
+        let t = std::time::Instant::now();
+        assert_eq!(prune_nested(items).len(), 100_000);
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "{:?}", t.elapsed());
     }
 
     #[test]
