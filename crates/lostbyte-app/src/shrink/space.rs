@@ -1,8 +1,8 @@
 //! Free and total space of the volume holding a path, for the plan's free-space bar.
 //! (The pipeline does its own check before each file; this is display only.)
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// `(free, total)` bytes of the volume holding `path` (or the sum across `;`-separated
 /// paths such as `"C:\; D:\"`), if they can be read.
@@ -15,12 +15,28 @@ pub fn free_and_total(path: &Path) -> Option<(u64, u64)> {
     read(path)
 }
 
-/// Adds up `read` over the `;`-separated paths of `text`; unreadable ones are left out.
+/// The drive or network share of `path`, the same for every folder on it.
+fn volume(path: &Path) -> String {
+    match path.components().next() {
+        Some(Component::Prefix(p)) => match p.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => char::from(d.to_ascii_uppercase()).to_string(),
+            Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
+                format!("{}\\{}", server.to_string_lossy(), share.to_string_lossy()).to_uppercase()
+            }
+            _ => path.to_string_lossy().into_owned(),
+        },
+        _ => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// Adds up `read` over the `;`-separated paths of `text`, each drive once; unreadable ones are left out.
 fn sum_parts(text: &str, read: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(u64, u64)> {
+    let mut seen = HashSet::new();
     text.split(';')
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .filter_map(|p| read(Path::new(p)))
+        .map(|p| Path::new(p.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        // A folder that cannot be read does not stand for its drive.
+        .filter_map(|p| read(p).filter(|_| seen.insert(volume(p))))
         .reduce(|(f, t), (f2, t2)| (f.saturating_add(f2), t.saturating_add(t2)))
 }
 
@@ -65,5 +81,20 @@ mod tests {
         };
         assert_eq!(super::sum_parts("C:\\; D:\\; X:\\;", read), Some((15, 150)));
         assert_eq!(super::sum_parts("X:\\; ;", read), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn two_folders_of_one_drive_count_once() {
+        let read = |p: &std::path::Path| (!p.ends_with("gone")).then_some((10, 100));
+        for (places, times) in [
+            (r"D:\one; D:\two", 1),
+            (r"D:\one; d:\two; \\?\D:\three", 1),
+            (r"D:\gone; D:\two", 1),
+            (r"C:\one; D:\two; D:\", 2),
+            (r"\\pc\films\a; \\PC\Films\b; \\pc\music", 2),
+        ] {
+            assert_eq!(super::sum_parts(places, read), Some((10 * times, 100 * times)), "{places}");
+        }
     }
 }
