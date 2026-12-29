@@ -1,5 +1,6 @@
 # Builds LostByte and puts it in dist\LostByte (bundles FFmpeg by default; pass -Slim to omit FFmpeg):
 #   dist\lostbyte-standalone.exe                    (single lightweight executable)
+#   dist\THIRD-PARTY-NOTICES.txt                    (licenses of what is built into it: publish both)
 #   dist\LostByte\lostbyte.exe
 #   dist\LostByte\qpdf\qpdf.exe + its DLLs          (found by the app in its "qpdf" subfolder)
 #   dist\LostByte\ffmpeg\ffmpeg.exe, ffprobe.exe    (bundled by default; omitted with -Slim)
@@ -74,6 +75,8 @@ $qpLicense = Join-Path (Split-Path -Parent $qpDir) 'share\doc\qpdf\manual-html\_
 if (Test-Path $qpLicense) { Copy-Item $qpLicense "$out\licenses\qpdf-LICENSE.txt" }
 Copy-Item (Join-Path $PSScriptRoot 'licenses\Apache-2.0.txt') "$out\licenses\Apache-2.0.txt"
 Copy-Item (Join-Path $root 'crates\lostbyte-app\ui\fonts\OFL-*.txt') "$out\licenses"
+& (Join-Path $PSScriptRoot 'third-party.ps1') -Out "$out\licenses\THIRD-PARTY-NOTICES.txt"
+Copy-Item "$out\licenses\THIRD-PARTY-NOTICES.txt" (Join-Path $root 'dist\THIRD-PARTY-NOTICES.txt') -Force
 
 $qpVersion = (& "$qpDir\qpdf.exe" --version 2>$null | Select-Object -First 1)
 if ($bundleFfmpeg) {
@@ -93,6 +96,7 @@ $ffConfig
 $sources = @"
 LostByte is free software under the GNU GPL version 3 or later (LostByte-LICENSE.txt).
 Its source code is published with every release.
+The libraries and fonts built into lostbyte.exe: THIRD-PARTY-NOTICES.txt.
 
 Bundled programs, run as separate executables:
 
