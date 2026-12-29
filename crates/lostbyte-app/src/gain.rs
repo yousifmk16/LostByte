@@ -71,21 +71,20 @@ pub struct Counted {
 
 fn add_up_into(shrink: &[Piece], builds: &[Piece], temp: &[Piece], bin: u64, all: &mut Counted) -> Gains {
     let mut counted: HashSet<PathBuf> = HashSet::new();
-    let temp = folders(temp, &mut counted, &mut all.temp);
-    let builds = folders(builds, &mut counted, &mut all.builds);
+    let temp = folders(temp, &mut counted, &[], &mut all.temp);
+    let builds = folders(builds, &mut counted, &all.temp, &mut all.builds);
     let shrink = files(shrink, &counted, &mut all.shrink);
     Gains { shrink, builds, temp, bin: Part { bytes: bin, ticked: bin, ticked_count: usize::from(bin > 0) } }
 }
 
 impl Part {
-    fn add(&mut self, x: &Piece, new: bool) {
+    /// `new`: how much of it is not in the total yet.
+    fn add(&mut self, x: &Piece, new: u64) {
         if x.ticked {
             self.ticked = self.ticked.saturating_add(x.bytes);
             self.ticked_count += 1;
         }
-        if new {
-            self.bytes = self.bytes.saturating_add(x.bytes);
-        }
+        self.bytes = self.bytes.saturating_add(new);
     }
 }
 
@@ -97,19 +96,23 @@ fn inside(path: &Path, counted: &HashSet<PathBuf>) -> bool {
     path.ancestors().any(|a| counted.contains(a))
 }
 
-/// Folders that go with all their files, which must not count again after them.
-fn folders(pieces: &[Piece], counted: &mut HashSet<PathBuf>, all: &mut Vec<(PathBuf, u64)>) -> Part {
+/// Folders that go with all their files, which must not count again after them. `before` has what
+/// an earlier part keeps: a folder around it gives only the rest.
+fn folders(pieces: &[Piece], counted: &mut HashSet<PathBuf>, before: &[(PathBuf, u64)], all: &mut Vec<(PathBuf, u64)>) -> Part {
     let mut p = Part::default();
+    let before: Vec<(PathBuf, u64)> = before.iter().map(|(path, bytes)| (norm_path(path), *bytes)).collect();
     let mut order: Vec<&Piece> = pieces.iter().filter(counts).collect();
     // Outer folders first, so that an inner one finds them.
     order.sort_by_key(|x| x.path.components().count());
     for x in order {
         let path = norm_path(&x.path);
         let new = !inside(&path, counted);
-        p.add(x, new);
+        let inner = before.iter().filter(|(b, _)| b.starts_with(&path)).fold(0u64, |sum, (_, bytes)| sum.saturating_add(*bytes));
+        let rest = x.bytes.saturating_sub(inner);
+        p.add(x, if new { rest } else { 0 });
         if new {
             counted.insert(path);
-            all.push((x.path.clone(), x.bytes));
+            all.push((x.path.clone(), rest));
         }
     }
     p
@@ -122,7 +125,7 @@ fn files(pieces: &[Piece], counted: &HashSet<PathBuf>, all: &mut Vec<(PathBuf, u
     for x in pieces.iter().filter(counts) {
         let folder = x.path.parent().unwrap_or(&x.path);
         let gone = *known.entry(folder).or_insert_with(|| inside(&norm_path(folder), counted));
-        p.add(x, !gone);
+        p.add(x, if gone { 0 } else { x.bytes });
         if !gone {
             all.push((x.path.clone(), x.bytes));
         }
@@ -329,6 +332,41 @@ mod tests {
         // The buttons still say what each of them does.
         assert_eq!((g.shrink.ticked, g.shrink.ticked_count), (177, 4));
         assert_eq!((g.builds.ticked, g.builds.ticked_count), (0, 0));
+    }
+
+    /// A proof by trying everything: five folders, some inside others, each a temporary folder, a
+    /// build folder, both or neither, with any of their files to shrink. The total is always what
+    /// the files in them are together, each once.
+    #[test]
+    fn every_mix_counts_each_file_once() {
+        const FOLDERS: [&str; 5] = ["/a", "/a/b", "/a/b/c", "/a/d", "/e"];
+        // One file in each folder. The sizes add up to a different number for every choice.
+        let size = |i: usize| 1u64 << i;
+        let holds = |folder: usize, file: usize| Path::new(FOLDERS[file]).starts_with(FOLDERS[folder]);
+        let mut mixes = 0;
+        for temp_mask in 0..1usize << 5 {
+            for build_mask in 0..1usize << 5 {
+                for shrink_mask in 0..1usize << 5 {
+                    let has = |mask: usize, i: usize| mask >> i & 1 == 1;
+                    let list = |mask: usize| -> Vec<Piece> {
+                        let whole = |f: usize| (0..5).filter(|&i| holds(f, i)).map(size).sum();
+                        // The inner ones first, and what does not count is listed too.
+                        (0..5).rev().map(|f| p(FOLDERS[f], whole(f), false, has(mask, f))).collect()
+                    };
+                    let shrink: Vec<Piece> =
+                        (0..5).map(|i| p(&format!("{}/x.mp4", FOLDERS[i]), size(i), has(shrink_mask, i), false)).collect();
+                    let goes = |i: usize| has(shrink_mask, i) || (0..5).any(|f| has(temp_mask | build_mask, f) && holds(f, i));
+                    let expected: u64 = (0..5).filter(|&i| goes(i)).map(size).sum();
+                    let mut all = Counted::default();
+                    let g = add_up_into(&shrink, &list(build_mask), &list(temp_mask), 0, &mut all);
+                    assert_eq!(g.total(), expected, "temp {temp_mask:05b} builds {build_mask:05b} shrink {shrink_mask:05b}");
+                    let lit: u64 = [&all.shrink, &all.builds, &all.temp].into_iter().flatten().map(|x| x.1).sum();
+                    assert_eq!(lit, expected, "the map says the same");
+                    mixes += 1;
+                }
+            }
+        }
+        assert_eq!(mixes, 32_768);
     }
 
     #[test]
