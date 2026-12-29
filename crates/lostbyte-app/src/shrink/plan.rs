@@ -409,6 +409,11 @@ pub fn collect(tree: &Tree, labels: &Labels, opts: &Options) -> Collected {
     let mut stack: Vec<(NodeId, PathBuf, String, bool)> =
         vec![(root, root_path, String::new(), root_lbl == Label::Program)];
     let excluded = opts.exclude_matcher();
+    // The scan can be of a folder that is left out, or of one inside it. Over several drives
+    // only a name stands there.
+    if !tree.virtual_root && excluded.matches(&stack[0].1) {
+        return out;
+    }
     while let Some((dir, dir_path, dir_rel, in_program)) = stack.pop() {
         for id in tree.children(dir) {
             let node = tree.node(id);
@@ -1424,6 +1429,20 @@ mod tests {
         let c = collect(&sample_tree(), &sample_labels(), &o);
         assert!(c.groups[Kind::Jpeg.index()].is_empty() && c.groups[Kind::Png.index()].is_empty());
         assert_eq!(c.groups[Kind::Video.index()].len(), 1);
+    }
+
+    /// The files right in the folder that was scanned count too, not only those in its folders.
+    #[test]
+    fn a_scan_of_a_folder_that_is_left_out_offers_nothing() {
+        let tree = Tree::build(vec![entry("/data/Photos", NO_PARENT, 0, true, 0), entry("a.jpg", 0, 4 * MB, false, OLD)], 0);
+        let offered = |left_out: &[&str]| {
+            let exclude = left_out.iter().map(PathBuf::from).collect();
+            collect(&tree, &Labels::default(), &Options { exclude, ..Options::default() }).total_files()
+        };
+        assert_eq!(offered(&[]), 1);
+        assert_eq!(offered(&["/data/Photos"]), 0);
+        assert_eq!(offered(&["/data"]), 0);
+        assert_eq!(offered(&["/data/Photos/Old", "/data/Photo"]), 1);
     }
 
     #[test]

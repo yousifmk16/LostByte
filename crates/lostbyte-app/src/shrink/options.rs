@@ -278,8 +278,10 @@ impl ExcludeMatcher {
     }
 }
 
+/// The parts of a path from its drive on, so that `..\Photos` is known as the folder it is.
 fn norm_components(p: &Path) -> Vec<String> {
-    p.components()
+    let full = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    full.components()
         .filter(|c| !matches!(c, Component::CurDir))
         .map(|c| {
             let s = c.as_os_str().to_string_lossy().trim_end_matches(['\\', '/']).to_string();
@@ -398,6 +400,11 @@ mod tests {
         let o = Options { exclude: vec![abs("Skip")], ..Options::default() };
         assert!(o.is_excluded(&abs("Skip").join("f.png")));
         assert!(!o.is_excluded(&abs("Skipped").join("f.png")));
+        let here = std::env::current_dir().unwrap();
+        let o = Options { exclude: vec![here.join("Skip")], ..Options::default() };
+        assert!(o.is_excluded(Path::new("Skip").join("f.png").as_path()), "a path from the folder LostByte was started in");
+        assert!(o.is_excluded(Path::new(".").join("Skip").as_path()));
+        assert!(!o.is_excluded(Path::new("Other").join("f.png").as_path()));
     }
 
     #[test]

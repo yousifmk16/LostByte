@@ -945,6 +945,8 @@ pub fn can_shrink(path: &Path) -> bool {
     modes::kind_of(path).is_some() && !lostbyte_shrink::is_protected_path(path)
 }
 
+const EXCLUDED: &str = "The shrink options leave this out: it is in an excluded folder.";
+
 /// Opens the pop-up for files picked in LostByte. Returns how many are in it, or why it did not
 /// open.
 pub fn ask_for(files: Vec<PathBuf>) -> Result<usize, String> {
@@ -959,7 +961,7 @@ pub fn ask_for(files: Vec<PathBuf>) -> Result<usize, String> {
     // Files in folders the options leave out are not taken.
     let n = plan::collect_paths(&files, &options::current()).total_files();
     if n == 0 {
-        return Err("The shrink options leave this out: it is in an excluded folder.".into());
+        return Err(EXCLUDED.into());
     }
     with_ui(|ui| show_files(&ui, files));
     Ok(n)
@@ -1371,8 +1373,15 @@ fn start_jobs(c: &mut Ctl, jobs: Vec<plan::Job>) -> Option<bool> {
 
 /// Files picked in a right-click menu, with what to do to them, sent to the same queue as a
 /// run of the page (free-space check, change log, undo). Files of a kind the mode does not
-/// cover are left out. Returns how many files were queued and whether they wait, or why not.
-pub fn start_files(files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<(usize, bool), String> {
+/// cover are left out, and those in folders the options leave out. Returns how many files were
+/// queued and whether they wait, or why not.
+pub fn start_files(mut files: Vec<(PathBuf, u64)>, mode: modes::Mode) -> Result<(usize, bool), String> {
+    let any = !files.is_empty();
+    let excluded = options::current().exclude_matcher();
+    files.retain(|(p, _)| !excluded.matches(p));
+    if any && files.is_empty() {
+        return Err(EXCLUDED.into());
+    }
     let (n, started) = with_ctl(|c| {
         let page = c.video();
         let root = if c.on_files { c.other.root.clone() } else { c.root.clone() };
