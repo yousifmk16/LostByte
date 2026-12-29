@@ -423,9 +423,9 @@ component CodecOptionCard inherits Rectangle {
 }
 
 component RowIcon inherits IconButton {
-    width: 26px;
+    width: 30px;
     height: 26px;
-    icon-size: 14px;
+    icon-size: 17px;
     tint: Theme.text-muted;
 }
 
@@ -668,7 +668,7 @@ component KindFiles inherits VerticalLayout {
         }
         Text {
             width: 88px;
-            text: root.save;
+            text: root.available ? root.save : "–";
             horizontal-alignment: right;
             vertical-alignment: center;
             font-weight: 600;

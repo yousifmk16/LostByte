@@ -9,7 +9,7 @@ import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
 import { Prefs, PaletteInfo, AccentInfo, SettingsPage, Toggle, UpdateState } from "settings.slint";
 import { MapView, MapLine, MapTip, Frac } from "map.slint";
-import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainShown, GainState } from "shell.slint";
+import { Icons, Glyph, BarButton, Chevron, PopBody, CaptionButtons, TopBar, AppMenu, StatusLine, Crumb, GainPart, GainShown, GainState, Names } from "shell.slint";
 import { Dock, TypeRow, PickFacts } from "dock.slint";
 import { CleanUp, CleanState, CleanRow, CleanDrive, CleanTile } from "cleanup.slint";
 import "fonts/Manrope.ttf";
@@ -17,7 +17,7 @@ import "fonts/Inter.ttf";
 import "fonts/Geist.ttf";
 import "fonts/IBMPlexSans.ttf";
 import "fonts/Figtree.ttf";
-export { Icons, ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo, GainPart, GainState, CleanState, CleanRow, CleanDrive, CleanTile }
+export { Icons, ShrinkState, TempFilesState, HistoryState, PreviewState, ListSel, MenuEntry, Theme, ThemeColors, Prefs, UpdateState, PaletteInfo, AccentInfo, GainPart, GainState, Names, CleanState, CleanRow, CleanDrive, CleanTile }
 
 export struct TreeRow {
     depth: int,
@@ -578,7 +578,7 @@ export component AppWindow inherits Window {
 
     in property <bool> has-tree;
     in property <[PlaceItem]> places;
-    in property <string> place-title;
+    property <string> place-title: Names.places(root.path);
     // Size of what the scan found, next to its name.
     in property <string> place-size;
     property <length> places-x;

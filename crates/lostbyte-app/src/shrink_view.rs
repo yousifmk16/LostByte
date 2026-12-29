@@ -2841,6 +2841,8 @@ fn render_run(ui: &AppWindow, c: &Ctl) {
             Some(End::Cancelled) => "Run cancelled".to_string(),
             Some(End::Finished) => format!("Done: {} saved", format::bytes(run.freed)),
             Some(End::Stopped) => "Stopped for now".to_string(),
+            // A file that was begun is finished first.
+            None if run.paused && !run.running.is_empty() => "Pausing after this file".to_string(),
             None if run.paused || cpu == 0 => "Paused".to_string(),
             None => format!("Shrinking {} {}", format::count(total as u64), plural(total as u64, "file", "files")),
         }

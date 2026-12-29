@@ -517,6 +517,12 @@ export struct GainShown {
     share: float,
 }
 
+// How paths are written for reading.
+export global Names {
+    // Several places at once: "C: and D:". Empty for a single one, which reads well as it is.
+    pure callback places(string) -> string;
+}
+
 export global GainState {
     in property <string> total;
     // The same in two pieces, for the large type.

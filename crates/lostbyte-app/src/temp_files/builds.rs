@@ -39,8 +39,8 @@ impl Kind {
 
     pub fn note(self) -> &'static str {
         match self {
-            Kind::Cargo => "Rust build output. The next build takes longer. Keeps files your programs left next to them, but not files inside Cargo's own folders, like deps or doc.",
-            Kind::Node => "Installed packages, with any files you changed or added in them. Your package manager's install command brings the originals back.",
+            Kind::Cargo => "Rust build output",
+            Kind::Node => "Installed packages",
         }
     }
 

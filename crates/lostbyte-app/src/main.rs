@@ -360,6 +360,7 @@ fn main() -> Result<(), slint::PlatformError> {
         .clone()
         .or_else(|| (!prefs.default_path.is_empty()).then(|| prefs.default_path.clone()))
         .unwrap_or_else(default_path);
+    ui.global::<Names>().on_places(|text| places::in_words(&text).into());
     ui.set_path(start_path.into());
     if prefs.remember_tab {
         // The Schedule page is empty most of the time, and page 2 is gone.
@@ -993,18 +994,14 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     let derived = outcome.derived;
     let tree = Arc::new(timed.result.tree);
     let root = tree.root();
+    let files = if tree.is_empty() { 0 } else { u64::from(tree.node(root).files) };
+    let folders = (tree.len() as u64).saturating_sub(files);
     let mut status = format!(
-        "{} files · {} folders · scanned in {:.2} s by {}",
-        format::count(if tree.is_empty() {
-            0
-        } else {
-            u64::from(tree.node(root).files)
-        }),
-        format::count(tree.len().saturating_sub(if tree.is_empty() {
-            0
-        } else {
-            u64::from(tree.node(root).files) as usize
-        }) as u64),
+        "{} {} · {} {} · scanned in {:.2} s by {}",
+        format::count(files),
+        if files == 1 { "file" } else { "files" },
+        format::count(folders),
+        if folders == 1 { "folder" } else { "folders" },
         timed.elapsed.as_secs_f64(),
         timed.result.method.label(),
     );
@@ -1205,7 +1202,8 @@ fn volume_text(scanned: u64, root_path: &str) -> String {
     let used = total.saturating_sub(free);
     let here = format!("{} in {root_path}", format::bytes(scanned));
     if lostbyte_core::scan::mft::drive_root_letter(root).is_none() {
-        return format!("{here} · {} free of {} on drive", format::bytes(free), format::bytes(total));
+        let drive = if root_path.contains(';') { "your drives" } else { "the drive" };
+        return format!("{here} · {} free of {} on {drive}", format::bytes(free), format::bytes(total));
     }
     let volume = format!("{} used of {} · {} free", format::bytes(used), format::bytes(total), format::bytes(free));
     if used.saturating_sub(scanned) > total / 100 { format!("{volume} · {here}") } else { volume }

@@ -470,7 +470,8 @@ fn join_rel(parent: &str, name: &str) -> String {
     if parent.is_empty() {
         name.to_string()
     } else {
-        format!("{parent}\\{name}")
+        // A drive's own name ends with one: "C:\".
+        format!("{}\\{name}", parent.trim_end_matches('\\'))
     }
 }
 

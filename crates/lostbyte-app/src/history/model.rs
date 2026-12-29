@@ -31,7 +31,7 @@ pub struct Row {
     pub sizes: String,
     pub saved: String,
     pub date: String,
-    /// Short tag: "Shrunk", "Awaiting confirm", "Confirmed", "Undone", "Failed".
+    /// Short tag: "Shrunk", "Lost some quality", "Undone", "Failed".
     pub state: String,
     /// Where the original is: "Original in Recycle Bin"...
     pub state_detail: String,
@@ -46,7 +46,7 @@ pub fn can_undo(e: &Entry) -> bool {
     matches!(e.state, SwapState::Swapped | SwapState::OriginalRecycled)
 }
 
-/// Lossy changes whose original waits for "Confirm all".
+/// Lossy changes whose original is still kept.
 pub fn awaiting_confirm(e: &Entry) -> bool {
     e.lossy && can_undo(e)
 }
@@ -150,7 +150,7 @@ fn row(e: &Entry, now: u64) -> Row {
 
 fn state_text(e: &Entry) -> (&'static str, &'static str, Tone) {
     let shrunk = if e.lossy {
-        ("Awaiting confirm", Tone::Waiting)
+        ("Lost some quality", Tone::Waiting)
     } else {
         ("Shrunk", Tone::Ok)
     };
@@ -159,7 +159,7 @@ fn state_text(e: &Entry) -> (&'static str, &'static str, Tone) {
         SwapState::Swapped => (shrunk.0, "Original kept next to the file", shrunk.1),
         SwapState::OriginalRecycled => (shrunk.0, "Original in Recycle Bin", shrunk.1),
         SwapState::OriginalDeleted => ("Shrunk", "Original deleted (low disk space)", Tone::Ok),
-        SwapState::Confirmed => ("Confirmed", "Original deleted for good", Tone::Muted),
+        SwapState::Confirmed => ("Shrunk", "Original deleted for good", Tone::Muted),
         SwapState::Undone => ("Undone", "Original put back", Tone::Muted),
         SwapState::Aborted => ("Failed", "Rolled back · original kept", Tone::Bad),
     }
@@ -252,7 +252,7 @@ pub fn recovery_notice(r: &RecoveryReport) -> Option<String> {
 }
 
 /// The History filter choices (labels live in ui/history.slint).
-pub const FILTERS: [&str; 4] = ["All", "Awaiting confirm", "Can be undone", "Failed"];
+pub const FILTERS: [&str; 4] = ["All", "Lost some quality", "Can be undone", "Failed"];
 
 /// Rows that pass the filter (index into [`FILTERS`]) and contain `query` in their name or
 /// folder (case-insensitive).
@@ -402,7 +402,7 @@ mod tests {
         ];
         let r = rows(&entries, 1_000_030);
         assert_eq!(r.iter().map(|r| r.id).collect::<Vec<_>>(), [3, 2, 1]);
-        assert_eq!(r[1].state, "Awaiting confirm");
+        assert_eq!(r[1].state, "Lost some quality");
         assert_eq!(r[1].state_detail, "Original in Recycle Bin");
         assert_eq!(r[1].tone, Tone::Waiting);
         assert!(r[1].can_undo && !r[0].can_undo && !r[2].can_undo);

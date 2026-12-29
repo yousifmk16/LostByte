@@ -222,7 +222,7 @@ export component Segmented inherits Rectangle {
     callback picked(int);
     property <length> seg-w: (self.width - 6px) / max(1, options.length);
 
-    min-width: options.length * 92px;
+    min-width: options.length * 104px;
     height: 34px;
     border-radius: 10px;
     background: Theme.c.surface;
@@ -478,7 +478,7 @@ export component SettingsPage inherits Rectangle {
                                 title: "Light or dark";
                                 hint: "Every color theme below has both.";
                                 Segmented {
-                                    width: 360px;
+                                    width: 390px;
                                     options: ["Like Windows", "Light", "Dark"];
                                     accessible-name: "Light or dark";
                                     index: Prefs.appearance;
@@ -522,8 +522,8 @@ export component SettingsPage inherits Rectangle {
                             }
                             Divider { }
                             Row {
-                                title: "Interface size";
-                                hint: "Scales the whole window: " + round(Prefs.ui-scale * 100) + "%. Applies after a restart.";
+                                title: "Interface size: " + round(Prefs.ui-scale * 100) + "%";
+                                hint: "Scales the whole window. Applies after a restart.";
                                 Slider {
                                     width: 240px;
                                     minimum: 0.75;
@@ -541,7 +541,7 @@ export component SettingsPage inherits Rectangle {
                                 title: "Density";
                                 hint: "Row height in lists.";
                                 Segmented {
-                                    width: 320px;
+                                    width: 390px;
                                     options: ["Compact", "Comfortable", "Spacious"];
                                     accessible-name: "Density";
                                     index: Prefs.density;
@@ -553,9 +553,8 @@ export component SettingsPage inherits Rectangle {
                             }
                             Row {
                                 title: "Font";
-                                hint: "Used for all text in the window.";
                                 Segmented {
-                                    width: 640px;
+                                    width: 740px;
                                     options: ["Mona Sans", "Manrope", "Inter", "Geist", "IBM Plex", "Figtree", "Segoe UI"];
                                     accessible-name: "Font";
                                     index: Prefs.font;
