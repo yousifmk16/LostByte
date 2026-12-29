@@ -1,7 +1,8 @@
 //! Loading a PDF with lopdf and the checks that decide whether it may be rewritten at all:
 //! encryption, digital signatures (any rewrite breaks them), PDF/A, damaged xref tables.
 
-use lopdf::{Dictionary, Document, Object};
+use lopdf::xref::XrefEntry;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::Skip;
 
@@ -17,6 +18,8 @@ pub struct PdfInfo {
     pub pdfa: bool,
     /// lopdf had to repair the cross-reference table to read the file.
     pub damaged: bool,
+    /// An object the document uses that is in the file and could not be read.
+    pub unreadable: Option<ObjectId>,
 }
 
 impl PdfInfo {
@@ -31,7 +34,7 @@ impl PdfInfo {
         } else if self.damaged {
             Some("damaged PDF (cross-reference table needed repair)".into())
         } else {
-            None
+            self.unreadable.map(|(n, _)| format!("damaged PDF (part {n} of it cannot be read)"))
         }
     }
 }
@@ -62,7 +65,34 @@ pub fn inspect(doc: &Document, raw: &[u8]) -> PdfInfo {
         signed: is_signed(doc, raw),
         pdfa: is_pdfa(doc),
         damaged: doc.xref_recovery.is_some(),
+        unreadable: unreadable_object(doc),
     }
+}
+
+/// An object that `doc` refers to and that its file lists, but that lopdf could not read. lopdf
+/// leaves such objects out (or a stream's data) and only logs it, so a page would lose its text
+/// or a font without any error. A reference to an object no table lists is a plain null.
+pub(crate) fn unreadable_object(doc: &Document) -> Option<ObjectId> {
+    let listed = |id: &ObjectId| matches!(doc.reference_table.get(id.0), Some(XrefEntry::Normal { .. } | XrefEntry::Compressed { .. }));
+    // A stream still at its place in the file: its length could not be read, nor its data.
+    let no_data = |s: &Stream| {
+        let length = s.dict.get(b"Length").and_then(|l| doc.dereference(l)).and_then(|(_, l)| l.as_i64());
+        s.start_position.is_some() && s.content.is_empty() && length.ok() != Some(0)
+    };
+    if let Some((id, _)) = doc.objects.iter().find(|(_, o)| o.as_stream().is_ok_and(no_data)) {
+        return Some(*id);
+    }
+    let mut open: Vec<&Object> = doc.trailer.iter().map(|(_, v)| v).chain(doc.objects.values()).collect();
+    while let Some(o) = open.pop() {
+        match o {
+            Object::Reference(to) if !doc.objects.contains_key(to) && listed(to) => return Some(*to),
+            Object::Array(items) => open.extend(items),
+            Object::Dictionary(d) => open.extend(d.iter().map(|(_, v)| v)),
+            Object::Stream(s) => open.extend(s.dict.iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -151,6 +181,16 @@ fn page_image_dims(doc: &Document) -> Vec<Vec<(Vec<u8>, i64, i64)>> {
             imgs
         })
         .collect()
+}
+
+/// Checks that every page still has the same drawing commands, which hold its text.
+pub fn compare_page_contents(a: &Document, b: &Document) -> Result<(), String> {
+    for ((n, pa), pb) in a.get_pages().iter().zip(b.get_pages().values()) {
+        if a.get_page_content(*pa) != b.get_page_content(*pb) {
+            return Err(format!("page {n}: the text or drawing changed"));
+        }
+    }
+    Ok(())
 }
 
 /// Compares the image XObjects of two documents: same names per page, aspect ratio within 2 %
