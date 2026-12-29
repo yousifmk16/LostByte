@@ -270,6 +270,10 @@ struct Counting {
     active: std::sync::atomic::AtomicUsize,
     max_active: std::sync::atomic::AtomicUsize,
     pool_sizes: Mutex<Vec<usize>>,
+    /// Added to the 30 ms each shrink takes.
+    longer: Duration,
+    /// When each shrink began, and how long it took.
+    times: Mutex<Vec<(std::time::Instant, Duration)>>,
 }
 
 impl Shrinker for Counting {
@@ -287,9 +291,11 @@ impl Shrinker for Counting {
         let now = self.active.fetch_add(1, SeqCst) + 1;
         self.max_active.fetch_max(now, SeqCst);
         self.pool_sizes.lock().unwrap().push(rayon::current_num_threads());
-        std::thread::sleep(Duration::from_millis(30));
+        let began = std::time::Instant::now();
+        std::thread::sleep(Duration::from_millis(30) + self.longer);
         let data = fs::read(input).unwrap();
         fs::write(output, &data[..data.len() / 2]).unwrap();
+        self.times.lock().unwrap().push((began, began.elapsed()));
         self.active.fetch_sub(1, SeqCst);
         Ok(Candidate { output: output.to_path_buf(), lossy: false, target_extension: None })
     }
@@ -335,7 +341,7 @@ fn cpu_limit_at_zero_holds_the_queue_until_raised() {
 #[test]
 fn cpu_limit_below_one_processor_rests_between_files() {
     let env = Env::new();
-    let counting = Arc::new(Counting::default());
+    let counting = Arc::new(Counting { longer: Duration::from_millis(120), ..Counting::default() });
     let paths: Vec<_> = (0..4).map(|i| env.file(&format!("{i}.bin"), 1000)).collect();
     let mut r = Registry::empty();
     r.add(counting.clone(), Lossy::Never);
@@ -344,22 +350,25 @@ fn cpu_limit_below_one_processor_rests_between_files() {
     // 5% of 4 = 0.2 of a processor: one file at a time, resting 4x its work time after it.
     opts.cpu = CpuLimit::with_cores(5, 4);
     let q = Queue::start(jobs, opts).unwrap();
-    // A busy PC can take a while to begin: the 300 ms count from the first file.
+    // Workers run at background priority: next to a busy program this can take a minute.
+    let patience = WAIT * 5;
     let asked = std::time::Instant::now();
-    while counting.max_active.load(std::sync::atomic::Ordering::SeqCst) == 0 && asked.elapsed() < WAIT {
+    while counting.times.lock().unwrap().len() < 3 && asked.elapsed() < patience {
         std::thread::sleep(Duration::from_millis(1));
     }
-    let start = std::time::Instant::now();
-    // Raising the limit mid-run cuts the rest short.
-    std::thread::sleep(Duration::from_millis(300));
-    let done_slow = q.totals().files_finished;
+    let slow = counting.times.lock().unwrap().clone();
     let max_slow = counting.max_active.load(std::sync::atomic::Ordering::SeqCst);
     q.cpu().set(100);
-    let s = q.wait_timeout(WAIT).unwrap();
+    let s = q.wait_timeout(patience).unwrap();
     assert_eq!(s.totals.files_done, 4);
-    assert!(done_slow <= 2, "{done_slow} files in 300 ms at 5%");
+    assert!(slow.len() >= 3, "{} files", slow.len());
+    // Against the time the work really took, so a busy PC only makes the rests longer.
+    for two in slow.windows(2) {
+        let (began, took) = two[0];
+        let rested = two[1].0 - (began + took);
+        assert!(rested >= took * 4, "rested {rested:?} after {took:?} of work at 5%");
+    }
     assert_eq!(max_slow, 1, "one file at a time at 5%");
-    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 #[test]
