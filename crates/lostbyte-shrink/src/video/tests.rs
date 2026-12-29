@@ -266,6 +266,97 @@ fn a_video_whose_end_cannot_be_read_is_left_alone() {
     VideoShrinker::default().shrink(&input, &output).expect("shrinks once it can be read");
 }
 
+/// A 6 s clip without sound and with a keyframe every second, to be encoded in parts of 2 s.
+fn make_silent_clip(tools: &FfmpegTools, path: &Path) {
+    let made = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=6"])
+        .args(["-vf", "noise=alls=3:allf=t", "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "2", "-g", "30"])
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+fn in_parts() -> VideoShrinker {
+    VideoShrinker::new(VideoConfig { segment_seconds: 2.0, ..Default::default() })
+}
+
+/// The end cannot be read while the parts are planned, and can be read again afterwards: no
+/// encode ever fails, and the list of frames they are compared with is short as well.
+#[cfg(windows)]
+#[test]
+fn a_video_planned_in_parts_from_a_short_list_is_left_alone() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+    let Some(tools) = ffmpeg_with(&["libsvtav1"]) else {
+        eprintln!("skipped: ffmpeg with libsvtav1 not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    // ffprobe says something about an MP4 and nothing about an MKV.
+    for ext in ["mkv", "mp4"] {
+        let clip = dir.path().join(format!("clip.{ext}"));
+        make_silent_clip(&tools, &clip);
+        let input = dir.path().join(format!("whole.{ext}"));
+        let mut copy = Command::new(&tools.ffmpeg);
+        copy.args(["-v", "error", "-i"]).arg(&clip).args(["-c", "copy"]);
+        if ext == "mp4" {
+            copy.args(["-movflags", "+faststart"]);
+        }
+        assert!(copy.arg(&input).status().unwrap().success());
+        let file = std::fs::File::open(&input).unwrap();
+        let len = file.metadata().unwrap().len() as u32;
+        let from = len / 100 * 96;
+        // SAFETY: a live handle; the lock goes with it.
+        assert_ne!(unsafe { LockFile(file.as_raw_handle(), from, 0, len - from, 0) }, 0);
+        let lock = std::cell::RefCell::new(Some(file));
+        let work = dir.path().join("work");
+        let output = crate::temp_output_for(&input);
+        // The first report comes right after planning.
+        let shrink = || in_parts().shrink_resumable(&input, &output, Some(&work), &|_| {}, &|_, _| drop(lock.borrow_mut().take()), &AtomicBool::new(false));
+        let r = shrink();
+        assert!(matches!(&r, Err(Skip::Failed(m)) if m.contains("could not be read to its end")), "{ext}: {r:?}");
+        assert!(!output.exists());
+        assert!(!segments::work_dir(&work, &input).join("segments.json").exists(), "{ext}: no plan is kept");
+        drop(lock.borrow_mut().take());
+        shrink().expect("shrinks once it can be read");
+        let frames = |p: &Path| segments::count_frames(&tools, p, &AtomicBool::new(false)).unwrap();
+        assert_eq!((frames(&input), frames(&output)), (180, 180), "{ext}");
+    }
+}
+
+/// A plan kept by an older version, made from such a short list, is not used again.
+#[test]
+fn a_kept_plan_with_too_few_frames_is_made_again() {
+    let Some(tools) = ffmpeg_with(&["libsvtav1"]) else {
+        eprintln!("skipped: ffmpeg with libsvtav1 not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("clip.mkv");
+    make_silent_clip(&tools, &input);
+    let (work, output) = (dir.path().join("work"), crate::temp_output_for(&input));
+    let kept_at_start = |cancel_at: usize| {
+        let (first, cancel) = (std::cell::Cell::new(None), AtomicBool::new(false));
+        let r = in_parts().shrink_resumable(&input, &output, Some(&work), &|_| {}, &|kept, _| {
+            first.set(first.get().or(Some(kept)));
+            if kept >= cancel_at {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }, &cancel);
+        (r.is_ok(), first.get())
+    };
+    assert_eq!(kept_at_start(1), (false, Some(0)));
+    // Stopped and picked up again: the part that was done is kept.
+    assert_eq!(kept_at_start(2), (false, Some(1)));
+    let plan = segments::work_dir(&work, &input);
+    let mut m = segments::Manifest::load(&plan).unwrap();
+    m.segments.last_mut().unwrap().frames -= 7;
+    m.save(&plan).unwrap();
+    assert_eq!(kept_at_start(usize::MAX), (true, Some(0)));
+    assert_eq!(segments::count_frames(&tools, &output, &AtomicBool::new(false)), Ok(180));
+}
+
 #[test]
 fn real_ffmpeg_vmaf_check() {
     let Some(tools) = ffmpeg_with(&["libsvtav1", "libopus"]) else {
