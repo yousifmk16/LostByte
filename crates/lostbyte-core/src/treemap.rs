@@ -163,10 +163,11 @@ fn place(
 /// rectangle with the index of its area.
 pub fn squarify(areas: &[f64], r: Rect) -> Vec<(Rect, usize)> {
     let mut out = Vec::with_capacity(areas.len());
-    let mut free = r;
+    // The free space, in f64: rounding would add up over thousands of rows.
+    let (mut x, mut y, mut w, mut h) = (f64::from(r.x), f64::from(r.y), f64::from(r.w), f64::from(r.h));
     let mut i = 0;
     while i < areas.len() {
-        let side = (free.w.min(free.h)) as f64;
+        let side = w.min(h);
         if side <= 0.0 {
             break;
         }
@@ -180,11 +181,11 @@ pub fn squarify(areas: &[f64], r: Rect) -> Vec<(Rect, usize)> {
             let next_sum = row_sum + areas[end];
             let next_max = row_max.max(areas[end]);
             let next_min = row_min.min(areas[end]);
-            let w = worst_bounds(next_max, next_min, next_sum, side);
-            if w > best {
+            let worst = worst_bounds(next_max, next_min, next_sum, side);
+            if worst > best {
                 break;
             }
-            best = w;
+            best = worst;
             row_sum = next_sum;
             row_max = next_max;
             row_min = next_min;
@@ -192,25 +193,26 @@ pub fn squarify(areas: &[f64], r: Rect) -> Vec<(Rect, usize)> {
         }
 
         // Lay the row along the shorter side of the free space.
-        let horizontal = free.w >= free.h; // row is a column on the left
-        let thickness = (row_sum / side) as f32;
-        let mut offset = 0.0f32;
+        let horizontal = w >= h; // row is a column on the left
+        // Not more than there is: the last rows get what rounding left of the space.
+        let thickness = (row_sum / side).min(w.max(h));
+        let mut offset = 0.0;
         for (k, &a) in areas[i..end].iter().enumerate() {
-            let len = if row_sum > 0.0 { (a / row_sum * side) as f32 } else { 0.0 };
+            let len = if row_sum > 0.0 { a / row_sum * side } else { 0.0 };
             let rect = if horizontal {
-                Rect { x: free.x, y: free.y + offset, w: thickness, h: len }
+                Rect { x: x as f32, y: (y + offset) as f32, w: thickness as f32, h: len as f32 }
             } else {
-                Rect { x: free.x + offset, y: free.y, w: len, h: thickness }
+                Rect { x: (x + offset) as f32, y: y as f32, w: len as f32, h: thickness as f32 }
             };
             out.push((rect, i + k));
             offset += len;
         }
         if horizontal {
-            free.x += thickness;
-            free.w -= thickness;
+            x += thickness;
+            w -= thickness;
         } else {
-            free.y += thickness;
-            free.h -= thickness;
+            y += thickness;
+            h -= thickness;
         }
         i = end;
     }
@@ -522,6 +524,122 @@ mod tests {
                         if b.head.is_some() {
                             open.push(i);
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Numbers that look random and are the same in every run.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            (z ^ (z >> 31)) % n
+        }
+
+        /// From 1 byte to about 16 TB, small ones as often as large ones.
+        fn size(&mut self) -> u64 {
+            let digits = self.below(44);
+            (1 << digits) + self.below(1 << digits)
+        }
+    }
+
+    /// How far rounding may move an edge, in pixels.
+    const SLACK: f32 = 0.002;
+
+    fn inside(a: Rect, o: Rect) -> bool {
+        a.w >= 0.0 && a.h >= 0.0 && a.x >= o.x - SLACK && a.y >= o.y - SLACK && a.x + a.w <= o.x + o.w + SLACK && a.y + a.h <= o.y + o.h + SLACK
+    }
+
+    fn apart(a: Rect, b: Rect) -> bool {
+        a.x + a.w <= b.x + SLACK || b.x + b.w <= a.x + SLACK || a.y + a.h <= b.y + SLACK || b.y + b.h <= a.y + SLACK
+    }
+
+    /// Why it holds for any number of files, with exact numbers: the areas add up to that of the
+    /// free space. A row takes `row_sum / side` of the longer side, so its area is `row_sum`, and as
+    /// `row_sum` is at most the area that is left, it fits. Its blocks lie end to end and their
+    /// lengths `a / row_sum * side` add up to `side`, so they fill the row, do not overlap, and each
+    /// has the area `a`. What is left is a rectangle beside the row whose area is the sum of the
+    /// areas that are left: the same case again with fewer blocks, down to none.
+    ///
+    /// The computer rounds. This tries how much that changes, on two million blocks.
+    #[test]
+    fn blocks_fill_the_map_without_overlapping() {
+        let mut random = Random(1);
+        let mut blocks = 0;
+        for round in 0..60_000u64 {
+            let r = Rect { x: random.below(300) as f32, y: random.below(300) as f32, w: 1.0 + random.below(3840) as f32, h: 1.0 + random.below(2160) as f32 };
+            let n = if round % 500 == 0 { 3000 } else { 1 + random.below(60) };
+            let mut sizes: Vec<u64> = (0..n).map(|_| random.size()).collect();
+            sizes.sort_unstable_by_key(|&s| std::cmp::Reverse(s));
+            let total: f64 = sizes.iter().map(|&s| s as f64).sum();
+            let area = f64::from(r.w) * f64::from(r.h);
+            let areas: Vec<f64> = sizes.iter().map(|&s| s as f64 / total * area).collect();
+            let rects = squarify(&areas, r);
+            blocks += rects.len();
+            // Only blocks too thin to be seen may be left out, when rounding used up the space.
+            let missing: f64 = areas[rects.len()..].iter().sum();
+            assert!(missing <= f64::from(SLACK) * f64::from(r.w.max(r.h)), "{missing} of {area} left out");
+            for (k, &(a, i)) in rects.iter().enumerate() {
+                assert_eq!(k, i, "each item once, in order");
+                assert!(inside(a, r), "{a:?} in {r:?}");
+                let off = (f64::from(a.w) * f64::from(a.h) - areas[i]).abs();
+                assert!(off <= 1e-3 * areas[i] + 1e-3, "{a:?} has not the area {}", areas[i]);
+                if rects.len() < 100 {
+                    assert!(rects[..k].iter().all(|&(b, _)| apart(a, b)), "{a:?} over another one");
+                }
+            }
+        }
+        assert!(blocks > 1_900_000, "{blocks}");
+    }
+
+    /// The same for whole trees of random shape and sizes, as the map shows them.
+    #[test]
+    fn any_tree_is_drawn_right() {
+        let mut random = Random(2);
+        for round in 0..3000 {
+            let mut v = vec![entry("C:\\", NO_PARENT, 0, true, false)];
+            let mut folders = vec![0 as NodeId];
+            for i in 1..=1 + random.below(120) as NodeId {
+                let is_dir = random.below(4) == 0;
+                let parent = folders[random.below(folders.len() as u64) as usize];
+                v.push(entry("x", parent, if is_dir { 0 } else { random.size() }, is_dir, random.below(5) == 0));
+                if is_dir {
+                    folders.push(i);
+                }
+            }
+            let tree = Tree::build(v, 0);
+            let vis = visible_sizes(&tree, tree.root());
+            let r = Rect { x: 0.0, y: 0.0, w: 60.0 + random.below(1900) as f32, h: 40.0 + random.below(1000) as f32 };
+            for vis in [None, Some(vis.as_slice())] {
+                let blocks = layout_nested(&tree, tree.root(), r, &NEST, vis);
+                let sizes = Sizes::from(vis);
+                let mut open: Vec<usize> = Vec::new();
+                for (i, b) in blocks.iter().enumerate() {
+                    open.truncate(b.depth as usize);
+                    let frame = open.last().map(|&p| &blocks[p]);
+                    let outer = frame.map_or(r, |f| {
+                        let head = f.head.expect("only frames hold blocks");
+                        Rect { y: f.rect.y + head, h: f.rect.h - head, ..f.rect }
+                    });
+                    assert!(inside(b.rect, outer), "round {round}: {b:?} in {outer:?}");
+                    let beside = blocks[..i].iter().filter(|c| c.depth == b.depth);
+                    assert!(beside.clone().all(|c| apart(b.rect, c.rect)), "round {round}: {b:?} over another one");
+                    let folder = frame.map_or(tree.root(), |f| f.end);
+                    if b.rest > 0 {
+                        assert_eq!(b.node, folder);
+                        assert!(b.size <= sizes.of(&tree, folder));
+                    } else {
+                        assert_eq!((tree.node(b.node).parent, b.size), (folder, sizes.of(&tree, b.node)));
+                        assert!(vis.is_none() || !tree.node(b.node).hidden, "a hidden item on the map");
+                    }
+                    if b.head.is_some() {
+                        open.push(i);
                     }
                 }
             }

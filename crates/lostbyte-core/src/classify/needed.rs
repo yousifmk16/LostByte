@@ -77,6 +77,8 @@ impl Needed {
 mod tests {
     use super::*;
     use crate::tree::{NO_PARENT, RawEntry};
+    #[cfg(windows)]
+    use std::path::PathBuf;
 
     fn tree(root: &str, paths: &[&str]) -> Tree {
         let entry = |name: &str, parent, is_dir| RawEntry { name: name.into(), parent, size: 10, is_dir, hidden: false, modified: 0 };
@@ -94,6 +96,40 @@ mod tests {
             }
         }
         Tree::build(v, 0)
+    }
+
+    /// A proof by trying everything: all ways to put these folders into each other, up to five deep.
+    /// What the Windows label marks is hidden, by itself or by a folder around it, and nothing else is.
+    #[cfg(windows)]
+    #[test]
+    fn everything_windows_needs_is_hidden_and_nothing_else() {
+        const NAMES: [&str; 9] =
+            ["Windows", "Users", "Ann", "AppData", "Local", "Microsoft", "ProgramData", "Program Files", "Boot"];
+        let places = Places::standard('C');
+        let (rules, needed) = (Rules::compile(BUILT_IN, &places).0, Needed::new(&places));
+        let mut hidden = 0;
+        for mut way in 0..NAMES.len().pow(5) {
+            let mut path = Vec::new();
+            for _ in 0..5 {
+                path.push(NAMES[way % NAMES.len()]);
+                way /= NAMES.len();
+            }
+            let path = path.join("\\");
+            let tree = tree(r"C:\", &[&path]);
+            let marked: Vec<PathBuf> = needed.in_tree(&tree).into_iter().map(|id| tree.path_buf(id)).collect();
+            assert!(marked.len() <= 1, "only the outermost one: {marked:?}");
+            let whole = Path::new(r"C:\").join(&path);
+            for p in whole.ancestors().filter(|p| p.parent().is_some()) {
+                let windows = crate::classify::path_label_with(&rules, p) == Label::Windows;
+                if marked.iter().any(|m| p == m) {
+                    assert!(windows, "{} is hidden for no reason", p.display());
+                    hidden += 1;
+                } else if windows {
+                    assert!(marked.iter().any(|m| p.starts_with(m)), "{} is shown", p.display());
+                }
+            }
+        }
+        assert!(hidden > 6000, "{hidden}");
     }
 
     fn found(tree: &Tree) -> Vec<String> {
