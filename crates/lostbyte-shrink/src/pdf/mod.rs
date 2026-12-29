@@ -175,7 +175,7 @@ impl PdfShrinker {
     }
 
     /// Checks `candidate`: it parses, is not encrypted, has the same number of pages as
-    /// `original` and the same images on each page (same aspect ratio), and (when qpdf is
+    /// `original`, the same drawing commands and images on each page (same aspect ratio), and (when qpdf is
     /// available) passes `qpdf --check`.
     pub fn verify_files(&self, original: &Path, candidate: &Path) -> Result<(), String> {
         let a = fs::read(original).map_err(|e| format!("reading original: {e}"))?;
@@ -192,6 +192,10 @@ impl PdfShrinker {
         if pa != pb {
             return Err(format!("page count changed: {pa} → {pb}"));
         }
+        if let Some((n, _)) = inspect::unreadable_object(&db) {
+            return Err(format!("part {n} of the output cannot be read"));
+        }
+        inspect::compare_page_contents(&da, &db)?;
         inspect::compare_page_images(&da, &db)?;
         if let Some(q) = self.qpdf() {
             q.check(candidate)?;

@@ -570,6 +570,73 @@ fn pdfa_is_skipped() {
     }
 }
 
+/// `bytes` with the one place that reads `from` replaced by `to`, of the same length.
+fn damaged(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    assert_eq!(from.len(), to.len());
+    let at: Vec<usize> = (0..=bytes.len() - from.len()).filter(|&i| &bytes[i..i + from.len()] == from).collect();
+    assert_eq!(at.len(), 1, "{}", String::from_utf8_lossy(from));
+    let mut out = bytes.to_vec();
+    out[at[0]..at[0] + to.len()].copy_from_slice(to);
+    out
+}
+
+/// lopdf leaves out what it cannot read, so the new file would miss a font, a page's text, or
+/// everything in an object stream, and nothing would say so.
+#[test]
+fn a_pdf_with_a_part_that_cannot_be_read_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, _) = build_doc(3, None);
+    // One page's text has a length of its own that can be told apart.
+    let text = *doc.objects.iter().find(|(_, o)| o.as_stream().is_ok()).unwrap().0;
+    doc.get_object_mut(text).unwrap().as_stream_mut().unwrap().set_content(vec![b' '; 7777]);
+    let mut whole = Vec::new();
+    doc.save_to(&mut whole).unwrap();
+    let mut packed = Vec::new();
+    let options = lopdf::SaveOptions::builder().use_object_streams(true).use_xref_streams(true).build();
+    doc.save_with_options(&mut packed, options).unwrap();
+    let cut = packed.windows(7).position(|w| w == b"/ObjStm").expect("an object stream");
+    let data = cut + packed[cut..].windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+    packed[data..data + 12].fill(0);
+
+    let s = no_qpdf(PdfMode::Lossless);
+    let input = dir.path().join("a.pdf");
+    fs::write(&input, &whole).unwrap();
+    run(&s, &input).expect("the whole one is shrunk");
+    for (what, bytes) in [
+        ("font", damaged(&whole, b"/BaseFont/Helvetica", b"/BaseFont(Helvetica")),
+        ("text", damaged(&whole, b"/Length 7777", b"/Lengtx 7777")),
+        ("object stream", packed),
+    ] {
+        fs::write(&input, &bytes).unwrap();
+        let r = run(&s, &input);
+        assert!(matches!(&r, Err(Skip::NotWorthIt(m)) if m.contains("cannot be read")), "{what}: {r:?}");
+    }
+}
+
+/// The root can be all there is to notice it by.
+#[test]
+fn a_document_whose_every_object_is_lost_is_noticed() {
+    let (mut doc, _) = build_doc(1, None);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    assert_eq!(inspect::unreadable_object(&doc), None);
+    doc.objects.clear();
+    assert!(inspect::unreadable_object(&doc).is_some());
+}
+
+#[test]
+fn verify_rejects_a_page_that_lost_its_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut doc, _) = build_doc(2, None);
+    let input = save(&mut doc, dir.path(), "a.pdf");
+    let text = *doc.objects.iter().find(|(_, o)| o.as_stream().is_ok()).unwrap().0;
+    doc.get_object_mut(text).unwrap().as_stream_mut().unwrap().set_content(Vec::new());
+    let output = save(&mut doc, dir.path(), "b.pdf");
+    let e = no_qpdf(PdfMode::Lossless).verify(&input, &output).unwrap_err();
+    assert!(e.contains("text or drawing changed"), "{e}");
+}
+
 #[test]
 fn garbage_fails_cleanly() {
     let dir = tempfile::tempdir().unwrap();
