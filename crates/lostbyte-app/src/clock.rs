@@ -90,6 +90,30 @@ fn civil(t: i64) -> Civil {
     Civil { year, month, day, hour: (s / 3600) as u32, minute: (s % 3600 / 60) as u32, weekday: (days + 3).rem_euclid(7) as u32 }
 }
 
+/// Midnights between two moments, for clocks `zone` seconds ahead of UTC at each: 0 on the same
+/// day, 1 when `unix` was yesterday, less than 0 when it is still to come.
+pub fn days_ago(unix: i64, now: i64, zone: impl Fn(i64) -> i64) -> i64 {
+    let day = |t: i64| (t + zone(t)).div_euclid(86_400);
+    day(now) - day(unix)
+}
+
+/// [`offset`] for file times, which can lie before 1970.
+pub fn zone(unix: i64) -> i64 {
+    offset(unix.max(0) as u64)
+}
+
+/// "Nov 2026"
+pub fn month_text(unix: i64, zone: impl Fn(i64) -> i64) -> String {
+    let c = civil(unix + zone(unix));
+    format!("{} {}", MONTHS[c.month as usize - 1], c.year)
+}
+
+/// "18 Dec 2026"
+pub fn date_text(unix: i64, zone: impl Fn(i64) -> i64) -> String {
+    let c = civil(unix + zone(unix));
+    format!("{} {}", c.day, month_text(unix, zone))
+}
+
 /// "23:05"
 pub fn time_text(unix: u64) -> String {
     let c = local(unix);

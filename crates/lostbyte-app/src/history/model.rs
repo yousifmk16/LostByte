@@ -180,8 +180,11 @@ pub fn action_label(shrinker: &str, lossy: bool) -> String {
 }
 
 /// "just now", "12 min ago", "3 h ago", "yesterday", "4 days ago", else "18 Dec 2026".
-/// Relative while recent, so no time zone is needed.
 pub fn when_text(time: u64, now: u64) -> String {
+    when_text_in(time, now, crate::clock::zone)
+}
+
+fn when_text_in(time: u64, now: u64, zone: impl Fn(i64) -> i64 + Copy) -> String {
     if time == 0 {
         return String::new();
     }
@@ -190,28 +193,12 @@ pub fn when_text(time: u64, now: u64) -> String {
         0..60 => "just now".into(),
         60..3600 => format!("{} min ago", ago / 60),
         3600..86_400 => format!("{} h ago", ago / 3600),
-        86_400..172_800 => "yesterday".into(),
-        172_800..604_800 => format!("{} days ago", ago / 86_400),
-        _ => date_text(time),
+        _ => match crate::clock::days_ago(time as i64, now as i64, zone) {
+            i64::MIN..=1 => "yesterday".into(),
+            days @ 2..=6 => format!("{days} days ago"),
+            _ => crate::clock::date_text(time as i64, zone),
+        },
     }
-}
-
-const MONTHS: [&str; 12] = [
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-];
-
-/// "18 Dec 2026" (UTC) from Unix seconds (days-to-civil, Howard Hinnant's algorithm).
-fn date_text(time: u64) -> String {
-    let z = (time / 86_400) as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{d} {} {y}", MONTHS[(m - 1) as usize])
 }
 
 /// One line about what startup recovery did, or `None` when it had nothing to settle.
@@ -464,12 +451,17 @@ mod tests {
         assert_eq!(action_label("fake", false), "fake");
         assert_eq!(when_text(1000, 1000 + 125), "2 min ago");
         assert_eq!(when_text(1000, 1000 + 2 * 86_400), "2 days ago");
+        let utc = |_| 0;
         // 2026-12-18 00:00 UTC
-        assert_eq!(
-            when_text(1_797_552_000, 1_797_552_000 + 30 * 86_400),
-            "18 Dec 2026"
-        );
-        assert_eq!(date_text(0), "1 Jan 1970");
+        assert_eq!(when_text_in(1_797_552_000, 1_797_552_000 + 30 * 86_400, utc), "18 Dec 2026");
+        assert_eq!(when_text_in(1, 30 * 86_400, utc), "1 Jan 1970");
+        // One hour before it, the 18th has begun three hours ahead of UTC.
+        let three_ahead = |_| 3 * 3600;
+        assert_eq!(when_text_in(1_797_548_400, 1_797_548_400 + 30 * 86_400, three_ahead), "18 Dec 2026");
+        // At one at night, 30 hours ago was the evening of the day before yesterday.
+        let one_at_night = 1_797_544_800;
+        assert_eq!(when_text_in(one_at_night - 30 * 3600, one_at_night, three_ahead), "2 days ago");
+        assert_eq!(when_text_in(one_at_night - 24 * 3600, one_at_night, three_ahead), "yesterday");
     }
 
     #[test]
