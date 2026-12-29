@@ -1203,7 +1203,7 @@ fn volume_text(scanned: u64, root_path: &str) -> String {
     let used = total.saturating_sub(free);
     let here = format!("{} in {root_path}", format::bytes(scanned));
     if lostbyte_core::scan::mft::drive_root_letter(root).is_none() {
-        let drive = if root_path.contains(';') { "your drives" } else { "the drive" };
+        let drive = if lostbyte_core::scan::place_texts(root_path).len() > 1 { "your drives" } else { "the drive" };
         return format!("{here} · {} free of {} on {drive}", format::bytes(free), format::bytes(total));
     }
     let volume = format!("{} used of {} · {} free", format::bytes(used), format::bytes(total), format::bytes(free));

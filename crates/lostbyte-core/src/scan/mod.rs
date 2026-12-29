@@ -142,7 +142,30 @@ pub fn scan_with_cache(path: &Path, progress: &Progress) -> Result<CachedScan, S
 
 /// Splits a place list typed as `C:\; D:\; \\server\share` into its paths.
 pub fn split_places(text: &str) -> Vec<PathBuf> {
-    text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(|p| PathBuf::from(&*whole_drive(p))).collect()
+    place_texts(text).into_iter().map(|p| PathBuf::from(&*whole_drive(p))).collect()
+}
+
+/// The places in `text`, as they are written there. Folders can have a `;` in their names, so it
+/// only separates when what follows starts a new place: `C:\Photos; 2024` is one folder.
+pub fn place_texts(text: &str) -> Vec<&str> {
+    let begins = |rest: &str| {
+        let rest = rest.trim_start();
+        let place = rest.split(';').next().unwrap_or_default().trim_end();
+        let b = place.as_bytes();
+        place.is_empty()
+            || place.eq_ignore_ascii_case("all drives")
+            || b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':'
+            || place.starts_with("\\\\")
+            || place.starts_with('/')
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    for (at, _) in text.match_indices(';').filter(|&(at, _)| begins(&text[at + 1..])).chain([(text.len(), "")]) {
+        out.push(text[from..at].trim());
+        from = at + 1;
+    }
+    out.retain(|p| !p.is_empty());
+    out
 }
 
 /// `D:` as `D:\`. To Windows the first is the folder last used on that drive.
@@ -459,6 +482,26 @@ mod cache_tests {
 #[cfg(test)]
 mod many_tests {
     use super::*;
+
+    #[test]
+    fn a_semicolon_in_a_name_does_not_make_two_places() {
+        for one in [r"C:\Photos; 2024", r"C:\a;b", r"\\nas\share\x; y; z", r"D:\;x", "C:\\1;2:3"] {
+            assert_eq!(place_texts(one), [one]);
+        }
+        assert_eq!(place_texts(r"C:\a;b ; d:; \\nas\s;1;All Drives;"), [r"C:\a;b", "d:", r"\\nas\s;1", "All Drives"]);
+        assert_eq!(place_texts(" ; ;"), [""; 0]);
+        // Scanned as one, beside folders with the names of its halves.
+        let tmp = tempfile::tempdir().unwrap();
+        let (whole, half) = (tmp.path().join("Photos; 2024"), tmp.path().join("Photos"));
+        for (dir, size) in [(&whole, 100), (&half, 7)] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join("x.bin"), vec![0u8; size]).unwrap();
+        }
+        let places = split_places(&whole.to_string_lossy());
+        assert_eq!(places, [whole]);
+        let tree = scan(&places[0], &Progress::default()).unwrap().result.tree;
+        assert_eq!((tree.node(tree.root()).size, tree.virtual_root), (100, false));
+    }
 
     #[test]
     fn several_places_in_one_tree() {
