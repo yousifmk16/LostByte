@@ -156,7 +156,7 @@ pub fn load_staged_update(current_version: &str) -> Option<StagedUpdate> {
     load_staged_update_in(&staging_dir(), current_version).filter(|s| asset == Some(s.asset_name.as_str()))
 }
 
-/// Where the update script leaves the reason when it had to put the old version back.
+/// Where the update script says what went wrong when the new version is not in place.
 fn failure_note() -> PathBuf {
     staging_dir().with_file_name("update-failed.txt")
 }
@@ -165,8 +165,7 @@ fn failure_note() -> PathBuf {
 fn take_failure(note: &Path) -> Option<String> {
     let text = fs::read_to_string(note).ok()?;
     let _ = fs::remove_file(note);
-    let text = text.trim_start_matches('\u{FEFF}').trim();
-    Some(format!("The new version could not be put in place, so the old one was kept. {text}").trim().to_string())
+    Some(text.trim_start_matches('\u{FEFF}').trim().to_string())
 }
 
 fn current_version() -> &'static str {
@@ -322,15 +321,20 @@ fn write_script(path: &Path, script: &str) -> std::io::Result<()> {
 /// with `[` in it.
 const SWAP: &str = r#"
     foreach ($s in $swaps) {
-        $place = [IO.Path]::GetDirectoryName($s.to)
-        $null = [IO.Directory]::CreateDirectory($place)
-        # Left by a try that was cut off.
-        foreach ($f in [IO.Directory]::GetFiles($place, [IO.Path]::GetFileName($s.to) + '.lostbyte-???-*')) { try { [IO.File]::Delete($f) } catch {} }
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($s.to))
+        # A try that was cut off can have left the file under its other name only.
+        if (-not [IO.File]::Exists($s.to)) {
+            $left = @(Get-Left $s '.lostbyte-old-*')
+            if ($left) { [IO.File]::Move($left[0], $s.to) }
+        }
         [IO.File]::Copy($s.from, $s.to + $new, $true)
     }
-    # All new files are there: from here on only names change.
+    # All new files are there: what an earlier try left can go, and from here on only names change.
+    foreach ($s in $swaps) {
+        foreach ($f in @(Get-Left $s '.lostbyte-???-*')) { if (-not $f.EndsWith($new)) { try { [IO.File]::Delete($f) } catch {} } }
+    }
     $why = $null
-    for ($i = 0; $i -lt $tries; $i++) {
+    for ($i = 0; $i -lt $tries -and -not $mixed; $i++) {
         $done = @()
         try {
             foreach ($s in $swaps) {
@@ -342,10 +346,17 @@ const SWAP: &str = r#"
             break
         } catch {
             $why = $_.Exception.GetBaseException().Message
-            foreach ($s in $done) {
-                if (-not [IO.File]::Exists($s.to + $new)) { [IO.File]::Move($s.to, $s.to + $new) }
-                if ([IO.File]::Exists($s.to + $old)) { [IO.File]::Move($s.to + $old, $s.to) }
+            # Each file goes back on its own. One that is held, by a virus scanner say, is tried again.
+            for ($k = 0; $k -lt $tries -and $done; $k++) {
+                if ($k) { Start-Sleep -Milliseconds 500 }
+                $done = @(foreach ($s in $done) {
+                    try {
+                        if ([IO.File]::Exists($s.to) -and -not [IO.File]::Exists($s.to + $new)) { [IO.File]::Move($s.to, $s.to + $new) }
+                        if ([IO.File]::Exists($s.to + $old)) { [IO.File]::Move($s.to + $old, $s.to) }
+                    } catch { $s }
+                })
             }
+            $mixed = $done.Count -gt 0
             Start-Sleep -Milliseconds 500
         }
     }
@@ -366,7 +377,7 @@ fn swap_script(kind: &InstallKind, staged: &StagedUpdate, dir: &Path, note: &Pat
     $entries = @(Get-ChildItem -LiteralPath $src -Force)
     if ($entries.Count -eq 1 -and $entries[0].PSIsContainer) {{ $src = $entries[0].FullName }}
     if (-not [IO.File]::Exists("$src\lostbyte.exe")) {{ throw 'The download holds no lostbyte.exe.' }}
-    $swaps = @(Get-ChildItem -LiteralPath $src -Recurse -Force -File | Sort-Object {{ $_.FullName -eq "$src\lostbyte.exe" }} | ForEach-Object {{
+    $swaps = @(Get-ChildItem -LiteralPath $src -Recurse -Force -File | Sort-Object {{ $_.FullName -eq "$src\lostbyte.exe" }}, {{ $_.FullName }} | ForEach-Object {{
         @{{ from = $_.FullName; to = {install} + $_.FullName.Substring($src.Length) }}
     }})"#,
             extract = q(&dir.join("extract")),
@@ -380,6 +391,8 @@ $new = '.lostbyte-new-{pid}'
 $old = '.lostbyte-old-{pid}'
 $tries = {tries}
 $swaps = @()
+$mixed = $false
+function Get-Left($s, $end) {{ [IO.Directory]::GetFiles([IO.Path]::GetDirectoryName($s.to), [IO.Path]::GetFileName($s.to) + $end) }}
 try {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue }} catch {{}}
 Start-Sleep -Milliseconds 250
 try {{
@@ -390,10 +403,21 @@ try {{
     foreach ($s in $swaps) {{ try {{ [IO.File]::Delete($s.to + $old) }} catch {{}} }}
 }} catch {{
     $why = $_.Exception.GetBaseException().Message
+    if ($mixed) {{
+        $said = 'The update was not finished, and some files are from another version. Install it again, or download LostByte by hand.'
+        # Whatever happens, there is a program to start.
+        foreach ($end in $old, $new) {{
+            if (-not [IO.File]::Exists({exe})) {{ try {{ [IO.File]::Copy({exe} + $end, {exe}) }} catch {{}} }}
+        }}
+    }} else {{
+        $said = 'The new version could not be put in place, so the old one was kept.'
+    }}
     foreach ($s in $swaps) {{ try {{ [IO.File]::Delete($s.to + $new) }} catch {{}} }}
-    [IO.File]::WriteAllText({note}, $why)
+    [IO.File]::WriteAllText({note}, "$said $why")
 }} finally {{
-    Remove-Item -LiteralPath {stage} -Recurse -Force -ErrorAction SilentlyContinue
+    # After an unfinished one the download stays, so that the next start can offer it again.
+    $gone = if ($mixed) {{ {extract} }} else {{ {stage} }}
+    Remove-Item -LiteralPath $gone -Recurse -Force -ErrorAction SilentlyContinue
     {relaunch}
 }}
 "#,
@@ -401,6 +425,10 @@ try {{
         sha = staged.sha256,
         note = q(note),
         stage = q(dir),
+        extract = q(&dir.join("extract")),
+        exe = q(match kind {
+            InstallKind::Standalone { exe } | InstallKind::PortableDir { exe, .. } => exe,
+        }),
     )
 }
 
@@ -460,6 +488,8 @@ struct Ctl {
     phase: Phase,
     apply_after_run: bool,
     dismissed: bool,
+    /// Why the last update is not in place, when its download is offered again.
+    unfinished: Option<String>,
     boot_timer: Timer,
 }
 
@@ -470,6 +500,7 @@ impl Default for Ctl {
             phase: Phase::Idle,
             apply_after_run: false,
             dismissed: false,
+            unfinished: None,
             boot_timer: Timer::default(),
         }
     }
@@ -495,7 +526,8 @@ pub fn connect(ui: &AppWindow) {
     with_ctl(|c| {
         c.ui = Some(ui.as_weak());
         if let Some(why) = failed {
-            c.phase = Phase::Error(why);
+            c.phase = Phase::Error(why.clone());
+            c.unfinished = Some(why);
         }
         if let Some(s) = staged {
             c.phase = Phase::Ready(s);
@@ -723,7 +755,7 @@ fn render(ui: &AppWindow) {
                             "Verified on disk. Your shrink run will not be interrupted."
                         }
                     } else {
-                        "Verified with SHA-256. Restarting takes a few seconds."
+                        c.unfinished.as_deref().unwrap_or("Verified with SHA-256. Restarting takes a few seconds.")
                     }
                     .into(),
                 );
@@ -875,12 +907,25 @@ mod tests {
     /// Runs the real update script on `kind` and gives the note it left, if any.
     #[cfg(windows)]
     fn run_swap(kind: &InstallKind, asset: &str, payload: &Path, sha256: String, tries: u32) -> Option<String> {
+        let note = run_swap_with(kind, asset, payload, sha256, tries, &[]);
+        assert!(!payload.parent().unwrap().exists(), "the download is gone");
+        note
+    }
+
+    /// The same with lines put behind others in the script, to make things go wrong in the middle.
+    #[cfg(windows)]
+    fn run_swap_with(kind: &InstallKind, asset: &str, payload: &Path, sha256: String, tries: u32, add: &[(&str, &str)]) -> Option<String> {
         let stage = payload.parent().unwrap();
         let note = stage.with_file_name("update-failed.txt");
         let staged = StagedUpdate { version: "9.0.0".into(), asset_name: asset.into(), payload_path: payload.into(), sha256 };
         let script = stage.join("s.ps1");
         // No process has the id 1.
-        write_script(&script, &swap_script(kind, &staged, stage, &note, 1, tries, "'started'")).unwrap();
+        let mut text = swap_script(kind, &staged, stage, &note, 1, tries, "'started'");
+        for (line, more) in add {
+            assert_eq!(text.matches(line).count(), 1, "{line}");
+            text = text.replace(line, &format!("{line}; {more}"));
+        }
+        write_script(&script, &text).unwrap();
         let out = Command::new("powershell.exe")
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
@@ -888,7 +933,6 @@ mod tests {
             .unwrap();
         let said = String::from_utf8_lossy(&out.stdout);
         assert_eq!(said.trim(), "started", "{}", String::from_utf8_lossy(&out.stderr));
-        assert!(!stage.exists(), "the download is gone");
         take_failure(&note)
     }
 
@@ -962,7 +1006,7 @@ mod tests {
             sha256: String::new(),
         };
         let script = swap_script(&kind, &staged, &home, &home, 1, 1, "");
-        assert!(script.contains(r#"Sort-Object { $_.FullName -eq "$src\lostbyte.exe" }"#), "the program goes last");
+        assert!(script.contains(r#"Sort-Object { $_.FullName -eq "$src\lostbyte.exe" }, { $_.FullName }"#), "the program goes last");
 
         // Changed on the disk after the check.
         assert!(update(Some("0".repeat(64)), 1).unwrap().contains("changed after it was checked"));
@@ -971,14 +1015,51 @@ mod tests {
         let held = fs::OpenOptions::new().read(true).share_mode(1).open(install.join("qpdf/qpdf.exe")).unwrap();
         assert!(update(None, 2).is_some());
         is(&old);
+
+        // The same, and a virus scanner holds a file that is already new when it has to go back.
+        let stage = home.join("pending-update");
+        let payload = stage.join(ASSET_PORTABLE);
+        let scanned = |tries, free: &str| {
+            fs::create_dir_all(&stage).unwrap();
+            fs::copy(&zip, &payload).unwrap();
+            let hold = "if ($s.to -like '*ffmpeg.exe' -and -not $held) { $held = [IO.File]::Open($s.to, 'Open', 'Read', 'Read') }";
+            let add = [("[IO.File]::Move($s.to + $new, $s.to)", hold), ("if ($k) { Start-Sleep -Milliseconds 500 }", free)];
+            run_swap_with(&kind, ASSET_PORTABLE, &payload, sha256_file(&zip).unwrap(), tries, &add).unwrap()
+        };
+        // It lets go after a while: everything is as before.
+        assert!(scanned(4, "if ($k -eq 2) { $held.Close() }").contains("the old one was kept"));
+        is(&old);
+        assert!(!stage.exists());
+        // It does not: the others go back, and what is needed for another try stays.
+        let said = scanned(2, "");
+        assert!(said.contains("was not finished"), "{said}");
+        let mixed = [("ffmpeg/ffmpeg.exe", "new"), ("ffmpeg/ffmpeg.exe.lostbyte-old-1", "old"), old[1], old[2], old[3]];
+        is(&mixed);
+        assert_eq!(sha256_file(&payload).unwrap(), sha256_file(&zip).unwrap());
+        assert!(!stage.join("extract").exists());
+        // The next try fails too, but this time everything can go back to what was there.
+        assert!(update(None, 2).unwrap().contains("the old one was kept"));
         drop(held);
+        assert_eq!(update(None, 2), None);
+        let all: Vec<_> = [&new[..3], &old[2..3], &new[3..]].concat();
+        is(&all);
+
+        // Cut off while a file had only its other name, and then the copying fails.
+        write(&install, &old);
+        fs::remove_dir_all(install.join("licenses")).unwrap();
+        fs::rename(install.join("qpdf/qpdf.exe"), install.join("qpdf/qpdf.exe.lostbyte-old-7")).unwrap();
+        fs::create_dir(install.join("qpdf/qpdf.exe.lostbyte-new-1")).unwrap();
+        assert!(update(None, 1).is_some());
+        fs::remove_dir(install.join("qpdf/qpdf.exe.lostbyte-new-1")).unwrap();
+        fs::remove_dir(install.join("licenses")).unwrap();
+        is(&old);
+
         // The PC went off in the middle of an update: some files are new, one has no name.
         fs::write(install.join("ffmpeg/ffmpeg.exe"), "new").unwrap();
         fs::write(install.join("ffmpeg/ffmpeg.exe.lostbyte-old-7"), "old").unwrap();
         fs::rename(install.join("qpdf/qpdf.exe"), install.join("qpdf/qpdf.exe.lostbyte-old-7")).unwrap();
         fs::write(install.join("qpdf/qpdf.exe.lostbyte-new-7"), "new").unwrap();
         assert_eq!(update(None, 2), None);
-        let all: Vec<_> = [&new[..3], &old[2..3], &new[3..]].concat();
         is(&all);
     }
 
@@ -995,6 +1076,18 @@ mod tests {
         let sha = sha256_file(&payload).unwrap();
         assert_eq!(run_swap(&InstallKind::Standalone { exe: exe.clone() }, ASSET_STANDALONE, &payload, sha, 2), None);
         assert_eq!(files(exe.parent().unwrap()), [("lostbyte-standalone.exe".to_string(), "new".to_string())]);
+
+        // The old exe is held under its other name and can't get its own back.
+        fs::write(&exe, "old").unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(&payload, "new").unwrap();
+        let hold = "$held = [IO.File]::Open($s.to + $old, 'Open', 'Read', 'Read'); throw 'stop'";
+        let line = "if ([IO.File]::Exists($s.to)) { [IO.File]::Move($s.to, $s.to + $old) }";
+        let kind = InstallKind::Standalone { exe: exe.clone() };
+        let note = run_swap_with(&kind, ASSET_STANDALONE, &payload, sha256_file(&payload).unwrap(), 2, &[(line, hold)]);
+        assert!(note.unwrap().contains("was not finished"));
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "old", "there is a program to start");
+        assert_eq!(fs::read_to_string(&payload).unwrap(), "new", "the download stays");
     }
 
     #[cfg(windows)]
