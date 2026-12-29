@@ -397,7 +397,10 @@ try {{ Wait-Process -Id {pid} -Timeout 30 -ErrorAction SilentlyContinue }} catch
 Start-Sleep -Milliseconds 250
 try {{
     # The download can have waited here for days.
-    if ((Get-FileHash -LiteralPath $payload -Algorithm SHA256).Hash -ne '{sha}') {{ throw 'The download changed after it was checked.' }}
+    # Not with Get-FileHash: it is missing when LostByte was started from PowerShell 7.
+    $file = [IO.File]::OpenRead($payload)
+    try {{ $sum = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($file)).Replace('-', '') }} finally {{ $file.Dispose() }}
+    if ($sum -ne '{sha}') {{ throw 'The download changed after it was checked.' }}
     {list}
 {SWAP}
     foreach ($s in $swaps) {{ try {{ [IO.File]::Delete($s.to + $old) }} catch {{}} }}
@@ -926,7 +929,16 @@ mod tests {
             text = text.replace(line, &format!("{line}; {more}"));
         }
         write_script(&script, &text).unwrap();
+        // As when LostByte was started from PowerShell 7: its modules come first, and Windows
+        // PowerShell can't load them.
+        let modules = tempfile::tempdir().unwrap();
+        let utility = modules.path().join("Microsoft.PowerShell.Utility");
+        fs::create_dir(&utility).unwrap();
+        let manifest = "@{ModuleVersion='7.0.0.0'; CompatiblePSEditions=@('Core'); NestedModules='Microsoft.PowerShell.Commands.Utility.dll'; \
+                        CmdletsToExport=@('Get-FileHash', 'Add-Type', 'Sort-Object', 'Start-Sleep')}";
+        fs::write(utility.join("Microsoft.PowerShell.Utility.psd1"), manifest).unwrap();
         let out = Command::new("powershell.exe")
+            .env("PSModulePath", modules.path())
             .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&script)
             .output()
