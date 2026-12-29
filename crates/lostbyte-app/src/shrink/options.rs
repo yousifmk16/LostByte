@@ -220,7 +220,12 @@ impl Options {
             std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension("txt.tmp");
-        std::fs::write(&tmp, self.to_text())?;
+        let mut file = std::fs::File::create(&tmp)?;
+        std::io::Write::write_all(&mut file, self.to_text().as_bytes())?;
+        // On the drive before it takes the old one's place: after a power cut an empty file
+        // would mean that no folder is left out.
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(&tmp, path)
     }
 }
