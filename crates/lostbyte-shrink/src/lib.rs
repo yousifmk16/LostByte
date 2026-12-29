@@ -14,6 +14,11 @@
 
 use std::path::{Path, PathBuf};
 
+// `image::jpeg` and `pdf::codec` catch what libjpeg says about a damaged photo. With "abort" the
+// first such photo would close the whole app, and only in release builds, where no test runs.
+#[cfg(panic = "abort")]
+compile_error!("lostbyte-shrink needs panic = \"unwind\"");
+
 pub mod cpu;
 pub mod image;
 pub mod journal;
