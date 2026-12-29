@@ -362,11 +362,11 @@ fn main() -> Result<(), slint::PlatformError> {
         .unwrap_or_else(default_path);
     ui.set_path(start_path.into());
     if prefs.remember_tab {
-        // The Schedule page is empty most of the time.
-        ui.set_page(if prefs.last_page == 1 { 0 } else { prefs.last_page });
+        // The Schedule page is empty most of the time, and page 2 is gone.
+        ui.set_page(if matches!(prefs.last_page, 1 | 2) { 0 } else { prefs.last_page });
     }
-    // Screenshot hook: open page 0..4 right away.
-    if let Some(page) = std::env::var("LOSTBYTE_PAGE").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| (0..5).contains(p)) {
+    // Screenshot hook: open page 0, 1, 3 or 4 right away.
+    if let Some(page) = std::env::var("LOSTBYTE_PAGE").ok().and_then(|p| p.parse::<i32>().ok()).filter(|p| matches!(p, 0 | 1 | 3 | 4)) {
         ui.set_page(page);
     }
     if shrink_path.is_some() {
@@ -549,9 +549,6 @@ fn connect_settings(ui: &AppWindow, app: &Shared, view: &Rc<View>) {
     let (w, v) = (ui.as_weak(), view.clone());
     ui.on_page_changed(move |page| {
         let Some(ui) = w.upgrade() else { return };
-        if page == temp_files_view::PAGE {
-            temp_files_view::page_opened();
-        }
         let s = settings::current();
         if s.last_page != page {
             v.apply(

@@ -1,6 +1,6 @@
 //! The Free up page: what can be freed as a stack of four parts, and beside it the things in
 //! the chosen part, with ticks and one button. The numbers come from [`crate::gain`]; the
-//! ticks, the questions and the work belong to the Shrink and Temporary files pages.
+//! ticks, the questions and the work belong to [`crate::shrink_view`] and [`crate::temp_files_view`].
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -138,9 +138,8 @@ pub fn connect(ui: &AppWindow) {
         }
     };
     s.on_slab_chosen(on(|ui, i| {
-        CHOSEN.set(true);
-        ui.global::<CleanState>().set_slab(i.clamp(SHRINK, OLD));
-        refresh(ui);
+        temp_files_view::dismiss_notice();
+        show_part(ui, i);
     }));
     s.on_toggled(on(|ui, i| {
         let Some(row) = STATE.with(|s| s.borrow().rows.get(i as usize).cloned()).filter(|r| r.available) else { return };
@@ -194,6 +193,13 @@ pub fn connect(ui: &AppWindow) {
     }));
     let act = on(|ui, _| act(ui));
     s.on_act(move || act(0));
+    refresh(ui);
+}
+
+/// Opens a part. It stays open, whatever grows larger.
+pub fn show_part(ui: &AppWindow, slab: i32) {
+    CHOSEN.set(true);
+    ui.global::<CleanState>().set_slab(slab.clamp(SHRINK, OLD));
     refresh(ui);
 }
 

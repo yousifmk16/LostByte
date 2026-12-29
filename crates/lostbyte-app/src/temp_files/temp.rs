@@ -1,4 +1,4 @@
-//! Windows temporary-file locations for the Temporary files page: where they are, how much they
+//! Windows temporary-file locations for the Free up page: where they are, how much they
 //! hold, and deleting their contents safely. No UI.
 //!
 //! Rules for every clean: only what is inside the folder goes, never the folder itself;

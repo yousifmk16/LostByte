@@ -593,6 +593,52 @@ mod tests {
         assert_eq!(super::super::temp::read_log(&log).len(), 1);
     }
 
+    /// Stopped halfway, every file is either gone and counted or whole, and History says so.
+    #[test]
+    fn a_clean_up_stopped_halfway_counts_what_went_and_leaves_the_rest_whole() {
+        use super::super::temp::{Place, read_log};
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, log) = (tmp.path().join("Temp"), tmp.path().join("log.jsonl"));
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(9 * 24 * 3600);
+        const FILES: usize = 3000;
+        for i in 0..FILES {
+            let f = dir.join(format!("d{}", i % 30)).join(format!("{i}.tmp"));
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(&f, [7u8; 100]).unwrap();
+            let times = std::fs::FileTimes::new().set_modified(old).set_accessed(old);
+            #[cfg(windows)]
+            let times = std::os::windows::fs::FileTimesExt::set_created(times, old);
+            std::fs::File::options().write(true).open(&f).unwrap().set_times(times).unwrap();
+        }
+        std::fs::write(dir.join("new.tmp"), "today").unwrap();
+        let op = Op::CleanTemp { places: vec![(Place::UserTemp, dir.clone())], builds: Vec::new(), size: 300_000, log: log.clone() };
+        let control = Control::default();
+        let done = std::thread::scope(|s| {
+            s.spawn(|| {
+                while control.done.load(Ordering::Relaxed) == 0 {
+                    std::hint::spin_loop();
+                }
+                control.cancel.store(true, Ordering::Relaxed);
+            });
+            run(op.clone(), &control)
+        });
+        assert!(done.ok && done.message.contains("Stopped before the end."), "{}", done.message);
+        let left = || {
+            let folders = std::fs::read_dir(&dir).unwrap().filter_map(|e| std::fs::read_dir(e.unwrap().path()).ok());
+            folders.flatten().map(|f| std::fs::read(f.unwrap().path()).unwrap()).collect::<Vec<_>>()
+        };
+        let rest = left();
+        assert!(!rest.is_empty() && rest.len() < FILES, "{} left", rest.len());
+        assert!(rest.iter().all(|f| f == &[7u8; 100]));
+        let went = (FILES - rest.len()) as u64;
+        let logged = read_log(&log);
+        assert_eq!((logged.len(), logged[0].deleted, logged[0].freed), (1, went, went * 100));
+        // And once more, to the end.
+        assert!(run(op, &Control::default()).ok);
+        assert!(left().is_empty());
+        assert_eq!(std::fs::read_to_string(dir.join("new.tmp")).unwrap(), "today", "a new file stays");
+    }
+
     #[test]
     fn a_partly_deleted_build_folder_is_a_problem() {
         use crate::temp_files_view::builds::Removed;

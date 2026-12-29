@@ -3,7 +3,7 @@ import { FocusRing, Theme, ThemeColors, ThemedButton, ShareBar, Card, Shimmer, E
 import { Tag, Check, LinkButton, Pills, ColumnHeader, CardTitle } from "widgets.slint";
 import { ShrinkState, SchedulePage, ShrinkAsk, DropOverlay } from "shrink.slint";
 import { RunBox } from "runbox.slint";
-import { TempFilesState, TempFilesPage, ConfirmDialog, OpStrip } from "temp_files.slint";
+import { TempFilesState, ConfirmDialog, OpStrip } from "temp_files.slint";
 import { HistoryState, HistoryPage } from "history.slint";
 import { PreviewState, PreviewOverlay } from "preview.slint";
 import { ListSel, MenuEntry, RowTouch, RowFill, ListKeys, ListScroll, FileMenuBody } from "lists.slint";
@@ -1063,14 +1063,6 @@ export component AppWindow inherits Window {
                     height: parent.height;
                 }
             }
-            if root.page == 2: PageFade {
-                width: parent.width;
-                height: parent.height;
-                TempFilesPage {
-                    width: parent.width;
-                    height: parent.height;
-                }
-            }
             if root.page == 3: PageFade {
                 width: parent.width;
                 height: parent.height;
@@ -1228,7 +1220,7 @@ export component AppWindow inherits Window {
                     scan-all => { root.place-chosen(0); }
                     lens-chosen(i) => { root.lens-chosen(i); root.keys-to-tree(); }
                     open-kinds => { kinds-popup.show(); }
-                    open-page(i) => {
+                    review => {
                         // Its own list, with the ticks.
                         CleanState.slab-chosen(root.lens - 1);
                         root.explore = false;
@@ -1238,6 +1230,19 @@ export component AppWindow inherits Window {
                     uninstall => { root.selection-uninstall(); }
                     fix => { root.selection-fix(); }
                     recycle => { root.selection-recycle(); }
+                }
+                // Work that goes on, above the bar.
+                if TempFilesState.op-lasting: Rectangle {
+                    width: min(720px, parent.width - 32px);
+                    height: 68px;
+                    x: (parent.width - self.width) / 2;
+                    y: parent.height - 92px - self.height - 12px;
+                    border-radius: Theme.radius-card;
+                    border-width: 1px;
+                    border-color: Theme.popover-border;
+                    background: Theme.c.panel;
+                    TouchArea { }
+                    OpStrip { }
                 }
             }
             if ShrinkState.ask: ShrinkAsk {

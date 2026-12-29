@@ -6,7 +6,8 @@ import { ListView } from "std-widgets.slint";
 import { Theme, ThemedButton, FocusRing, ShareBar, Again } from "theme.slint";
 import { Glyph, BarButton, GainPart, GainShown, GainState } from "shell.slint";
 import { ListSel } from "lists.slint";
-import { TempFilesState } from "temp_files.slint";
+import { TempFilesState, OpStrip } from "temp_files.slint";
+import { Banner } from "widgets.slint";
 import { ShrinkState } from "shrink.slint";
 
 export struct CleanRow {
@@ -266,6 +267,8 @@ component RowView inherits Rectangle {
     in property <bool> game;
     // The place says more than the note.
     in property <bool> path-first;
+    // Beside the name.
+    in property <string> aside;
     in property <bool> wide;
     in property <bool> at;
     in property <bool> preview: root.files;
@@ -304,11 +307,23 @@ component RowView inherits Rectangle {
             min-width: 0px;
             alignment: center;
             spacing: 1px;
-            Text {
-                text: root.item.name;
-                font-weight: 600;
-                color: root.item.available || root.files ? Theme.text : Theme.text-soft;
-                overflow: elide;
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: root.item.name;
+                    font-weight: 600;
+                    color: root.item.available || root.files ? Theme.text : Theme.text-soft;
+                    overflow: elide;
+                }
+                if root.aside != "": Text {
+                    horizontal-stretch: 1;
+                    min-width: 0px;
+                    text: root.aside;
+                    font-size: Theme.font-small;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
             }
             Text {
                 text: root.item.note == "" || root.path-first ? root.item.place : root.files ? root.item.note + " · " + root.item.place : root.item.note;
@@ -402,6 +417,7 @@ component Fact inherits HorizontalLayout {
 // How the shrink run goes, or how it went.
 component RunStrip inherits Rectangle {
     callback details();
+    vertical-stretch: 0;
     border-radius: 8px;
     background: Theme.hover;
     HorizontalLayout {
@@ -504,15 +520,21 @@ component Sheet inherits Rectangle {
                 Fact {
                     horizontal-stretch: 1;
                     head: "Good to know:";
-                    text: root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
-                        : root.slab == 1 ? "Files of your own inside them go too. Projects build again the next time."
-                        : root.slab == 2 ? "Files in use are skipped."
+                    text: root.slab == 0 && ShrinkState.deletes ? "Tight-disk mode is on: originals of files that lose no quality are deleted for good. The others go to the Recycle Bin."
+                        : root.slab == 0 ? "The originals go to the Recycle Bin, so the space is back once you empty it."
+                        : root.slab == 1 ? "Files of your own inside them go too. Close editors and running builds of the project first."
+                        : root.slab == 2 ? "Files in use are skipped. The temp folders keep what changed in the last 24 hours."
                         : root.slab == 3 ? "Undo for files you shrank stops working when their originals are gone."
                         : root.slab == 4 ? "Uninstall them, do not delete them. Saved games may be kept elsewhere."
                         : "Only you know if you still need them. Nothing is ticked for you.";
                 }
             }
             if root.slab == 0 && ShrinkState.show-strip && !ShrinkState.running: RunStrip { details => { root.open-page(1); } }
+            if TempFilesState.notice != "": Banner {
+                text: TempFilesState.notice;
+                tone: TempFilesState.notice-error ? Theme.danger : Theme.ok;
+                closed => { TempFilesState.dismiss-notice(); }
+            }
             if CleanState.note != "": Text { text: CleanState.note; color: Theme.warn; wrap: word-wrap; font-size: Theme.font-small + 1px; }
         }
         if root.slab != 3 && CleanState.rows.length > 0: HorizontalLayout {
@@ -585,6 +607,7 @@ component Sheet inherits Rectangle {
                     item: row;
                     files: root.slab == 0;
                     path-first: root.slab == 1;
+                    aside: root.slab == 1 ? row.note : root.slab == 2 ? row.place : "";
                     game: root.slab == 4;
                     preview: root.slab == 0 || root.slab == 5;
                     removed => { CleanState.removed(i); }
@@ -639,7 +662,8 @@ component Sheet inherits Rectangle {
             overflow: elide;
         }
         Rectangle { height: 1px; background: Theme.line; }
-        HorizontalLayout {
+        if TempFilesState.op-lasting: OpStrip { height: 68px; }
+        if !TempFilesState.op-lasting: HorizontalLayout {
             height: 68px;
             padding-left: 20px;
             padding-right: 20px;
@@ -661,11 +685,19 @@ component Sheet inherits Rectangle {
             if root.slab != 4: VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 0;
-                ThemedButton {
-                    text: CleanState.act-text;
-                    primary: true;
-                    enabled: CleanState.can-act;
-                    clicked => { CleanState.act(); }
+                HorizontalLayout {
+                    spacing: 10px;
+                    if root.slab == 2 || root.slab == 3: ThemedButton {
+                        text: "Measure again";
+                        enabled: !TempFilesState.temp-measuring && !TempFilesState.busy;
+                        clicked => { TempFilesState.temp-refresh(); }
+                    }
+                    ThemedButton {
+                        text: CleanState.act-text;
+                        primary: true;
+                        enabled: CleanState.can-act;
+                        clicked => { CleanState.act(); }
+                    }
                 }
             }
         }

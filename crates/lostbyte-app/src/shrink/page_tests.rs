@@ -19,7 +19,7 @@ struct Shown {
 
 const VIDEOS: [&str; 3] = ["VID_1.mp4", "clip.mp4", "game.DVR.mp4"];
 
-/// Three videos and a photo, dropped on the window.
+/// Three videos and a photo, dropped on the window. On disk they are tiny, for the plan big.
 fn shown() -> Shown {
     plan_of(true)
 }
@@ -34,9 +34,9 @@ fn plan_of(dropped: bool) -> Shown {
     let dir = tempfile::tempdir().unwrap();
     jobs::TEST_JOURNAL.set(Some(dir.path().join("log").join("journal.jsonl")));
     for (i, name) in VIDEOS.iter().enumerate() {
-        fs::File::create(dir.path().join(name)).unwrap().set_len((300 - i as u64) << 20).unwrap();
+        fs::File::create(dir.path().join(name)).unwrap().set_len(300 - i as u64).unwrap();
     }
-    fs::File::create(dir.path().join("photo.jpg")).unwrap().set_len(5 << 20).unwrap();
+    fs::File::create(dir.path().join("photo.jpg")).unwrap().set_len(5).unwrap();
     lists::connect(&page.ui);
     connect(&page.ui);
     let s = Shown { page, dir };
@@ -585,7 +585,7 @@ fn a_second_shrink_waits_for_the_first_and_follows_it() {
     let size = fs::metadata(s.path("b.png")).unwrap().len();
     s.shrink(&["a.png"]);
     // Held, so that the others surely come while it goes.
-    with_ctl(|c| c.run.as_ref().unwrap().handle.pause());
+    hold();
     s.shrink(&["b.png"]);
     let row = super::sheet(10).rows.into_iter().find(|r| r.path == s.path("b.png")).unwrap();
     assert!(!row.available && !row.ticked && row.note == WAITS, "{}", row.note);
@@ -614,7 +614,7 @@ fn after_a_cancelled_or_stopped_run_the_line_waits_for_a_word() {
     let s = pictures(&["a.png", "b.png"]);
     let size = fs::metadata(s.path("b.png")).unwrap().len();
     s.shrink(&["a.png"]);
-    with_ctl(|c| c.run.as_ref().unwrap().handle.pause());
+    hold();
     s.shrink(&["b.png"]);
     s.state().invoke_cancel();
     s.until("ends", |c| !c.running());
@@ -627,13 +627,83 @@ fn after_a_cancelled_or_stopped_run_the_line_waits_for_a_word() {
     assert_eq!(s.state().get_wait_title(), "");
 }
 
-/// Holds the run that goes. `false`: it was too fast and is done.
-fn hold() -> bool {
+/// Another LostByte window may change the line on disk at any time.
+#[test]
+fn taking_a_run_out_keeps_what_another_window_added() {
+    let s = pictures(&["a.png", "b.png", "c.png", "d.png"]);
+    s.shrink(&["a.png"]);
+    hold();
+    s.shrink(&["b.png"]);
+    s.shrink(&["c.png"]);
+    // The other window put a run in front and one behind.
+    let mut line = line::load(&journal_path(), &[]).unwrap();
+    let mut other = line[0].clone();
+    other.id += 1000;
+    other.jobs[0].path = s.path("d.png");
+    line.insert(0, other.clone());
+    other.id += 1000;
+    line.push(other);
+    line::save(&journal_path(), &line).unwrap();
+    // The first row on show here is still b.png.
+    s.state().invoke_line_remove(0);
+    assert_eq!(s.on_disk(), [["d.png"], ["c.png"], ["d.png"]]);
+    assert_eq!(s.state().get_line().row_count(), 3, "all of it is on show now");
+    // One that the other window took out already: nothing else goes in its place.
+    let line = line::load(&journal_path(), &[]).unwrap();
+    line::save(&journal_path(), &line[1..]).unwrap();
+    s.state().invoke_line_remove(0);
+    assert_eq!(s.on_disk(), [["c.png"], ["d.png"]]);
+    // A line that cannot be read is left as it is.
+    let file = line::path(&journal_path());
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    s.state().invoke_line_remove(0);
+    assert!(s.state().get_line_note().starts_with("Could not read"), "{}", s.state().get_line_note());
+    assert_eq!(with_ctl(|c| c.line.len()), 2);
+    fs::remove_dir(&file).unwrap();
+    s.state().invoke_cancel();
+    s.until("ends", |c| !c.running());
+}
+
+#[test]
+fn tight_disk_mode_says_that_originals_do_not_come_back() {
+    let s = pictures(&["a.png", "b.png"]);
+    let png = [(s.path("a.png"), 1000)];
+    let video = [(s.path("clip.mp4"), 1000)];
+    tick_all(false);
+    tick_file(&s.path("a.png"));
+    ask(&s.page.ui);
+    assert!(!s.state().get_deletes() && !deletes_originals(&png, modes::Mode::Both));
+    s.state().invoke_tight_toggled();
+    assert!(s.state().get_deletes(), "the pop-up says so");
+    // A video always loses some quality, so its original goes to the Recycle Bin.
+    assert!(deletes_originals(&png, modes::Mode::Compress) && !deletes_originals(&video, modes::Mode::Both));
+    tick_file(&s.path("a.png"));
+    assert!(!s.state().get_deletes(), "nothing is ticked");
+    s.state().invoke_close_ask();
+
+    s.shrink(&["a.png"]);
+    s.until("done", |c| !c.running());
+    let note = s.state().get_current_note();
+    assert!(note.contains("cannot be undone") && !note.contains("Undo any"), "{note}");
+    let log = journal_path();
+    let entries = lostbyte_shrink::queue::open_journal(&log).unwrap().entries().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(lostbyte_shrink::queue::undo(&log, entries[0].id, &*recycler()).is_err(), "and it is true");
+
+    s.state().invoke_tight_toggled();
+    s.shrink(&["b.png"]);
+    s.until("done", |c| !c.running());
+    assert!(s.state().get_current_note().ends_with("Undo any of them on History."), "{}", s.state().get_current_note());
+}
+
+/// Holds the run that goes. One that is over already leaves nothing to test, so that is an error.
+fn hold() {
     with_ctl(|c| {
-        let handle = &c.run.as_ref().unwrap().handle;
+        let handle = &c.run.as_ref().expect("a run goes").handle;
         handle.pause();
-        !handle.snapshot().finished
-    })
+        assert!(!handle.snapshot().finished, "the run was over before it could be held: give it more to do");
+    });
 }
 
 /// Undoes every shrink in the change log, as History does.
@@ -649,9 +719,7 @@ fn a_waiting_file_that_changes_or_goes_away_is_handled_as_it_is_then() {
     let s = pictures(&["a.png", "b.png", "c.png", "d.png"]);
     let before = fs::read(s.path("a.png")).unwrap();
     s.shrink(&["a.png"]);
-    if !hold() {
-        return;
-    }
+    hold();
     s.shrink(&["b.png"]);
     s.shrink(&["c.png", "d.png"]);
     let newer = jobs::tests::stored_png(150, 150);
@@ -675,9 +743,7 @@ fn cancelling_loses_no_original() {
     let s = pictures(&names);
     let before = fs::read(s.path("a.png")).unwrap();
     s.shrink(&names[..3]);
-    if !hold() {
-        return;
-    }
+    hold();
     s.shrink(&names[3..]);
     s.state().invoke_cancel();
     s.until("ends", |c| !c.running());
@@ -698,9 +764,7 @@ fn the_same_file_is_never_taken_twice() {
     let s = pictures(&["a.png", "b.png"]);
     let file = |n: &str| (s.path(n), 1000);
     s.shrink(&["a.png"]);
-    if !hold() {
-        return;
-    }
+    hold();
     let again = |files: Vec<(PathBuf, u64)>| start_files(files, modes::Mode::Both);
     assert!(again(vec![file("a.png")]).is_err(), "it is being shrunk");
     assert_eq!(again(vec![file("b.png"), file("b.png"), file("B.PNG"), file("a.png")]), Ok((1, true)));
@@ -716,7 +780,7 @@ fn what_waits_is_there_after_a_restart_and_starts_at_its_time() {
     let s = pictures(&["a.png", "b.png", "c.png"]);
     let size = fs::metadata(s.path("a.png")).unwrap().len();
     s.shrink(&["b.png"]);
-    with_ctl(|c| c.run.as_ref().unwrap().handle.pause());
+    hold();
     s.shrink(&["a.png"]);
     s.state().invoke_cancel();
     s.until("ends", |c| !c.running());
@@ -756,7 +820,7 @@ fn what_waits_is_there_after_a_restart_and_starts_at_its_time() {
 fn a_time_set_while_it_runs_stops_it_until_then() {
     let s = pictures(&["a.png", "b.png"]);
     s.shrink(&["a.png", "b.png"]);
-    with_ctl(|c| c.run.as_ref().unwrap().handle.pause());
+    hold();
     s.state().invoke_start_later("23:00".into());
     s.until("stops", |c| !c.running());
     let left = with_ctl(|c| c.saved.as_ref().map_or(0, |v| v.files_left));
@@ -775,7 +839,7 @@ fn a_time_set_while_it_runs_stops_it_until_then() {
 fn stop_after_files_counts_across_the_line() {
     let s = pictures(&["a.png", "b.png", "c.png"]);
     s.shrink(&["a.png"]);
-    with_ctl(|c| c.run.as_ref().unwrap().handle.pause());
+    hold();
     s.shrink(&["b.png"]);
     s.shrink(&["c.png"]);
     let done = with_ctl(|c| c.run.as_ref().unwrap().handle.snapshot().finished);

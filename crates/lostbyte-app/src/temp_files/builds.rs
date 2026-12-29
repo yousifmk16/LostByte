@@ -1,6 +1,6 @@
 //! Build folders a developer's tools can make again: Cargo's `target` and npm's
 //! `node_modules`. Found in the last scan (no disk walk) and deleted for good when ticked on
-//! the Temporary files page.
+//! the Free up page.
 //!
 //! A folder counts only with proof next to it that it can be rebuilt, and never inside
 //! installed programs or a program's own data, where a `node_modules` is part of the program.

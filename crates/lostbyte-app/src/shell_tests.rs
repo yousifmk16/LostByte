@@ -42,10 +42,10 @@ fn menu(page: &Page, n: usize) -> &AppWindow {
 #[test]
 fn the_menu_opens_every_page_from_the_keyboard() {
     let page = open();
-    for n in 1..=3 {
+    for n in 1..=2 {
         let ui = menu(&page, n);
         key(&page, Key::Return);
-        assert_eq!(ui.get_page(), n as i32 + 1);
+        assert_eq!(ui.get_page(), n as i32 + 2);
         // The way back is next to the name.
         click(&page, 120.0, 30.0);
         assert_eq!(ui.get_page(), 0, "back from {n}");
@@ -62,13 +62,13 @@ fn escape_closes_the_menu_and_export_waits_for_a_scan() {
     key(&page, Key::Escape);
     key(&page, Key::Return);
     assert_eq!(page.ui.get_page(), 0);
-    // Without a scan the export line is passed over: five down is the first line again.
-    menu(&page, 5);
+    // Without a scan the export line is passed over: four down is the first line again.
+    menu(&page, 4);
     key(&page, Key::Return);
-    assert_eq!((exported.get(), page.ui.get_page()), (0, 2));
+    assert_eq!((exported.get(), page.ui.get_page()), (0, 3));
     page.ui.set_page(0);
     page.ui.set_has_tree(true);
-    menu(&page, 5);
+    menu(&page, 4);
     key(&page, Key::Return);
     assert_eq!(exported.get(), 1);
 }

@@ -910,12 +910,18 @@ fn run(id: i32, what: &str, items: &[Item]) {
                 {
                     return status(why);
                 }
+                let deletes = crate::shrink_view::deletes_originals(&files, mode);
                 let msg = match crate::shrink_view::start_files(files, mode) {
                     Ok((n, waits)) => format!(
-                        "{}: {} {}. History can undo each one.",
+                        "{}: {} {}. {}",
                         mode.label(),
                         plural(n, "file", "files"),
-                        if waits { "waiting in line, see the Schedule page" } else { "sent to be shrunk" }
+                        if waits { "waiting in line, see the Schedule page" } else { "sent to be shrunk" },
+                        if deletes {
+                            "Tight-disk mode is on: files that lose no quality cannot be undone."
+                        } else {
+                            "History can undo each one."
+                        }
                     ),
                     Err(e) => e,
                 };
