@@ -500,6 +500,65 @@ fn only_you_can_decide_ticks_nothing_and_asks() {
     assert_eq!(s.app.borrow().focus, tree.root());
 }
 
+/// The scan is swapped for one where every item has another number: after a delete, a shrink run or
+/// Undo, or by a new scan. The button must go on meaning the files that are ticked.
+fn ticked_old_file(refreshed: bool) {
+    use crate::choices::tests::{NOW, tree_of};
+    let gb = 1u64 << 30;
+    let files = [(r"A\first.mov", 5 * gb, 900), (r"Videos\big.mov", 4 * gb, 900), (r"Videos\ticked.zip", 3 * gb, 500), (r"Videos\last.iso", 2 * gb, 400), (r"Videos\a.iso", gb + 1, 400), (r"Videos\b.iso", gb, 400)];
+    let s = open();
+    let ui = &s.page.ui;
+    ui.set_explore(false);
+    crate::cleanup::connect(ui);
+    crate::cleanup::set_now(NOW);
+    let cache = tempfile::tempdir().unwrap();
+    let mut tree = tree_of("Q:\\", &files);
+    let derived = crate::scan_task::derive(&mut tree, std::path::Path::new("Q:\\"), cache.path());
+    let tree = std::sync::Arc::new(tree);
+    {
+        let mut a = s.app.borrow_mut();
+        a.hold(tree.clone(), derived);
+        a.focus = tree.root();
+        a.model.set_tree(Some(tree.clone()), a.kinds.clone(), a.labels.clone());
+    }
+    crate::cleanup::refresh(ui);
+    let c = ui.global::<crate::CleanState>();
+    c.invoke_slab_chosen(crate::cleanup::OLD);
+    let names = || c.get_rows().iter().map(|r| (r.name.to_string(), r.ticked)).collect::<Vec<_>>();
+    let row = names().iter().position(|r| r.0 == "ticked.zip").unwrap();
+    c.invoke_toggled(row as i32);
+
+    let find = |t: &lostbyte_core::tree::Tree, name: &str| (0..t.len() as u32).find(|&id| t.name(id) == name);
+    let gone = [find(&tree, "A").unwrap(), find(&tree, "first.mov").unwrap(), find(&tree, "big.mov").unwrap()].into();
+    let changes = lostbyte_core::tree::Changes { gone, ..Default::default() };
+    if refreshed {
+        crate::after_delete::show(ui, &s.app, crate::after_delete::follow(&tree, &changes, cache.path()));
+        // In the same step, before any timer.
+        assert_eq!(names(), [("ticked.zip".to_string(), true), ("last.iso".into(), false), ("a.iso".into(), false), ("b.iso".into(), false)]);
+    } else {
+        let mut new = tree.with(&changes).0;
+        let derived = crate::scan_task::derive(&mut new, std::path::Path::new("Q:\\"), cache.path());
+        s.app.borrow_mut().hold(std::sync::Arc::new(new), derived);
+    }
+    let now = s.app.borrow().tree.clone().unwrap();
+    assert_ne!(find(&tree, "ticked.zip"), find(&now, "ticked.zip"), "the numbers moved");
+    let q = ui.global::<TempFilesState>();
+    c.invoke_act();
+    assert!(q.get_confirm_open());
+    assert!(q.get_confirm_title().contains("“ticked.zip”"), "{refreshed}: {}", q.get_confirm_title());
+    q.invoke_confirm_cancel();
+}
+
+#[test]
+fn a_ticked_old_file_is_the_same_after_the_scan_is_brought_up_to_date() {
+    ticked_old_file(true);
+}
+
+#[test]
+fn a_ticked_old_file_is_the_same_even_when_the_rows_are_out_of_date() {
+    ticked_old_file(false);
+}
+
 #[test]
 fn the_page_used_last_opens_next_time() {
     use crate::settings::{self, Mode, Settings, view};

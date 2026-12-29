@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lostbyte_core::deleted;
-use lostbyte_core::tree::{NO_PARENT, NodeId, Tree};
+use lostbyte_core::tree::{Changes, NO_PARENT, NodeId, Tree};
 use lostbyte_shrink::journal::SwapId;
 use lostbyte_shrink::queue::open_journal;
 use slint::{ComponentHandle, Weak};
@@ -121,12 +121,13 @@ fn finish(ui: &AppWindow, app: &Shared, base: &Arc<Tree>, paths: Vec<PathBuf>, u
 /// disk; `cache_dir` keeps the labels for the next start.
 pub fn look(tree: &Arc<Tree>, paths: &[PathBuf], cache_dir: &Path) -> Option<Update> {
     let changes = deleted::changes(tree, paths);
-    if changes.is_empty() {
-        return None;
-    }
-    let (mut new, map) = tree.with(&changes);
+    (!changes.is_empty()).then(|| follow(tree, &changes, cache_dir))
+}
+
+pub fn follow(tree: &Arc<Tree>, changes: &Changes, cache_dir: &Path) -> Update {
+    let (mut new, map) = tree.with(changes);
     let derived = derive(&mut new, &tree.path_buf(tree.root()), cache_dir);
-    Some(Update { base: tree.clone(), tree: new, map, derived })
+    Update { base: tree.clone(), tree: new, map, derived }
 }
 
 /// Puts the update on show.
@@ -180,5 +181,7 @@ pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
     crate::map::view::show_place(ui, app);
     crate::temp_files_view::tree_changed(ui, tree.clone());
     crate::shrink_view::on_tree_changed(tree, app.borrow().labels.clone());
+    // Its rows know files by their number in the scan.
+    crate::cleanup::refresh(ui);
     crate::trim_memory();
 }
