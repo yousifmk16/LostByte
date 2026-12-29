@@ -196,6 +196,76 @@ fn real_ffmpeg_shrinks_to_av1() {
     assert!(shrinker.verify(&input, &cut).is_err());
 }
 
+/// ffmpeg reports success for a video that ends too early. So little is missing here that the
+/// check of the length would let it pass.
+#[test]
+fn a_video_that_is_cut_off_is_left_alone() {
+    let Some(tools) = ffmpeg_with(&["libsvtav1", "libopus"]) else {
+        eprintln!("skipped: ffmpeg with libsvtav1 + libopus not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mp4");
+    make_clip(&tools, &clip);
+    for ext in ["mp4", "mkv"] {
+        let whole = dir.path().join(format!("whole.{ext}"));
+        let mut copy = Command::new(&tools.ffmpeg);
+        copy.args(["-v", "error", "-i"]).arg(&clip).args(["-map", "0", "-c", "copy"]);
+        if ext == "mp4" {
+            // What is needed to open it comes first, as in most downloads.
+            copy.args(["-movflags", "+faststart"]);
+        }
+        assert!(copy.arg(&whole).status().unwrap().success());
+        let bytes = std::fs::read(&whole).unwrap();
+        let cut = dir.path().join(format!("cut.{ext}"));
+        std::fs::write(&cut, &bytes[..bytes.len() * 96 / 100]).unwrap();
+        let shrink = |input: &Path| {
+            let output = crate::temp_output_for(input);
+            let r = VideoShrinker::default().shrink(input, &output);
+            (r.map(|_| ()), output.exists())
+        };
+        assert!(matches!(shrink(&whole), (Ok(()), true)), "{ext}");
+        let (r, left) = shrink(&cut);
+        assert!(matches!(&r, Err(Skip::Failed(m)) if m.contains("could not be read to its end")), "{ext}: {r:?}");
+        assert!(!left, "{ext}: nothing is left behind");
+    }
+}
+
+/// The same when all of the video is there but reading it fails near the end, as on a network
+/// drive that goes away: the copy would lack what the original still has.
+#[cfg(windows)]
+#[test]
+fn a_video_whose_end_cannot_be_read_is_left_alone() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::LockFile;
+    let Some(tools) = ffmpeg_with(&["libsvtav1", "libopus"]) else {
+        eprintln!("skipped: ffmpeg with libsvtav1 + libopus not on PATH");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let (clip, input) = (dir.path().join("clip.mp4"), dir.path().join("whole.mp4"));
+    make_clip(&tools, &clip);
+    let copy = Command::new(&tools.ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(&clip)
+        .args(["-map", "0", "-c", "copy", "-movflags", "+faststart"])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(copy.success());
+    let file = std::fs::File::open(&input).unwrap();
+    let len = file.metadata().unwrap().len() as u32;
+    let from = len / 100 * 96;
+    // SAFETY: a live handle; the lock goes with it.
+    assert_ne!(unsafe { LockFile(file.as_raw_handle(), from, 0, len - from, 0) }, 0);
+    let output = crate::temp_output_for(&input);
+    let r = VideoShrinker::default().shrink(&input, &output);
+    assert!(matches!(&r, Err(Skip::Failed(m)) if m.contains("could not be read to its end")), "{r:?}");
+    assert!(!output.exists());
+    drop(file);
+    VideoShrinker::default().shrink(&input, &output).expect("shrinks once it can be read");
+}
+
 #[test]
 fn real_ffmpeg_vmaf_check() {
     let Some(tools) = ffmpeg_with(&["libsvtav1", "libopus"]) else {
