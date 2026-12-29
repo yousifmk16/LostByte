@@ -14,6 +14,9 @@ export struct VideoCodecCard {
     save: string,
     fast-label: string,
     slow-label: string,
+    // How long each takes, empty when unknown.
+    fast-time: string,
+    slow-time: string,
     fast-mode: int,
     slow-mode: int,
     available: bool,
@@ -296,9 +299,11 @@ export global ShrinkState {
 }
 
 
-// One mode button ("Fast · 11m" or "Slow · 34m") inside a VideoCodecCard.
+// One mode button ("Fast · GPU" with "3h 5m" under it) inside a VideoCodecCard.
 component ModeButton inherits Rectangle {
     in property <string> text;
+    in property <string> time;
+    property <color> ink: !root.enabled ? Theme.text-faint : root.active ? Theme.on-accent : Theme.text-soft;
     in property <bool> active;
     in property <bool> enabled: true;
     callback clicked();
@@ -315,7 +320,7 @@ component ModeButton inherits Rectangle {
         : Theme.c.surface;
     animate background, border-color { duration: Theme.anim-fast; easing: ease-out; }
     accessible-role: button;
-    accessible-label: root.text;
+    accessible-label: root.time == "" ? root.text : root.text + " · " + root.time;
     accessible-enabled: root.enabled;
     accessible-action-default => { if (root.enabled) { root.clicked(); } }
     forward-focus: fs;
@@ -332,14 +337,28 @@ component ModeButton inherits Rectangle {
         mouse-cursor: root.enabled ? pointer : default;
         clicked => { fs.focus(); root.clicked(); }
     }
-    Text {
-        text: root.text;
-        color: !root.enabled ? Theme.text-faint : root.active ? Theme.on-accent : Theme.text-soft;
-        font-size: Theme.font-small;
-        font-weight: root.active ? 600 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-        overflow: elide;
+    VerticalLayout {
+        width: parent.width;
+        height: parent.height;
+        padding-left: 4px;
+        padding-right: 4px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: root.ink;
+            font-size: Theme.font-small;
+            font-weight: root.active ? 600 : 500;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+        if root.time != "": Text {
+            text: root.time;
+            color: root.ink;
+            font-size: Theme.font-small;
+            font-weight: root.active ? 600 : 500;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
     }
     Rectangle {
         visible: fs.has-focus;
@@ -407,6 +426,7 @@ component CodecOptionCard inherits Rectangle {
             ModeButton {
                 horizontal-stretch: 1;
                 text: root.card.fast-label;
+                time: root.card.fast-time;
                 active: root.fast-active;
                 enabled: root.live;
                 clicked => { ShrinkState.video-mode-chosen(root.card.fast-mode); }
@@ -414,6 +434,7 @@ component CodecOptionCard inherits Rectangle {
             ModeButton {
                 horizontal-stretch: 1;
                 text: root.card.slow-label;
+                time: root.card.slow-time;
                 active: root.slow-active;
                 enabled: root.live;
                 clicked => { ShrinkState.video-mode-chosen(root.card.slow-mode); }

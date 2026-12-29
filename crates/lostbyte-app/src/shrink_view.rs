@@ -2383,6 +2383,7 @@ fn video_codec_cards(c: &Ctl, g: Option<&Group>) -> Vec<VideoCodecCard> {
     specs
         .into_iter()
         .map(|(codec, tagline, fast_mode, slow_mode, available, note)| {
+            let time = |secs: f64| if secs > 0.0 { short_duration(secs) } else { String::new() }.into();
             let (save_bytes, fast_secs, slow_secs) = match g {
                 Some(group) if !group.items.is_empty() && available => {
                     let chosen_mode = if c.video_mode == fast_mode { fast_mode } else { slow_mode };
@@ -2403,20 +2404,10 @@ fn video_codec_cards(c: &Ctl, g: Option<&Group>) -> Vec<VideoCodecCard> {
                 } else {
                     "—".into()
                 },
-                fast_label: if fast_secs > 0.0 {
-                    if fast_mode == 0 && c.caps.hw_av1 {
-                        format!("Fast · GPU · {}", short_duration(fast_secs)).into()
-                    } else {
-                        format!("Fast · {}", short_duration(fast_secs)).into()
-                    }
-                } else {
-                    "Fast".into()
-                },
-                slow_label: if slow_secs > 0.0 {
-                    format!("Slow · {}", short_duration(slow_secs)).into()
-                } else {
-                    "Slow".into()
-                },
+                fast_label: if fast_secs > 0.0 && fast_mode == 0 && c.caps.hw_av1 { "Fast · GPU" } else { "Fast" }.into(),
+                slow_label: "Slow".into(),
+                fast_time: time(fast_secs),
+                slow_time: time(slow_secs),
                 fast_mode: fast_mode as i32,
                 slow_mode: slow_mode as i32,
                 available,
