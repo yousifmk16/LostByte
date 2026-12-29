@@ -72,6 +72,11 @@ impl Manifest {
         self.segments.iter().filter(|s| s.done).count()
     }
 
+    /// The frames of the whole video, as they were listed for the plan.
+    fn frames(&self) -> u64 {
+        self.segments.iter().map(|s| s.frames).sum()
+    }
+
     pub fn load(dir: &Path) -> Option<Manifest> {
         serde_json::from_slice(&fs::read(dir.join(MANIFEST)).ok()?).ok()
     }
@@ -201,9 +206,30 @@ fn probe_lines(tools: &FfmpegTools, args: &[&str], file: &Path, cancel: &AtomicB
 }
 
 /// Video packets counted in `file` (its first non-cover video stream).
-fn count_frames(tools: &FfmpegTools, file: &Path, cancel: &AtomicBool) -> Result<u64, String> {
+pub(crate) fn count_frames(tools: &FfmpegTools, file: &Path, cancel: &AtomicBool) -> Result<u64, String> {
     let out = probe_lines(tools, &["-select_streams", "V:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0"], file, cancel)?;
     out.trim().trim_end_matches(',').parse().map_err(|_| format!("cannot count frames: {}", out.trim()))
+}
+
+/// Reads the main video of `input` from start to end and counts its frames. The plan relies on
+/// a list from ffprobe, which is short without a word when reading fails near the end; every
+/// segment is then cut to that list, and all later checks compare with it.
+fn read_through(run: &Run<'_>, input: &Path, info: &ProbeInfo) -> Result<u64, SegError> {
+    let index = info.main_videos().next().ok_or_else(|| SegError::Fallback("no video stream".into()))?.index;
+    let map = format!("0:{index}");
+    let mut args: Vec<OsString> = ["-hide_banner", "-nostdin", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-i"].map(Into::into).to_vec();
+    args.push(crate::path_arg(input));
+    args.extend(["-map", &map, "-copyinkf:0", "-c", "copy", "-f", "null", "-"].map(OsString::from));
+    let out = run_capture_cancel(&run.tools.ffmpeg, &args, run.cancel);
+    if run.cancel.load(Ordering::Relaxed) {
+        return Err(SegError::Cancelled);
+    }
+    let out = out.map_err(SegError::Fallback)?;
+    if let Some(why) = encode::unread_input(&out.stderr) {
+        return Err(SegError::Failed(why));
+    }
+    let frames = out.stdout.lines().rev().find_map(|l| l.trim().strip_prefix("frame=")?.trim().parse().ok());
+    frames.filter(|_| out.success).ok_or_else(|| SegError::Fallback("cannot count the frames".into()))
 }
 
 fn max_audio_gap(tools: &FfmpegTools, file: &Path, cancel: &AtomicBool) -> Result<f64, String> {
@@ -317,11 +343,17 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
     };
     let source = PathBuf::from(crate::path_arg(input));
     let family = run.opts.preset.codec().name();
-    let mut manifest = match Manifest::load(&dir).filter(|m| can_reuse_manifest(m, &source, &meta, &key, family)) {
+    let frames = read_through(run, input, info)?;
+    // Versions before 1.0 could keep a list that is too short.
+    let whole = |m: &Manifest| m.frames() >= frames;
+    let mut manifest = match Manifest::load(&dir).filter(|m| can_reuse_manifest(m, &source, &meta, &key, family) && whole(m)) {
         Some(m) => m,
         None => {
             let _ = fs::remove_dir_all(&dir);
             let m = plan(run, input, info, &meta, source, key.clone())?;
+            if !whole(&m) {
+                return Err(SegError::Failed(format!("stopped, only {} of the {frames} frames could be listed", m.frames())));
+            }
             fs::create_dir_all(&dir).and_then(|()| m.save(&dir)).map_err(|e| SegError::Fallback(format!("cannot use the work folder: {e}")))?;
             m
         }
@@ -411,7 +443,7 @@ pub fn encode(run: &Run<'_>, input: &Path, output: &Path, info: &ProbeInfo, root
         Err(EncodeError::Cancelled) => return fail(SegError::Cancelled),
         Err(e) => return fail(SegError::Fallback(format!("joining the segments failed: {e}"))),
     }
-    let frames: u64 = manifest.segments.iter().map(|s| s.frames).sum();
+    let frames = manifest.frames();
     let frame_tol = (total as u64).saturating_mul(4).max(4);
     if let Err(e) = check_seams(run.tools, Some(input), output, frames, frame_tol, run.cancel) {
         return fail(if run.cancel.load(Ordering::Relaxed) {
