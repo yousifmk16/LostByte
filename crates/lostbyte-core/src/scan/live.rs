@@ -188,7 +188,7 @@ impl Live {
             }
         }
         let places = entries.iter().filter(|e| e.parent == NO_PARENT).count();
-        let several = label.contains(';');
+        let several = super::place_texts(label).len() > 1;
         if places > 1 || several {
             let top = entries.len() as NodeId;
             entries.iter_mut().filter(|e| e.parent == NO_PARENT).for_each(|e| e.parent = top);

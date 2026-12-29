@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 /// paths such as `"C:\; D:\"`), if they can be read.
 pub fn free_and_total(path: &Path) -> Option<(u64, u64)> {
     if let Some(text) = path.to_str()
-        && text.contains(';')
+        && lostbyte_core::scan::place_texts(text).len() > 1
     {
         return sum_parts(text, read);
     }
@@ -32,9 +32,9 @@ fn volume(path: &Path) -> String {
 /// Adds up `read` over the `;`-separated paths of `text`, each drive once; unreadable ones are left out.
 fn sum_parts(text: &str, read: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(u64, u64)> {
     let mut seen = HashSet::new();
-    text.split(';')
-        .map(|p| Path::new(p.trim()))
-        .filter(|p| !p.as_os_str().is_empty())
+    lostbyte_core::scan::place_texts(text)
+        .into_iter()
+        .map(Path::new)
         // A folder that cannot be read does not stand for its drive.
         .filter_map(|p| read(p).filter(|_| seen.insert(volume(p))))
         .reduce(|(f, t), (f2, t2)| (f.saturating_add(f2), t.saturating_add(t2)))
@@ -44,7 +44,7 @@ fn sum_parts(text: &str, read: impl Fn(&Path) -> Option<(u64, u64)>) -> Option<(
 pub fn drives(path: Option<&PathBuf>) -> String {
     let text = path.map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let mut found = BTreeMap::new();
-    text.split(';').for_each(|p| crate::cleanup::add_to_drive(&mut found, Path::new(p.trim()), 0));
+    lostbyte_core::scan::place_texts(&text).into_iter().for_each(|p| crate::cleanup::add_to_drive(&mut found, Path::new(p), 0));
     let names: Vec<String> = found.keys().map(|d| d.display().to_string().trim_end_matches('\\').to_string()).collect();
     if names.is_empty() { text } else { names.join(" and ") }
 }

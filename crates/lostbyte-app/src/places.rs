@@ -56,7 +56,7 @@ pub fn all_drive_roots(vols: &[Volume]) -> Vec<PathBuf> {
 /// The typed text with every "All drives" part replaced by the drive roots, joined with `; `.
 /// `drives` is only called when the text asks for all drives.
 pub fn expand(text: &str, drives: impl FnOnce() -> Vec<PathBuf>) -> String {
-    let parts: Vec<&str> = text.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
+    let parts = lostbyte_core::scan::place_texts(text);
     if !parts.iter().any(|p| is_all_drives(p)) {
         return parts.iter().map(|p| lostbyte_core::scan::whole_drive(p)).collect::<Vec<_>>().join("; ");
     }
@@ -79,7 +79,7 @@ pub fn expand(text: &str, drives: impl FnOnce() -> Vec<PathBuf>) -> String {
 
 /// Several places for the title: "C: and D:". Empty for a single one.
 pub fn in_words(text: &str) -> String {
-    let all: Vec<&str> = text.split(';').map(|p| p.trim().trim_end_matches(['\\', '/'])).filter(|p| !p.is_empty()).collect();
+    let all: Vec<&str> = lostbyte_core::scan::place_texts(text).into_iter().map(|p| p.trim_end_matches(['\\', '/'])).filter(|p| !p.is_empty()).collect();
     match all.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => String::new(),
@@ -253,6 +253,8 @@ mod tests {
         #[cfg(windows)]
         assert_eq!(expand("d: ;E:\\", || panic!("not asked")), "d:\\; E:\\");
         assert_eq!(expand("All drives", Vec::new), "");
+        assert_eq!(expand("C:\\Photos; 2024", || panic!("not asked")), "C:\\Photos; 2024");
+        assert_eq!(in_words("C:\\Photos; 2024"), "");
     }
 
     #[test]
