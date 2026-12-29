@@ -1250,6 +1250,91 @@ mod tests {
         RawEntry { name: name.into(), parent, size, is_dir, hidden: false, modified: 0 }
     }
 
+    /// Checks that every folder is the sum of what is in it, and returns the size of the root.
+    fn sums_up(t: &Tree, entries: &[RawEntry]) -> u64 {
+        // What belongs in the tree: files that reach the root, each added to all folders around it.
+        let mut expected = (0u64, 0u64);
+        for e in entries.iter().skip(1) {
+            let (mut at, mut steps) = (e.parent, 0);
+            while at != 0 && at != NO_PARENT && steps <= entries.len() {
+                at = entries[at as usize].parent;
+                steps += 1;
+            }
+            if at == 0 && !e.is_dir {
+                expected = (expected.0 + e.size, expected.1 + 1);
+            }
+        }
+        for id in (0..t.len() as NodeId).filter(|&id| t.node(id).is_dir && !t.is_orphan(id)) {
+            let inside = t.children(id).map(|c| t.node(c)).fold((0, 0), |(size, files), n| {
+                (size + n.size, files + if n.is_dir { u64::from(n.files) } else { 1 })
+            });
+            assert_eq!((t.node(id).size, u64::from(t.node(id).files)), inside, "folder {id}");
+        }
+        let root = t.node(t.root());
+        assert_eq!((root.size, u64::from(root.files)), expected, "the whole tree");
+        root.size
+    }
+
+    /// A proof by trying everything: all ways to put up to five files and folders into each other,
+    /// loops and missing folders included. For more of them it follows step by step: a folder is
+    /// added up after all that is in it, so it is right when they are.
+    #[test]
+    fn every_small_tree_adds_up() {
+        let mut trees = 0;
+        for n in 1..=5usize {
+            for folders in 0..1u32 << n {
+                let is_dir = |i: usize| i == 0 || folders >> (i - 1) & 1 == 1;
+                // Each lies in the root, in any of the folders, or in one that is missing.
+                let places: Vec<NodeId> = (0..=n).filter(|&i| is_dir(i)).map(|i| i as NodeId).chain([NO_PARENT]).collect();
+                for mut way in 0..places.len().pow(n as u32) {
+                    let mut entries = vec![RawEntry { name: "r".into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: 0 }];
+                    for i in 1..=n {
+                        let parent = places[way % places.len()];
+                        way /= places.len();
+                        let size = if is_dir(i) { 0 } else { 10u64.pow(i as u32) };
+                        entries.push(RawEntry { name: "x".into(), parent, size, is_dir: is_dir(i), hidden: false, modified: 0 });
+                    }
+                    sums_up(&Tree::build(entries.clone(), 0), &entries);
+                    trees += 1;
+                }
+            }
+        }
+        assert!(trees > 50_000, "{trees}");
+    }
+
+    #[test]
+    fn large_trees_add_up_alone_and_together() {
+        let mut seed = 3u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        for round in 0..300 {
+            let mut both = Vec::new();
+            let mut total = 0;
+            for _ in 0..2 {
+                let mut entries = vec![RawEntry { name: "r".into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: 0 }];
+                let mut folders = vec![0 as NodeId];
+                for i in 1..=random(2000) as NodeId {
+                    let is_dir = random(6) == 0;
+                    let parent = folders[random(folders.len() as u64) as usize];
+                    // Also past 4 GB, where sizes are kept in another place.
+                    let (digits, shift) = (1 + random(31), random(12));
+                    let size = if is_dir { 0 } else { random(1 << digits) << shift };
+                    entries.push(RawEntry { name: "x".into(), parent, size, is_dir, hidden: false, modified: 0 });
+                    if is_dir {
+                        folders.push(i);
+                    }
+                }
+                let t = Tree::build(entries.clone(), 0);
+                total += sums_up(&t, &entries);
+                both.push(t);
+            }
+            let t = Tree::combine("both", both);
+            assert_eq!(t.node(t.root()).size, total, "round {round}");
+        }
+    }
+
     #[test]
     fn taking_entries_out_leaves_the_others_whole() {
         for round in 0..300u32 {
