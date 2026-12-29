@@ -358,6 +358,16 @@ pub fn is_modern_codec(codec: &str) -> bool {
     matches!(codec, "hevc" | "vp9" | "av1" | "vvc")
 }
 
+const SEE_THROUGH: &str = "its see-through parts would be lost";
+
+/// Whether the video can have see-through parts. The encoders used here have no place for them.
+fn see_through(v: &StreamInfo) -> bool {
+    let p = v.pix_fmt.as_str();
+    ["yuva", "rgba", "bgra", "argb", "abgr", "gbrap", "ya8", "ya16", "ayuv", "vuya", "uyva"].iter().any(|a| p.starts_with(a))
+        // VP8 and VP9 keep them in a second picture that only this tag tells of.
+        || v.tags.iter().any(|(k, t)| k.eq_ignore_ascii_case("alpha_mode") && t.trim() != "0")
+}
+
 /// Structural-only checks used when the user explicitly opts in to encoding a video that would
 /// otherwise be skipped (Dolby Vision, already compact/modern, short clip).
 pub fn check_structural(info: &ProbeInfo) -> Result<(), String> {
@@ -369,6 +379,9 @@ pub fn check_structural(info: &ProbeInfo) -> Result<(), String> {
     }
     if v.width < 64 || v.height < 64 {
         return Err(format!("resolution too small ({}x{})", v.width, v.height));
+    }
+    if see_through(v) {
+        return Err(SEE_THROUGH.into());
     }
     Ok(())
 }
@@ -386,6 +399,9 @@ pub fn check_basic(info: &ProbeInfo) -> Result<(), String> {
     }
     if v.width < 64 || v.height < 64 {
         return Err(format!("resolution too small ({}x{})", v.width, v.height));
+    }
+    if see_through(v) {
+        return Err(SEE_THROUGH.into());
     }
     if v.dolby_vision {
         return Err("Dolby Vision would be lost on re-encode".into());
