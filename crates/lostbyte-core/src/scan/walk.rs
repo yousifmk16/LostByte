@@ -11,15 +11,15 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use rayon::prelude::*;
 
-use super::live::Spot;
+use super::live::{Seen, Spot};
 use super::{Progress, ScanError, ScanResult};
-use crate::tree::{FlatEntries, NO_PARENT, NodeId, RawEntry, Tree};
+use crate::tree::{FlatEntries, NO_PARENT, NodeId, Tree};
 
 #[cfg(not(windows))]
 use self::portable as sys;
@@ -35,7 +35,7 @@ pub fn scan(root: &Path, progress: &Progress) -> Result<ScanResult, ScanError> {
 /// The entries a walk found, from which its cache is made.
 pub struct Walked {
     /// The root first; parents by their place in this list.
-    pub entries: Vec<RawEntry>,
+    pub entries: FlatEntries,
     /// File id of each entry, 0 when unknown.
     pub ids: Vec<u128>,
     /// The other names of files with several: the entry, its folder there and its name there.
@@ -87,36 +87,36 @@ fn scan_here(root: &Path, progress: &Progress) -> Result<Walked, ScanError> {
         && let (Some(parent), Some(name)) = (root.parent().filter(|p| !p.as_os_str().is_empty()), root.file_name())
     {
         let pmeta = fs::metadata(parent).map_err(|e| ScanError::Io(parent.display().to_string(), e))?;
-        let entries = vec![
-            RawEntry { name: parent.display().to_string().into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: mtime(&pmeta) },
-            RawEntry { name: name.to_string_lossy().into(), parent: 0, size: meta.len(), is_dir: false, hidden: false, modified: mtime(&meta) },
-        ];
+        let (folder, name) = (parent.display().to_string(), name.to_string_lossy());
+        let mut entries = FlatEntries::with_capacity(2, folder.len() + name.len());
+        entries.push(&folder, NO_PARENT, 0, mtime(&pmeta), true, false);
+        entries.push(&name, 0, meta.len(), mtime(&meta), false, false);
         progress.found.store(2, Ordering::Relaxed);
         return Ok(Walked { ids: vec![0; entries.len()], entries, links: Vec::new(), skipped: 0 });
     }
     if !meta.is_dir() {
         return Err(ScanError::NotADirectory(root.display().to_string()));
     }
-    let ctx = Ctx { progress, errors: AtomicU64::new(0), pace: Pace::new() };
+    let ctx = Ctx { progress, errors: AtomicU64::new(0), store: Store::new(), pace: Pace::new() };
     let listing = walk_dir(sys::root_path(root), progress.live.begin(root).as_ref(), &ctx);
     if progress.cancel.load(Ordering::Relaxed) {
         return Err(ScanError::Cancelled);
     }
-    let top = RawEntry { name: root.display().to_string().into(), parent: NO_PARENT, size: 0, is_dir: true, hidden: false, modified: mtime(&meta) };
-    let (entries, ids) = flatten(top, listing, progress.found.load(Ordering::Relaxed) as usize);
+    let (entries, ids) = flatten(&root.display().to_string(), mtime(&meta), listing, &ctx.store.into_blocks());
     let skipped = ctx.errors.into_inner();
     let walked = Walked { entries, ids, links: Vec::new(), skipped };
     Ok(walked)
 }
 
 fn finish(walked: Walked) -> (ScanResult, Walked) {
-    let tree = Tree::build_flat(FlatEntries::from_entries(&walked.entries), 0);
+    let tree = Tree::build_from(&walked.entries, 0);
     (ScanResult { tree, method: super::Method::Walk, skipped: walked.skipped }, walked)
 }
 
 struct Ctx<'a> {
     progress: &'a Progress,
     errors: AtomicU64,
+    store: Store,
     pace: Pace,
 }
 
@@ -171,13 +171,119 @@ impl Pace {
     }
 }
 
-/// One folder's contents. `subdirs[k]` is the listing of the k-th folder in `entries`.
+/// One folder's contents: where its items are in the [`Store`]. `subdirs[k]` is the listing of the
+/// k-th folder among them.
 #[derive(Default)]
 struct Listing {
-    entries: Vec<RawEntry>,
-    /// File id per entry, 0 when unknown.
-    ids: Vec<u128>,
+    block: u32,
+    first: u32,
+    count: u32,
+    /// Where its names start.
+    names: u32,
     subdirs: Vec<Listing>,
+}
+
+/// Packed, as there are millions of them.
+#[derive(Clone, Copy)]
+#[repr(Rust, packed(8))]
+struct Item {
+    /// File id, 0 when unknown.
+    id: u128,
+    size: u64,
+    modified: i64,
+    /// Where the name ends, counted from the first name of the folder. It starts where the one
+    /// before ends.
+    name_end: u32,
+    is_dir: bool,
+    hidden: bool,
+}
+
+/// The items with their names, which lie one after the other in `names`.
+fn named<'a>(items: &'a [Item], names: &'a str) -> impl Iterator<Item = (&'a str, &'a Item)> + Clone {
+    items.iter().scan(0, |from, item| {
+        let name = &names[*from..item.name_end as usize];
+        *from = item.name_end as usize;
+        Some((name, item))
+    })
+}
+
+/// Many folders' items.
+struct Block {
+    number: u32,
+    items: Vec<Item>,
+    names: String,
+}
+
+impl Block {
+    fn listed(&self, l: &Listing) -> impl Iterator<Item = (&str, &Item)> + Clone {
+        named(&self.items[l.first as usize..][..l.count as usize], &self.names[l.names as usize..])
+    }
+}
+
+/// Everything a walk found, in few large blocks: Windows takes these back at once when the walk is
+/// done. Small pieces of memory would leave holes that are never given back.
+struct Store {
+    /// The block that each thread is filling.
+    open: Vec<Mutex<Option<Block>>>,
+    full: Mutex<Vec<Block>>,
+    blocks: AtomicU32,
+}
+
+impl Store {
+    /// Together more than a megabyte each, which is when Windows keeps memory apart from the rest.
+    const ITEMS: usize = 1 << 15;
+    const NAMES: usize = 1 << 20;
+
+    fn new() -> Store {
+        let open = (0..32).map(|_| Mutex::new(None)).collect();
+        Store { open, full: Mutex::new(Vec::new()), blocks: AtomicU32::new(0) }
+    }
+
+    fn keep(&self, items: &[Item], names: &str) -> Listing {
+        if items.is_empty() {
+            return Listing::default();
+        }
+        // Threads of two pools can meet here; then one waits a moment.
+        let at = rayon::current_thread_index().unwrap_or(0) % self.open.len();
+        let mut open = lock(&self.open[at]);
+        let fits = |b: &Block| b.items.len() + items.len() <= b.items.capacity() && b.names.len() + names.len() <= b.names.capacity();
+        if !open.as_ref().is_some_and(fits) {
+            let new = Block {
+                number: self.blocks.fetch_add(1, Ordering::Relaxed),
+                items: Vec::with_capacity(items.len().max(Self::ITEMS)),
+                names: String::with_capacity(names.len().max(Self::NAMES)),
+            };
+            lock(&self.full).extend(open.replace(new));
+        }
+        let block = open.as_mut().expect("just made");
+        let listing = Listing {
+            block: block.number,
+            first: block.items.len() as u32,
+            count: items.len() as u32,
+            names: block.names.len() as u32,
+            subdirs: Vec::new(),
+        };
+        block.items.extend_from_slice(items);
+        block.names.push_str(names);
+        listing
+    }
+
+    /// All blocks, in the order of their numbers.
+    fn into_blocks(self) -> Vec<Block> {
+        let mut all = self.full.into_inner().unwrap_or_else(|e| e.into_inner());
+        all.extend(self.open.into_iter().filter_map(|o| o.into_inner().unwrap_or_else(|e| e.into_inner())));
+        all.sort_unstable_by_key(|b| b.number);
+        all
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+thread_local! {
+    /// Where a folder is read to, before it is put in a block.
+    static READ: std::cell::RefCell<(Vec<Item>, String)> = const { std::cell::RefCell::new((Vec::new(), String::new())) };
 }
 
 /// What a platform lister reports for one entry.
@@ -192,26 +298,29 @@ struct Found<'a> {
 
 /// `spot`: where this folder counts in [`super::live`], when somebody looks.
 fn walk_dir(path: sys::DirPath, spot: Option<&Arc<Spot>>, ctx: &Ctx) -> Listing {
-    let mut listing = Listing::default();
     if ctx.progress.cancel.load(Ordering::Relaxed) {
-        return listing;
+        return Listing::default();
     }
     let mut sub_paths = Vec::new();
-    let errors = ctx.pace.time(|| {
-        sys::list(
-            path,
-            &mut |f: Found| {
-                listing.entries.push(RawEntry { name: f.name.into(), parent: NO_PARENT, size: f.size, is_dir: f.is_dir, hidden: f.hidden, modified: f.modified });
-                listing.ids.push(f.id);
-            },
-            &mut sub_paths,
-        )
+    let (mut listing, spots) = READ.with_borrow_mut(|(items, names)| {
+        items.clear();
+        names.clear();
+        let errors = ctx.pace.time(|| {
+            let mut found = |f: Found| {
+                names.push_str(f.name);
+                let name_end = u32::try_from(names.len()).expect("the names of one folder exceeded 4 GiB");
+                items.push(Item { id: f.id, size: f.size, modified: f.modified, name_end, is_dir: f.is_dir, hidden: f.hidden });
+            };
+            sys::list(path, &mut found, &mut sub_paths)
+        });
+        if errors > 0 {
+            ctx.errors.fetch_add(errors, Ordering::Relaxed);
+        }
+        ctx.progress.found.fetch_add(items.len() as u64, Ordering::Relaxed);
+        let seen = named(items, names).map(|(name, i)| Seen { name, size: i.size, is_dir: i.is_dir, hidden: i.hidden });
+        let spots = spot.map(|s| ctx.progress.live.folder(s, seen)).unwrap_or_default();
+        (ctx.store.keep(items, names), spots)
     });
-    if errors > 0 {
-        ctx.errors.fetch_add(errors, Ordering::Relaxed);
-    }
-    ctx.progress.found.fetch_add(listing.entries.len() as u64, Ordering::Relaxed);
-    let spots = spot.map(|s| ctx.progress.live.folder(s, &listing.entries)).unwrap_or_default();
     listing.subdirs = match sub_paths.len() {
         0 => Vec::new(),
         1 => vec![walk_dir(sub_paths.pop().unwrap(), spots.first(), ctx)],
@@ -220,27 +329,50 @@ fn walk_dir(path: sys::DirPath, spot: Option<&Arc<Spot>>, ctx: &Ctx) -> Listing 
     listing
 }
 
-/// Lays the listings out as one entry list (parents by index), the root first. `about` is how many
-/// entries to make room for.
-fn flatten(top: RawEntry, listing: Listing, about: usize) -> (Vec<RawEntry>, Vec<u128>) {
-    let mut entries = Vec::with_capacity(about + 1);
-    entries.push(top);
-    let mut ids = Vec::with_capacity(about + 1);
+/// Lays the listings out as one entry list (parents by index), the root called `root` first.
+fn flatten(root: &str, modified: i64, listing: Listing, blocks: &[Block]) -> (FlatEntries, Vec<u128>) {
+    let count = 1 + blocks.iter().map(|b| b.items.len()).sum::<usize>();
+    let mut entries = FlatEntries::with_capacity(count, root.len() + blocks.iter().map(|b| b.names.len()).sum::<usize>());
+    let mut ids = Vec::with_capacity(count);
+    entries.push(root, NO_PARENT, 0, modified, true, false);
     ids.push(0u128);
     let mut stack = vec![(listing, 0 as NodeId)];
-    while let Some((l, parent)) = stack.pop() {
-        let base = entries.len() as NodeId;
-        let mut subs = l.subdirs.into_iter();
-        for (i, mut e) in l.entries.into_iter().enumerate() {
-            e.parent = parent;
-            if e.is_dir {
-                stack.push((subs.next().unwrap_or_default(), base + i as NodeId));
-            }
-            entries.push(e);
+    while let Some((mut l, parent)) = stack.pop() {
+        // Nothing in it, or not read as the scan was stopped.
+        if l.count == 0 {
+            continue;
         }
-        ids.extend(l.ids);
+        let mut subs = std::mem::take(&mut l.subdirs).into_iter();
+        for (name, i) in blocks[l.block as usize].listed(&l) {
+            if i.is_dir {
+                stack.push((subs.next().unwrap_or_default(), entries.len() as NodeId));
+            }
+            entries.push(name, parent, i.size, i.modified, i.is_dir, i.hidden);
+            ids.push(i.id);
+        }
     }
     (entries, ids)
+}
+
+/// The ids of files that may be there more than once, with their places: all that are, and a few
+/// that are not. Few files have several names, so this saves sorting a list of every file.
+fn maybe_repeated(ids: &[u128], is_file: impl Fn(usize) -> bool) -> Vec<(u128, NodeId)> {
+    // One bit for each id by its last digits, which on an NTFS drive are the number of the file.
+    let bits = (ids.len() * 8).next_power_of_two().max(64);
+    let place = |id: u128| (id as usize & (bits - 1), 1u64 << (id as usize & 63));
+    let (mut once, mut again) = (vec![0u64; bits / 64], vec![0u64; bits / 64]);
+    let files = || ids.iter().enumerate().filter(|&(i, &id)| id != 0 && is_file(i));
+    for (_, &id) in files() {
+        let (at, bit) = place(id);
+        again[at / 64] |= once[at / 64] & bit;
+        once[at / 64] |= bit;
+    }
+    drop(once);
+    let repeated = |id| {
+        let (at, bit) = place(id);
+        again[at / 64] & bit != 0
+    };
+    files().filter(|&(_, &id)| repeated(id)).map(|(i, &id)| (id, i as NodeId)).collect()
 }
 
 /// Drops all but the first entry of each group of files sharing a non-zero id (hard links),
@@ -248,18 +380,16 @@ fn flatten(top: RawEntry, listing: Listing, about: usize) -> (Vec<RawEntry>, Vec
 /// link that was last written through. The dropped names go to `links`.
 fn merge_hard_links(walked: Walked) -> Walked {
     let Walked { mut entries, mut ids, mut links, skipped } = walked;
-    let mut keyed: Vec<(u128, NodeId)> =
-        ids.iter().enumerate().filter(|&(i, &id)| id != 0 && !entries[i].is_dir).map(|(i, &id)| (id, i as NodeId)).collect();
+    let mut keyed = maybe_repeated(&ids, |i| !entries.is_dir(i));
     keyed.par_sort_unstable();
     let mut gone = vec![false; entries.len()];
     for group in keyed.chunk_by(|a, b| a.0 == b.0).filter(|g| g.len() > 1) {
         let first = group[0].1;
-        let size = group.iter().map(|&(_, i)| entries[i as usize].size).max().unwrap_or(0);
-        entries[first as usize].size = size;
+        let size = group.iter().map(|&(_, i)| entries.sizes[i as usize]).max().unwrap_or(0);
+        entries.sizes[first as usize] = size;
         for &(_, i) in &group[1..] {
             gone[i as usize] = true;
-            let e = &mut entries[i as usize];
-            links.push((first, e.parent, std::mem::take(&mut e.name)));
+            links.push((first, entries.parents[i as usize], entries.name(i as usize).into()));
         }
     }
     if links.is_empty() {
@@ -278,11 +408,10 @@ fn merge_hard_links(walked: Walked) -> Walked {
         (*file, *parent) = (place(*file), place(*parent));
     }
     // In place: copying more than a million entries takes longer than looking at them.
-    for e in &mut entries {
-        e.parent = place(e.parent);
+    for p in &mut entries.parents {
+        *p = place(*p);
     }
-    let mut left = gone.iter();
-    entries.retain(|_| left.next() != Some(&true));
+    entries.remove(&gone);
     let mut left = gone.iter();
     ids.retain(|_| left.next() != Some(&true));
     Walked { entries, ids, links, skipped }
@@ -822,33 +951,99 @@ mod tests {
 
     #[test]
     fn merge_keeps_first_link_and_largest_size() {
-        let e = |name: &str, parent, size, is_dir| RawEntry { name: name.into(), parent, size, is_dir, hidden: false, modified: 0 };
-        let entries = vec![
-            e("root", NO_PARENT, 0, true),
-            e("a", 0, 10, false),
-            e("d", 0, 0, true),
-            e("b", 2, 30, false),
-            e("c", 2, 5, false),
-            e("sub", 2, 0, true),
-            e("x", 5, 1, false),
-        ];
+        let mut entries = FlatEntries::with_capacity(0, 0);
+        for (name, parent, size, is_dir) in [
+            ("root", NO_PARENT, 0, true),
+            ("a", 0, 10, false),
+            ("d", 0, 0, true),
+            ("b", 2, 30, false),
+            ("c", 2, 5, false),
+            ("sub", 2, 0, true),
+            ("x", 5, 1, false),
+        ] {
+            entries.push(name, parent, size, i64::from(parent as i32), is_dir, name == "x");
+        }
         let ids = [0, 7, 0, 7, 9, 0, 0];
         let out = merge_hard_links(Walked { entries, ids: ids.to_vec(), links: Vec::new(), skipped: 0 });
         assert_eq!(out.ids, [0, 7, 0, 9, 0, 0]);
         assert_eq!(out.links, [(1, 2, "b".into())]);
-        let got: Vec<_> = out.entries.iter().map(|e| (&*e.name, e.parent, e.size)).collect();
-        assert_eq!(got, [("root", NO_PARENT, 0), ("a", 0, 30), ("d", 0, 0), ("c", 2, 5), ("sub", 2, 0), ("x", 4, 1)]);
+        let e = &out.entries;
+        let got: Vec<_> = (0..e.len()).map(|i| (e.name(i), e.parents[i], e.sizes[i], e.modified[i], e.is_dir(i), e.is_hidden(i))).collect();
+        let expected = [
+            ("root", NO_PARENT, 0, -1, true, false),
+            ("a", 0, 30, 0, false, false),
+            ("d", 0, 0, 0, true, false),
+            ("c", 2, 5, 2, false, false),
+            ("sub", 2, 0, 2, true, false),
+            ("x", 4, 1, 5, false, true),
+        ];
+        assert_eq!(got, expected);
+    }
+
+    /// Against counting them one by one, with ids that share their last digits.
+    #[test]
+    fn no_repeated_id_is_missed() {
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        for round in 0..400 {
+            let n = random(60) as usize;
+            let ids: Vec<u128> = (0..n).map(|_| u128::from(random(12)) << [0, 6, 20, 64, 100][round % 5] | u128::from(random(3))).collect();
+            let is_file = |i: usize| !i.is_multiple_of(5);
+            let got = maybe_repeated(&ids, is_file);
+            assert!(got.windows(2).all(|w| w[0].1 < w[1].1) && got.iter().all(|&(id, i)| id != 0 && ids[i as usize] == id && is_file(i as usize)));
+            for (i, id) in ids.iter().enumerate().filter(|&(i, &id)| is_file(i) && id != 0) {
+                let times = ids.iter().enumerate().filter(|&(j, other)| is_file(j) && other == id).count();
+                assert!(times == 1 || got.contains(&(*id, i as NodeId)), "{id} of {ids:?}");
+            }
+        }
+        let numbers: Vec<u128> = (1..100_000u128).map(|n| n | 3 << 48).collect();
+        assert!(maybe_repeated(&numbers, |_| true).is_empty(), "nothing to sort on a drive without them");
+    }
+
+    #[test]
+    fn blocks_keep_every_folder() {
+        let store = Store::new();
+        // More than a block holds, by items and by names, and folders larger than a block.
+        let folder = |n: usize| {
+            let count = [3, 700, 0, 9000, Store::ITEMS + 5][n % 5];
+            let (mut names, mut items) = (String::new(), Vec::new());
+            for i in 0..count {
+                names.push_str(&format!("{n} ü {i}").repeat(1 + n % 7 * 9));
+                items.push(Item { id: (n * i) as u128, size: i as u64, modified: -(n as i64), name_end: names.len() as u32, is_dir: i % 3 == 0, hidden: i % 4 == 0 });
+            }
+            (items, names)
+        };
+        let listings: Vec<_> = (0..60).into_par_iter().map(|n| { let (items, names) = folder(n); store.keep(&items, &names) }).collect();
+        let blocks = store.into_blocks();
+        assert!(blocks.len() > 2 && blocks.iter().enumerate().all(|(i, b)| b.number as usize == i));
+        let all = |i: &Item| ({ i.id }, i.size, i.modified, i.is_dir, i.hidden);
+        for (n, l) in listings.iter().enumerate().filter(|(_, l)| l.count > 0) {
+            let (items, names) = folder(n);
+            let got = blocks[l.block as usize].listed(l);
+            assert_eq!(l.count as usize, items.len());
+            assert!(got.map(|(name, i)| (name, all(i))).eq(named(&items, &names).map(|(name, i)| (name, all(i)))), "folder {n}");
+        }
     }
 
     #[test]
     fn flatten_links_children_to_their_folders() {
-        let e = |name: &str, is_dir: bool| RawEntry { name: name.into(), parent: 99, size: u64::from(!is_dir), is_dir, hidden: false, modified: 0 };
-        let inner = Listing { entries: vec![e("f2", false)], ids: vec![0], subdirs: vec![] };
-        let listing = Listing { entries: vec![e("d", true), e("f1", false)], ids: vec![0, 5], subdirs: vec![inner] };
-        let (entries, ids) = flatten(e("root", true), listing, 0);
-        let got: Vec<_> = entries.iter().map(|e| (&*e.name, e.parent)).collect();
-        assert_eq!(got, [("root", 99), ("d", 0), ("f1", 0), ("f2", 1)]);
-        assert_eq!(ids, [0, 0, 5, 0]);
+        let store = Store::new();
+        let list = |of: &[(&str, bool, u128)], subdirs| {
+            let (mut names, mut items) = (String::new(), Vec::new());
+            for &(name, is_dir, id) in of {
+                names.push_str(name);
+                items.push(Item { id, size: 1, modified: 3, name_end: names.len() as u32, is_dir, hidden: false });
+            }
+            Listing { subdirs, ..store.keep(&items, &names) }
+        };
+        let listing = list(&[("d", true, 0), ("f1 ü", false, 5), ("", false, 6), ("e", true, 7)], vec![list(&[("f2", false, 8)], vec![]), list(&[("f3", false, 9)], vec![])]);
+        let (e, ids) = flatten("root", 2, listing, &store.into_blocks());
+        let got: Vec<_> = (0..e.len()).map(|i| (e.name(i), e.parents[i], ids[i])).collect();
+        assert_eq!(got, [("root", NO_PARENT, 0), ("d", 0, 0), ("f1 ü", 0, 5), ("", 0, 6), ("e", 0, 7), ("f3", 4, 9), ("f2", 1, 8)]);
+        assert_eq!(e.sizes, [0, 0, 1, 1, 0, 1, 1]);
     }
 
     #[cfg(windows)]

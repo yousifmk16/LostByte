@@ -73,6 +73,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// What a walk tells about an item.
+#[derive(Clone, Copy)]
+pub(super) struct Seen<'a> {
+    pub name: &'a str,
+    pub size: u64,
+    pub is_dir: bool,
+    pub hidden: bool,
+}
+
 fn entry(name: &str, parent: NodeId, size: u64, is_dir: bool) -> RawEntry {
     RawEntry { name: name.into(), parent, size, is_dir, hidden: false, modified: 0 }
 }
@@ -112,17 +121,17 @@ impl Live {
     }
 
     /// Takes in what one folder holds. Returns the place of each folder in it, in order.
-    pub(super) fn folder(&self, at: &Arc<Spot>, entries: &[RawEntry]) -> Vec<Arc<Spot>> {
+    pub(super) fn folder<'a>(&self, at: &Arc<Spot>, entries: impl Iterator<Item = Seen<'a>> + Clone) -> Vec<Arc<Spot>> {
         let large = match self.expected.load(Ordering::Relaxed) {
             0 => FILE_SIZE,
             all => (all / FILE_SHARE).max(1),
         };
-        let step = |e: &RawEntry| if at.unseen || self.skip_hidden && e.hidden { None } else { Needed::here().step(&at.reach, &e.name) };
-        let unseen = |e: &RawEntry| step(e).is_none();
+        let step = |e: &Seen| if at.unseen || self.skip_hidden && e.hidden { None } else { Needed::here().step(&at.reach, e.name) };
+        let unseen = |e: &Seen| step(e).is_none();
         let (mut rest, mut all, mut top, mut any) = (0u64, 0u64, (0u64, ""), false);
-        for e in entries.iter().filter(|e| !e.is_dir) {
+        for e in entries.clone().filter(|e| !e.is_dir) {
             all = all.saturating_add(e.size);
-            if unseen(e) {
+            if unseen(&e) {
                 continue;
             }
             if e.size >= large {
@@ -131,19 +140,19 @@ impl Live {
             }
             rest = rest.saturating_add(e.size);
             if e.size > top.0 {
-                top = (e.size, &e.name);
+                top = (e.size, e.name);
             }
         }
         self.read.fetch_add(all, Ordering::Relaxed);
-        let deeper = |e: &RawEntry| Arc::new(Spot::new(e.name.as_ref().into(), Some(at.clone()), at.depth + 1, step(e)));
-        let folders: Vec<_> = entries.iter().filter(|e| e.is_dir).map(deeper).collect();
+        let deeper = |e: Seen| Arc::new(Spot::new(e.name.into(), Some(at.clone()), at.depth + 1, step(&e)));
+        let folders: Vec<_> = entries.clone().filter(|e| e.is_dir).map(deeper).collect();
         let near = at.depth < DEPTH && folders.iter().any(|s| !s.unseen);
         if any || near {
             let mut found = lock(&self.found);
             if any {
                 let parent = found.keep(at);
-                let files = entries.iter().filter(|e| !e.is_dir && e.size >= large && !unseen(e));
-                found.entries.extend(files.map(|e| entry(&e.name, parent, e.size, false)));
+                let files = entries.filter(|e| !e.is_dir && e.size >= large && !unseen(e));
+                found.entries.extend(files.map(|e| entry(e.name, parent, e.size, false)));
             }
             if near {
                 folders.iter().filter(|s| !s.unseen).for_each(|s| _ = found.keep(s));
@@ -224,18 +233,22 @@ mod tests {
         (0..t.len() as NodeId).map(|i| (t.name(i).to_string(), t.node(i).size)).collect()
     }
 
+    fn folder(live: &Live, at: &Arc<Spot>, entries: &[RawEntry]) -> Vec<Arc<Spot>> {
+        live.folder(at, entries.iter().map(|e| Seen { name: &e.name, size: e.size, is_dir: e.is_dir, hidden: e.hidden }))
+    }
+
     #[test]
     fn large_things_are_named_and_the_rest_is_added_up() {
         let live = Live::new(3000 * 100, false);
         assert!(live.now("X:\\").is_none(), "nothing before a walk began");
         let root = live.begin(Path::new("X:\\")).unwrap();
         let in_root = [entry("docs", 0, 0, true), entry("big.iso", 0, 500, false), entry("a.txt", 0, 5, false), entry("b.mp4", 0, 9, false)];
-        let spots = live.folder(&root, &in_root);
+        let spots = folder(&live, &root, &in_root);
         assert_eq!(spots.len(), 1);
         let mut at = Arc::clone(&spots[0]);
         // Deeper than any folder that is kept: all of it counts for the last one.
         for d in 0..10 {
-            let next = live.folder(&at, &[entry(&format!("d{d}"), 0, 0, true), entry("f.bin", 0, 10, false)]);
+            let next = folder(&live, &at, &[entry(&format!("d{d}"), 0, 0, true), entry("f.bin", 0, 10, false)]);
             at = next.into_iter().next().unwrap_or(at);
         }
         let m = live.now("X:\\").unwrap();
@@ -245,7 +258,7 @@ mod tests {
         assert!(names.contains(&("d4".into(), 50)) && !names.iter().any(|n| n.0 == "d5"));
         assert!(!m.tree.virtual_root);
         // A large file so deep brings the folders around it.
-        live.folder(&at, &[entry("film.mkv", 0, 400, false)]);
+        folder(&live, &at, &[entry("film.mkv", 0, 400, false)]);
         let m = live.now("X:\\").unwrap();
         let film = (0..m.tree.len() as NodeId).find(|&i| m.tree.name(i) == "film.mkv").unwrap();
         assert_eq!(m.tree.path(film), "X:\\docs\\d0\\d1\\d2\\d3\\d4\\d5\\d6\\d7\\d8\\d9\\film.mkv");
@@ -257,8 +270,8 @@ mod tests {
         let live = Live::new(100, true);
         let root = live.begin(Path::new("X:\\")).unwrap();
         let hidden = |e: RawEntry| RawEntry { hidden: true, ..e };
-        let spots = live.folder(&root, &[hidden(entry("AppData", 0, 0, true)), entry("a", 0, 10, false), hidden(entry("b", 0, 20, false))]);
-        live.folder(&spots[0], &[entry("inside", 0, 40, false), entry("tiny", 0, 0, false)]);
+        let spots = folder(&live, &root, &[hidden(entry("AppData", 0, 0, true)), entry("a", 0, 10, false), hidden(entry("b", 0, 20, false))]);
+        folder(&live, &spots[0], &[entry("inside", 0, 40, false), entry("tiny", 0, 0, false)]);
         let m = live.now("X:\\").unwrap();
         assert_eq!((m.read, m.tree.node(m.tree.root()).size, m.tree.len()), (70, 10, 2));
     }
@@ -269,8 +282,8 @@ mod tests {
         for (skip, len) in [(true, 2), (false, 3)] {
             let live = Live::new(100, skip);
             let root = live.begin(Path::new("X:\\")).unwrap();
-            let spots = live.folder(&root, &[entry("Windows", 0, 0, true), entry("a", 0, 10, false)]);
-            live.folder(&spots[0], &[entry("Windows", 0, 40, false)]);
+            let spots = folder(&live, &root, &[entry("Windows", 0, 0, true), entry("a", 0, 10, false)]);
+            folder(&live, &spots[0], &[entry("Windows", 0, 40, false)]);
             let m = live.now("X:\\").unwrap();
             assert_eq!((m.read, m.tree.node(m.tree.root()).size), (50, if skip { 10 } else { 50 }));
             assert!(m.tree.len() >= len);
@@ -283,7 +296,7 @@ mod tests {
         live.done(Path::new("C:\\"), 70);
         assert!(live.now("C:\\; D:\\").is_none(), "no walk needed so far");
         let d = live.begin(Path::new("D:\\")).unwrap();
-        live.folder(&d, &[entry("x", 0, 30, false)]);
+        folder(&live, &d, &[entry("x", 0, 30, false)]);
         let m = live.now("C:\\; D:\\").unwrap();
         assert_eq!((m.read, m.tree.node(m.tree.root()).size), (100, 100));
         assert_eq!(m.tree.name(m.tree.root()).to_string(), "C:\\; D:\\");
