@@ -775,6 +775,25 @@ fn the_same_file_is_never_taken_twice() {
     assert_eq!(undo_all(), 2, "one change for each file");
 }
 
+/// The right-click menu's way in, which starts at once.
+#[test]
+fn files_in_a_folder_that_is_left_out_are_not_taken() {
+    let s = pictures(&["a.png", "b.png"]);
+    let before = fs::read(s.path("a.png")).unwrap();
+    let out = s.path("Left out");
+    fs::create_dir(&out).unwrap();
+    fs::rename(s.path("a.png"), out.join("a.png")).unwrap();
+    options::change(|o| o.exclude = vec![out.clone()]);
+    let file = |p: PathBuf| (p, 1000);
+    assert!(start_files(vec![file(out.join("a.png"))], modes::Mode::Both).is_err());
+    assert!(with_ctl(|c| !c.running() && c.line.is_empty()));
+    assert_eq!(start_files(vec![file(out.join("a.png")), file(s.path("b.png"))], modes::Mode::Both).map(|r| r.0), Ok(1));
+    s.until("done", |c| c.line.is_empty() && !c.running());
+    options::change(|o| o.exclude.clear());
+    assert_eq!(fs::read(out.join("a.png")).unwrap(), before);
+    assert_eq!(undo_all(), 1);
+}
+
 #[test]
 fn what_waits_is_there_after_a_restart_and_starts_at_its_time() {
     let s = pictures(&["a.png", "b.png", "c.png"]);

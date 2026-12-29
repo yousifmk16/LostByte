@@ -355,7 +355,7 @@ fn main() -> Result<(), slint::PlatformError> {
     let auto_resume = args.iter().any(|a| a == "--auto-resume");
     shrink_view::set_auto_resume(auto_resume);
     let shrink_path = shell_menu::shrink_arg(&args);
-    let arg_path = shrink_path.clone().or_else(|| args.get(1).filter(|a| !a.starts_with("--")).cloned());
+    let arg_path = shrink_path.clone().or_else(|| shell_menu::place_arg(&args));
     let start_path = arg_path
         .clone()
         .or_else(|| (!prefs.default_path.is_empty()).then(|| prefs.default_path.clone()))
