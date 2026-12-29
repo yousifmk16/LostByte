@@ -172,6 +172,7 @@ pub fn action_label(shrinker: &str, lossy: bool) -> String {
         "jpeg" => "Optimized JPEG",
         "pdf" => "Repacked PDF",
         "video" if shrinker.contains("H.264") => "Video to H.264",
+        "video" if shrinker.contains("H.265") => "Video to H.265",
         "video" => "Video to AV1",
         _ => return shrinker.to_string(),
     };
@@ -431,6 +432,23 @@ mod tests {
             SwapState::OriginalDeleted,
             false
         )));
+    }
+
+    #[test]
+    fn a_video_goes_by_the_codec_it_got() {
+        use lostbyte_shrink::Shrinker;
+        use lostbyte_shrink::video::{Preset, VideoConfig, VideoShrinker};
+        for (preset, codec) in [
+            (Preset::Av1Fast, "AV1"),
+            (Preset::KeepQuality, "AV1"),
+            (Preset::HevcFast, "H.265"),
+            (Preset::HevcSlow, "H.265"),
+            (Preset::H264Fast, "H.264"),
+            (Preset::H264Slow, "H.264"),
+        ] {
+            let name = VideoShrinker::new(VideoConfig { preset, ..VideoConfig::default() }).name();
+            assert_eq!(action_label(name, true), format!("Video to {codec} (lossy)"));
+        }
     }
 
     #[test]
