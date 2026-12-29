@@ -1,16 +1,19 @@
-//! Keeps the scan on show in step with the disk after LostByte deleted something: the items
-//! leave the Analyze lists, the treemap and every total without a new scan, with the open
+//! Keeps the scan on show in step with the disk after LostByte deleted something, shrank a file or
+//! put one back: what is gone leaves the Analyze lists, the treemap and every total without a new scan, with the open
 //! folders, the scroll position and what else was selected left as they were.
 //!
 //! The work off the UI thread: ask the disk what is gone, build the tree without it, and work
 //! out the totals again. What was deleted while a scan was running waits for its result.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lostbyte_core::deleted;
-use lostbyte_core::tree::{NO_PARENT, NodeId, Tree};
+use lostbyte_core::tree::{Changes, NO_PARENT, NodeId, Tree};
+use lostbyte_shrink::journal::SwapId;
+use lostbyte_shrink::queue::open_journal;
 use slint::{ComponentHandle, Weak};
 
 use crate::scan_task::{Derived, derive};
@@ -20,7 +23,7 @@ thread_local! {
     static HOOK: RefCell<Option<(Weak<AppWindow>, Shared)>> = const { RefCell::new(None) };
 }
 
-/// A tree without the deleted items, ready to take the place of `base`.
+/// A tree as the disk is now, ready to take the place of `base`.
 pub struct Update {
     base: Arc<Tree>,
     tree: Tree,
@@ -42,11 +45,32 @@ pub fn with(f: impl FnOnce(&AppWindow, &Shared)) {
     }
 }
 
-/// Something was deleted, or was tried to be, at `paths` or inside them.
+/// Something was deleted or changed, or was tried to be, at `paths` or inside them.
 pub fn changed(paths: Vec<PathBuf>) {
     with(|ui, app| {
         app.borrow_mut().deleted.extend(paths);
         catch_up(ui, app);
+    });
+}
+
+/// Files were shrunk or put back in these changes. Their paths are in the journal, also the new
+/// one where the kind of file changed.
+pub fn swapped(ids: Vec<SwapId>) {
+    /// Notes of deleted items are kept in the same list, which is not endless.
+    const NOTED: usize = 2000;
+    if ids.is_empty() {
+        return;
+    }
+    let journal = crate::shrink_view::journal_path();
+    // Without a thread the sizes wait for the next scan.
+    let _ = std::thread::Builder::new().name("after-shrink".into()).spawn(move || {
+        let ids: HashSet<SwapId> = ids.into_iter().collect();
+        let entries = open_journal(&journal).and_then(|j| j.entries()).unwrap_or_default();
+        let paths: Vec<PathBuf> =
+            entries.into_iter().filter(|e| ids.contains(&e.id)).flat_map(|e| std::iter::once(e.original).chain(e.target)).collect();
+        let noted = &paths[..paths.len().min(NOTED)];
+        let _ = deleted::note(&lostbyte_core::cache::default_dir(), noted, lostbyte_core::cache::now());
+        let _ = slint::invoke_from_event_loop(move || changed(paths));
     });
 }
 
@@ -68,7 +92,7 @@ pub fn catch_up(ui: &AppWindow, app: &Shared) {
     });
     if spawned.is_err() {
         app.borrow_mut().catching_up = false;
-        ui.set_status("Could not update the lists after deleting. Press Rescan to update them.".into());
+        ui.set_status("Could not update the lists. Press Rescan to update them.".into());
     }
 }
 
@@ -86,23 +110,24 @@ fn finish(ui: &AppWindow, app: &Shared, base: &Arc<Tree>, paths: Vec<PathBuf>, u
     if current {
         match update {
             Some(u) => show(ui, app, u),
-            // Nothing of this scan is gone, but the drive may have more room.
+            // Nothing of this scan changed, but the drive may have more room.
             None => crate::show_volume(ui, app),
         }
     }
     catch_up(ui, app);
 }
 
-/// What `tree` looks like without what is gone at `paths`; `None` when nothing is. Reads the
+/// What `tree` looks like with what changed at `paths`; `None` when nothing did. Reads the
 /// disk; `cache_dir` keeps the labels for the next start.
 pub fn look(tree: &Arc<Tree>, paths: &[PathBuf], cache_dir: &Path) -> Option<Update> {
-    let gone = deleted::missing(tree, paths);
-    if gone.is_empty() {
-        return None;
-    }
-    let (mut new, map) = tree.without(&gone);
+    let changes = deleted::changes(tree, paths);
+    (!changes.is_empty()).then(|| follow(tree, &changes, cache_dir))
+}
+
+pub fn follow(tree: &Arc<Tree>, changes: &Changes, cache_dir: &Path) -> Update {
+    let (mut new, map) = tree.with(changes);
     let derived = derive(&mut new, &tree.path_buf(tree.root()), cache_dir);
-    Some(Update { base: tree.clone(), tree: new, map, derived })
+    Update { base: tree.clone(), tree: new, map, derived }
 }
 
 /// Puts the update on show.
@@ -156,5 +181,7 @@ pub fn show(ui: &AppWindow, app: &Shared, u: Update) {
     crate::map::view::show_place(ui, app);
     crate::temp_files_view::tree_changed(ui, tree.clone());
     crate::shrink_view::on_tree_changed(tree, app.borrow().labels.clone());
+    // Its rows know files by their number in the scan.
+    crate::cleanup::refresh(ui);
     crate::trim_memory();
 }

@@ -118,7 +118,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, St
             }
             "-h" | "--help" => return Ok(None),
             s if s.starts_with("--") => return Err(format!("unknown option {s}")),
-            _ => path = Some(PathBuf::from(a)),
+            _ => path = Some(PathBuf::from(&*scan::whole_drive(&a))),
         }
     }
     let path = match (&mode, path) {

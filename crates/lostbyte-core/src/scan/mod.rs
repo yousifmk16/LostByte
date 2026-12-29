@@ -142,7 +142,16 @@ pub fn scan_with_cache(path: &Path, progress: &Progress) -> Result<CachedScan, S
 
 /// Splits a place list typed as `C:\; D:\; \\server\share` into its paths.
 pub fn split_places(text: &str) -> Vec<PathBuf> {
-    text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from).collect()
+    text.split(';').map(str::trim).filter(|p| !p.is_empty()).map(|p| PathBuf::from(&*whole_drive(p))).collect()
+}
+
+/// `D:` as `D:\`. To Windows the first is the folder last used on that drive.
+pub fn whole_drive(place: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows) && place.ends_with(':') && mft::drive_root_letter(Path::new(place)).is_some() {
+        format!("{place}\\").into()
+    } else {
+        place.into()
+    }
 }
 
 /// Scans every path in `paths` (each with [`scan_with_cache`]) and shows them as one tree

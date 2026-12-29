@@ -334,6 +334,7 @@ fn undo_all() {
             Ok(r) => r,
             Err(e) => return (format!("Could not undo: {e}"), true),
         };
+        put_back(ids);
         let done = results.iter().filter(|r| r.is_ok()).count() as u64;
         let errors: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
         let mut text = format!(
@@ -428,6 +429,11 @@ fn run_action(work: impl FnOnce() -> (String, bool) + Send + 'static) {
     }
 }
 
+/// Shows the sizes of what was undone. For the thread of an action.
+fn put_back(ids: Vec<SwapId>) {
+    let _ = slint::invoke_from_event_loop(move || crate::after_delete::swapped(ids));
+}
+
 /// Undo for several changes from the list's menu.
 fn undo_many(ids: Vec<SwapId>) {
     match ids.as_slice() {
@@ -440,6 +446,7 @@ fn undo_many(ids: Vec<SwapId>) {
                 Ok(r) => r,
                 Err(e) => return (format!("Could not undo: {e}"), true),
             };
+            put_back(ids.clone());
             let errors: Vec<String> = results.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
             let done = ids.len() - errors.len();
             let mut text = format!("Put {} of {} originals back.", format::count(done as u64), format::count(ids.len() as u64));
@@ -461,7 +468,9 @@ fn undo_one(id: SwapId) {
         let name = entry
             .and_then(|e| e.original.file_name().map(|n| n.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "the file".into());
-        match undo(&path, id, &*recycler()) {
+        let undone = undo(&path, id, &*recycler());
+        put_back(vec![id]);
+        match undone {
             Ok(()) => (format!("Put the original of {name} back."), false),
             Err(e) => (format!("Could not undo the change to {name}: {e}"), true),
         }

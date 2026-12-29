@@ -221,8 +221,13 @@ fn act(ui: &AppWindow) {
         BIN => temp_files_view::request_empty_bin(),
         OLD => {
             let Some(app) = crate::map::view::app() else { return };
-            let ids: Vec<NodeId> = STATE.with(|s| s.borrow().rows.iter().filter(|r| r.ticked).map(|r| r.id).collect());
-            let items: Vec<_> = ids.iter().filter_map(|&id| crate::analyze_lists::item_of(&app, id)).collect();
+            // By path: the numbers in the rows may be from a scan that is no longer on show.
+            look_at_scan();
+            let (ticked, old) = STATE.with_borrow(|s| {
+                (s.rows.iter().filter(|r| r.ticked).map(|r| r.path.clone()).collect::<HashSet<_>>(), s.old.clone())
+            });
+            let items: Vec<_> =
+                old.iter().filter_map(|&id| crate::analyze_lists::item_of(&app, id)).filter(|i| ticked.contains(&i.path)).collect();
             crate::analyze_lists::recycle(&app, &items);
         }
         _ => {}

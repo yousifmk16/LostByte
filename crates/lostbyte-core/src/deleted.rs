@@ -1,5 +1,6 @@
-//! Items deleted since a scan: finds which of its files and folders are no longer on disk, so
-//! the tree can leave them out ([`Tree::without`]) without a new scan.
+//! Items deleted, shrunk or put back since a scan: finds which of its files and folders are no
+//! longer on disk, which have another size, and which are new, so the tree can follow
+//! ([`Tree::with`]) without a new scan.
 //!
 //! The disk decides, not the delete that was asked for: a folder that was only partly removed
 //! keeps what is still there. The paths LostByte deleted something at are also noted next to
@@ -9,8 +10,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
-use crate::tree::{NodeId, Tree};
+use crate::tree::{Changes, NodeId, RawEntry, Tree};
 
 const NOTES: &str = "deleted.txt";
 /// The oldest notes go once there are more: they only matter for scans saved before them.
@@ -111,6 +113,56 @@ fn is_listed(path: &Path) -> bool {
     entries.flatten().any(|e| key(&e.file_name().to_string_lossy()) == name)
 }
 
+/// What is different at `paths` since `tree` was made: what [`missing`] finds, and files that have
+/// another size now or are new there. New folders are left to the next scan. Reads the disk: not
+/// for the UI thread.
+pub fn changes(tree: &Tree, paths: &[PathBuf]) -> Changes {
+    let mut out = Changes { gone: missing(tree, paths), ..Changes::default() };
+    // By folder: each is looked up in the tree once.
+    let mut folders: HashMap<&Path, HashMap<String, &Path>> = HashMap::new();
+    for p in paths {
+        if let (Some(folder), Some(name)) = (p.parent(), p.file_name()) {
+            folders.entry(folder).or_default().insert(key(&name.to_string_lossy()), p);
+        }
+    }
+    for (folder, names) in folders {
+        let here = parts(folder);
+        // Also finds places inside `folder`; the files are not in those.
+        for dir in locate(tree, &[folder.to_path_buf()]).into_iter().filter(|&d| tree.node(d).is_dir && parts(&tree.path_buf(d)) == here) {
+            let look = |p: &Path| fs::symlink_metadata(p).ok().filter(fs::Metadata::is_file);
+            let changed = |m: &fs::Metadata| {
+                m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64)
+            };
+            let mut new = names.clone();
+            for c in tree.children(dir) {
+                let Some(p) = new.remove(&key(&tree.name(c))) else { continue };
+                let node = tree.node(c);
+                if let Some(m) = look(p).filter(|m| !node.is_dir && m.len() != node.size) {
+                    out.resized.insert(c, (m.len(), changed(&m)));
+                }
+            }
+            for p in new.into_values() {
+                if let (Some(m), Some(name)) = (look(p), p.file_name()) {
+                    let name = name.to_string_lossy().into();
+                    out.added.push(RawEntry { name, parent: dir, size: m.len(), is_dir: false, hidden: is_hidden(&m), modified: changed(&m) });
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn is_hidden(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden(_: &fs::Metadata) -> bool {
+    false
+}
+
 /// What `tree` still lists at `paths`, or in the folders they name, that is not on disk any
 /// more. Reads the disk: not for the UI thread.
 pub fn missing(tree: &Tree, paths: &[PathBuf]) -> HashSet<NodeId> {
@@ -159,8 +211,8 @@ fn read_notes(dir: &Path) -> Vec<(i64, String)> {
         .collect()
 }
 
-/// Notes in the cache folder `dir` that something at `paths` was deleted at `now` (seconds
-/// since the Unix epoch).
+/// Notes in the cache folder `dir` that something at `paths` was deleted or shrunk at `now`
+/// (seconds since the Unix epoch).
 pub fn note(dir: &Path, paths: &[PathBuf], now: i64) -> io::Result<()> {
     let new: HashSet<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).filter(|p| !p.contains('\n')).collect();
     let mut notes = read_notes(dir);
@@ -197,6 +249,83 @@ mod tests {
         scan(dir, &Progress::default()).unwrap().result.tree
     }
 
+    /// Every file and folder with its size, and how many files are in it.
+    fn listing(tree: &Tree) -> Vec<(String, u64, u32, bool)> {
+        let mut all: Vec<_> = (0..tree.len() as NodeId)
+            .map(|id| (tree.path(id), tree.node(id).size, tree.node(id).files, tree.node(id).is_dir))
+            .collect();
+        all.sort();
+        all
+    }
+
+    /// Whatever shrinking, undo and deleting do to the files, the tree is what a new scan finds.
+    #[test]
+    fn following_the_disk_gives_what_a_new_scan_gives() {
+        let mut seed = 7u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % below
+        };
+        let (mut resized, mut added, mut gone) = (0, 0, 0);
+        for round in 0..40 {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = tmp.path().join("Data");
+            let mut files: Vec<PathBuf> = (0..30).map(|i| dir.join(format!("d{}", random(3))).join(format!("e{}", random(3))).join(format!("f{i}.avi"))).collect();
+            files.extend((0..5).map(|i| dir.join(format!("top{i}.avi"))));
+            for f in &files {
+                write(f.clone(), 1 + random(5000) as usize);
+            }
+            let mut tree = scan(&dir, &Progress::default()).unwrap().result.tree;
+            // Two in a row: the second starts from what the first made.
+            for _ in 0..2 {
+                let mut paths = Vec::new();
+                for f in &files {
+                    let other = f.with_extension(if f.extension().is_some_and(|e| e == "avi") { "mp4" } else { "avi" });
+                    match random(8) {
+                        // Shrunk, or put back.
+                        0..=1 if f.exists() => write(f.clone(), 1 + random(5000) as usize),
+                        // The same with another kind of file.
+                        2 if f.exists() => {
+                            fs::remove_file(f).unwrap();
+                            write(other.clone(), 1 + random(5000) as usize);
+                        }
+                        3 if f.exists() => fs::remove_file(f).unwrap(),
+                        // Named, but as it was.
+                        4 => {}
+                        _ => continue,
+                    }
+                    paths.extend([f.clone(), other]);
+                }
+                let changes = changes(&tree, &paths);
+                (resized, added, gone) = (resized + changes.resized.len(), added + changes.added.len(), gone + changes.gone.len());
+                let (after, map) = tree.with(&changes);
+                for id in 0..tree.len() as NodeId {
+                    match map[id as usize] {
+                        crate::tree::NO_PARENT => assert!(!tree.path_buf(id).exists()),
+                        new => assert_eq!(after.path(new), tree.path(id)),
+                    }
+                }
+                let fresh = scan(&dir, &Progress::default()).unwrap().result.tree;
+                assert_eq!(listing(&after), listing(&fresh), "round {round}");
+                tree = after;
+            }
+        }
+        assert!(resized > 200 && added > 100 && gone > 200, "{resized} {added} {gone}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn letter_case_does_not_make_a_new_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tree = sample(tmp.path());
+        write(tmp.path().join("a").join("one.bin"), 60);
+        let c = changes(&tree, &[tmp.path().join("A").join("ONE.bin")]);
+        assert_eq!((c.gone.len(), c.resized.len(), c.added.len()), (0, 1, 0));
+        // A folder the scan does not have waits for the next one.
+        write(tmp.path().join("new").join("x.bin"), 5);
+        assert!(changes(&tree, &[tmp.path().join("new").join("x.bin")]).is_empty());
+    }
+
     fn names(tree: &Tree) -> Vec<String> {
         let mut v: Vec<String> = (0..tree.len() as NodeId).filter(|&i| i != tree.root()).map(|i| tree.name(i).to_string()).collect();
         v.sort();
@@ -212,7 +341,7 @@ mod tests {
         fs::remove_file(&one).unwrap();
         fs::remove_dir_all(tmp.path().join("b")).unwrap();
         let gone = missing(&tree, &[one, tmp.path().join("b")]);
-        let (after, map) = tree.without(&gone);
+        let (after, map) = tree.with(&Changes { gone, ..Changes::default() });
         assert_eq!(names(&after), ["a", "deep", "three.bin", "two.bin"]);
         let root = after.node(after.root());
         assert_eq!((root.size, root.files), (75, 2));
@@ -233,7 +362,7 @@ mod tests {
         let a = tmp.path().join("a");
         fs::remove_file(a.join("deep").join("three.bin")).unwrap();
         fs::remove_file(a.join("two.bin")).unwrap();
-        let (after, _) = tree.without(&missing(&tree, &[a]));
+        let (after, _) = tree.with(&changes(&tree, &[a]));
         assert_eq!(names(&after), ["a", "b", "deep", "four.bin", "one.bin"]);
         assert_eq!(after.node(after.root()).size, 110);
     }
@@ -243,7 +372,7 @@ mod tests {
         let (x, y) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let tree = Tree::combine("both", vec![sample(x.path()), sample(y.path())]);
         fs::remove_dir_all(y.path().join("a")).unwrap();
-        let (after, _) = tree.without(&missing(&tree, &[y.path().join("a")]));
+        let (after, _) = tree.with(&changes(&tree, &[y.path().join("a")]));
         assert!(after.is_virtual());
         assert_eq!(after.node(after.root()).size, 195);
         let paths: Vec<PathBuf> = after.children(after.root()).map(|c| after.path_buf(c)).collect();

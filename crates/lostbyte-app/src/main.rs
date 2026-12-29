@@ -1046,6 +1046,7 @@ fn finish_scan(ui: &AppWindow, app: &Shared) {
     shrink_view::on_tree(ui, tree.clone(), labels);
     history_view::on_tree(ui, tree.clone());
     temp_files_view::on_tree(ui, tree);
+    cleanup::refresh(ui);
     map::view::show_folder(ui, app, root, Zoom::None);
     trim_memory();
     demo_select(ui, app);

@@ -58,7 +58,7 @@ pub fn all_drive_roots(vols: &[Volume]) -> Vec<PathBuf> {
 pub fn expand(text: &str, drives: impl FnOnce() -> Vec<PathBuf>) -> String {
     let parts: Vec<&str> = text.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
     if !parts.iter().any(|p| is_all_drives(p)) {
-        return text.trim().to_string();
+        return parts.iter().map(|p| lostbyte_core::scan::whole_drive(p)).collect::<Vec<_>>().join("; ");
     }
     let mut drives = Some(drives);
     let mut out: Vec<String> = Vec::new();
@@ -66,7 +66,7 @@ pub fn expand(text: &str, drives: impl FnOnce() -> Vec<PathBuf>) -> String {
         let more = if is_all_drives(p) {
             drives.take().map(|f| f()).unwrap_or_default().iter().map(|r| r.display().to_string()).collect()
         } else {
-            vec![p.to_string()]
+            vec![lostbyte_core::scan::whole_drive(p).into_owned()]
         };
         for m in more {
             if !out.iter().any(|o| same_place(o, &m)) {
@@ -250,6 +250,8 @@ mod tests {
         assert_eq!(expand(" all DRIVES ", drives), "C:\\; D:\\");
         assert_eq!(expand("all drives; \\\\nas\\share; d:", drives), "C:\\; D:\\; \\\\nas\\share");
         assert_eq!(expand("C:\\Users", || panic!("not asked")), "C:\\Users");
+        #[cfg(windows)]
+        assert_eq!(expand("d: ;E:\\", || panic!("not asked")), "d:\\; E:\\");
         assert_eq!(expand("All drives", Vec::new), "");
     }
 
