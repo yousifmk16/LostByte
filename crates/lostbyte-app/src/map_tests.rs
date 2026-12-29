@@ -761,6 +761,20 @@ fn commands_and_shrinking_leave_alone_what_a_part_leaves_out() {
 }
 
 #[test]
+fn a_command_typed_on_free_up_does_not_mind_the_map_behind_it() {
+    let s = open_with_temp_on_the_map();
+    s.page.ui.set_explore(false);
+    let item = |rel: &str| crate::analyze_lists::item_of(&s.app, id_of(&s, rel)).unwrap();
+    for what in ["recycle", "erase"] {
+        lists::run_by_name(what, &[item("one")]);
+        asked(&s, what);
+        // The selection was made on the map.
+        lists::run_command(what, &[item("one")]);
+        refused(&s, what);
+    }
+}
+
+#[test]
 fn only_what_is_on_the_map_goes_on_to_shrink() {
     let s = Scanned::with(&["a.mp4", "b.mp4"]);
     let ui = &s.page.ui;

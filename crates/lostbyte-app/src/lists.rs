@@ -107,6 +107,8 @@ struct Lists {
     menu: Option<(i32, Vec<Item>)>,
     menu_serial: u64,
     menu_cancel: Option<Arc<AtomicBool>>,
+    /// A command names its files itself, with no map on show.
+    by_name: bool,
 }
 
 /// Least distance of the menu to the edges of the window, as in app.slint.
@@ -710,7 +712,7 @@ pub fn files_to_shrink(id: i32, items: &[Item]) -> Vec<(PathBuf, u64)> {
 
 /// The lists of the Explore page, which share their selection with the map.
 fn follows_the_map(id: i32) -> bool {
-    matches!(id, TREE | BIGGEST)
+    matches!(id, TREE | BIGGEST) && !with(|l| l.by_name)
 }
 
 /// Why `items` of list `id` must be left alone now, see [`crate::map::view::refusal`].
@@ -819,6 +821,14 @@ pub fn run_command(what: &str, items: &[Item]) {
         }
         _ => run(TREE, what, items),
     }
+}
+
+/// [`run_command`] for files that were typed by name on Free up. What part the map of Explore
+/// was left with says nothing about them.
+pub fn run_by_name(what: &str, items: &[Item]) {
+    with(|l| l.by_name = true);
+    run_command(what, items);
+    with(|l| l.by_name = false);
 }
 
 /// Actions that change everything in the items they are for.

@@ -740,8 +740,11 @@ fn choose_found(ui: &AppWindow, app: &Shared, i: i32, enter: bool) {
     let Some((command, all)) = command else { return find(ui, app, id) };
     let ids = all.filter(|_| enter).unwrap_or_else(|| vec![id]);
     let items: Vec<lists::Item> = ids.iter().filter_map(|&id| analyze_lists::item_of(app, id)).collect();
+    // The selection was made on the map, so what the map shows still counts for it.
+    let by_name = !ui.get_explore() && command.target != commands::Target::Selection;
+    let run = if by_name { lists::run_by_name } else { lists::run_command };
     // Later: the popup is still closing, and a question opens in its place.
-    Timer::single_shot(Duration::ZERO, move || lists::run_command(command.verb.action(), &items));
+    Timer::single_shot(Duration::ZERO, move || run(command.verb.action(), &items));
 }
 
 /// Runs the search box's query over the scan and shows the best matches, or what a typed command
