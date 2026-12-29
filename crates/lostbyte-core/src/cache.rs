@@ -128,43 +128,47 @@ pub fn now() -> i64 {
 }
 
 impl VolumeCache {
-    /// A cache of a folder walk. `volume` is the serial number and journal position (taken before
-    /// the walk) when `path` is a whole NTFS drive: its items are then kept by their record
-    /// numbers, and [`crate::scan::journal::rescan`] can bring them up to date.
-    pub fn from_walk(path: &Path, walked: Walked, volume: Option<(u64, JournalState)>) -> Self {
-        let count = walked.entries.len();
-        let numbers = volume.as_ref().and_then(|_| record_numbers(&walked.ids, max_dense_number(count)));
+    /// The bytes of a cache of a folder walk, as [`VolumeCache::encode`] makes them. `volume` is
+    /// the serial number and journal position (taken before the walk) when `path` is a whole NTFS
+    /// drive: its items are then kept by their record numbers, and [`crate::scan::journal::rescan`]
+    /// can bring them up to date.
+    fn encode_walk(path: &Path, walked: &Walked, volume: Option<(u64, JournalState)>) -> Vec<u8> {
+        let e = &walked.entries;
+        let numbers = volume.as_ref().and_then(|_| record_numbers(&walked.ids, max_dense_number(e.len())));
         let volume = volume.filter(|_| numbers.is_some());
-        let numbers = numbers.unwrap_or_else(|| (0..count as u64).collect());
-        let last = numbers.iter().copied().max().unwrap_or(0);
-        let mut slots: Vec<Option<FileRecord>> = Vec::new();
-        slots.resize_with(last as usize + 1, || None);
-        let number = |entry: NodeId| numbers.get(entry as usize).copied().unwrap_or(u64::MAX);
-        let mut root_name: Box<str> = Box::default();
-        for (i, e) in walked.entries.into_iter().enumerate() {
-            if i == 0 {
-                root_name = e.name;
-                continue;
-            }
-            let record = FileRecord { name: e.name, parent: number(e.parent), size: e.size, is_dir: e.is_dir, hidden: e.hidden, modified: e.modified };
-            slots[numbers[i] as usize] = Some(record);
-        }
-        let links = match volume {
-            Some(_) => walked.links.into_iter().map(|(file, parent, name)| Link { number: number(file), parent: number(parent), name }).collect(),
-            None => Vec::new(),
+        let number = |entry: NodeId| match &numbers {
+            Some(n) => n.get(entry as usize).copied().unwrap_or(u64::MAX),
+            None if (entry as usize) < e.len() => u64::from(entry),
+            None => u64::MAX,
         };
-        VolumeCache {
-            header: CacheHeader {
-                path: cache_key(path),
-                volume_serial: volume.map_or(0, |v| v.0),
-                method: Method::Walk,
-                saved_at: now(),
-                journal: volume.map(|v| v.1),
-                skipped: walked.skipped,
-            },
-            table: RecordTable::from_slots(slots, number(0), &root_name),
-            links,
-        }
+        let header = CacheHeader {
+            path: cache_key(path),
+            volume_serial: volume.map_or(0, |v| v.0),
+            method: Method::Walk,
+            saved_at: now(),
+            journal: volume.map(|v| v.1),
+            skipped: walked.skipped,
+        };
+        let mut order: Vec<NodeId> = (0..e.len() as NodeId).collect();
+        order.sort_unstable_by_key(|&i| number(i));
+        let records = order.iter().map(|&entry| {
+            let i = entry as usize;
+            let raw = match i {
+                // The root is its own parent.
+                0 => Item { parent: number(0), size: 0, modified: 0, is_dir: true, hidden: false, name: e.name(0) },
+                _ => Item { parent: number(e.parents[i]), size: e.sizes[i], modified: e.modified[i], is_dir: e.is_dir(i), hidden: e.is_hidden(i), name: e.name(i) },
+            };
+            (number(entry), raw)
+        });
+        let links = walked.links.iter().filter(|_| volume.is_some()).map(|(file, parent, name)| (number(*file), number(*parent), &**name));
+        encode(&header, number(0), e.len(), records, links)
+    }
+
+    /// Saves a folder walk to `dir`, see [`VolumeCache::save`].
+    pub fn save_walk(dir: &Path, path: &Path, walked: Walked, volume: Option<(u64, JournalState)>) -> Result<PathBuf, CacheError> {
+        let bytes = Self::encode_walk(path, &walked, volume);
+        drop(walked);
+        write(dir, Path::new(&cache_key(path)), &bytes)
     }
 
     /// Rebuilds the scan result (tree and counts) the cache holds.
@@ -180,17 +184,7 @@ impl VolumeCache {
     /// Writes the cache for its path into `dir` (created if needed), replacing any older one
     /// atomically (written to a temporary file, then renamed). Returns the file written.
     pub fn save(&self, dir: &Path) -> Result<PathBuf, CacheError> {
-        fs::create_dir_all(dir).map_err(|e| CacheError::Io(dir.to_path_buf(), e))?;
-        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let target = dir.join(file_name(Path::new(&self.header.path)));
-        let tmp = target.with_extension(format!("{EXTENSION}.tmp{}-{seq}", std::process::id()));
-        fs::write(&tmp, self.encode()).map_err(|e| CacheError::Io(tmp.clone(), e))?;
-        fs::rename(&tmp, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            CacheError::Io(target.clone(), e)
-        })?;
-        Ok(target)
+        write(dir, Path::new(&self.header.path), &self.encode())
     }
 
     /// Reads the cache of `scanned` from `dir`. `Ok(None)` when there is none; an error when
@@ -218,47 +212,11 @@ impl VolumeCache {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let h = &self.header;
-        // Names average ~20 bytes, numbers a few: a rough guess saves most reallocations.
-        let mut out = Vec::with_capacity(96 + h.path.len() + self.table.len() * 32);
-        out.extend_from_slice(&MAGIC);
-        out.extend_from_slice(&VERSION.to_le_bytes());
-        out.push(match h.method {
-            Method::Mft => 0,
-            Method::Walk => 1,
+        let records = self.table.iter().map(|(n, r)| {
+            (n, Item { parent: r.parent, size: r.size, modified: r.modified, is_dir: r.is_dir, hidden: r.hidden, name: &r.name })
         });
-        let j = h.journal.unwrap_or(JournalState { journal_id: 0, next_usn: 0 });
-        out.push(u8::from(h.journal.is_some()));
-        out.extend_from_slice(&j.journal_id.to_le_bytes());
-        out.extend_from_slice(&j.next_usn.to_le_bytes());
-        out.extend_from_slice(&h.volume_serial.to_le_bytes());
-        out.extend_from_slice(&h.saved_at.to_le_bytes());
-        out.extend_from_slice(&h.skipped.to_le_bytes());
-        out.extend_from_slice(&self.table.root().to_le_bytes());
-        out.extend_from_slice(&(h.path.len() as u32).to_le_bytes());
-        out.extend_from_slice(h.path.as_bytes());
-        out.extend_from_slice(&(self.table.len() as u64).to_le_bytes());
-        let mut prev = 0u64;
-        for (n, r) in self.table.iter() {
-            put_varint(&mut out, n - prev);
-            prev = n;
-            put_varint(&mut out, r.parent);
-            put_varint(&mut out, r.size);
-            put_varint(&mut out, ((r.modified << 1) ^ (r.modified >> 63)) as u64);
-            out.push(u8::from(r.is_dir) | (u8::from(r.hidden) << 1));
-            put_varint(&mut out, r.name.len() as u64);
-            out.extend_from_slice(r.name.as_bytes());
-        }
-        put_varint(&mut out, self.links.len() as u64);
-        for l in &self.links {
-            put_varint(&mut out, l.number);
-            put_varint(&mut out, l.parent);
-            put_varint(&mut out, l.name.len() as u64);
-            out.extend_from_slice(l.name.as_bytes());
-        }
-        let sum = checksum(&out);
-        out.extend_from_slice(&sum.to_le_bytes());
-        out
+        let links = self.links.iter().map(|l| (l.number, l.parent, &*l.name));
+        encode(&self.header, self.table.root(), self.table.len(), records, links)
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, CacheError> {
@@ -373,6 +331,82 @@ impl VolumeCache {
         let result = ScanResult { tree, method: header.method, skipped: header.skipped.max(skipped) };
         Ok((result, header))
     }
+}
+
+/// One record as it is written.
+struct Item<'a> {
+    parent: u64,
+    size: u64,
+    modified: i64,
+    is_dir: bool,
+    hidden: bool,
+    name: &'a str,
+}
+
+/// The bytes of a cache. The `count` records come in the order of their numbers.
+fn encode<'a>(
+    h: &CacheHeader,
+    root: u64,
+    count: usize,
+    records: impl Iterator<Item = (u64, Item<'a>)>,
+    links: impl Iterator<Item = (u64, u64, &'a str)>,
+) -> Vec<u8> {
+    // Names average ~20 bytes, numbers a few: a rough guess saves most reallocations.
+    let mut out = Vec::with_capacity(96 + h.path.len() + count * 32);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&VERSION.to_le_bytes());
+    out.push(match h.method {
+        Method::Mft => 0,
+        Method::Walk => 1,
+    });
+    let j = h.journal.unwrap_or(JournalState { journal_id: 0, next_usn: 0 });
+    out.push(u8::from(h.journal.is_some()));
+    out.extend_from_slice(&j.journal_id.to_le_bytes());
+    out.extend_from_slice(&j.next_usn.to_le_bytes());
+    out.extend_from_slice(&h.volume_serial.to_le_bytes());
+    out.extend_from_slice(&h.saved_at.to_le_bytes());
+    out.extend_from_slice(&h.skipped.to_le_bytes());
+    out.extend_from_slice(&root.to_le_bytes());
+    out.extend_from_slice(&(h.path.len() as u32).to_le_bytes());
+    out.extend_from_slice(h.path.as_bytes());
+    out.extend_from_slice(&(count as u64).to_le_bytes());
+    let mut prev = 0u64;
+    for (n, r) in records {
+        put_varint(&mut out, n - prev);
+        prev = n;
+        put_varint(&mut out, r.parent);
+        put_varint(&mut out, r.size);
+        put_varint(&mut out, ((r.modified << 1) ^ (r.modified >> 63)) as u64);
+        out.push(u8::from(r.is_dir) | (u8::from(r.hidden) << 1));
+        put_varint(&mut out, r.name.len() as u64);
+        out.extend_from_slice(r.name.as_bytes());
+    }
+    let links: Vec<_> = links.collect();
+    put_varint(&mut out, links.len() as u64);
+    for (number, parent, name) in links {
+        put_varint(&mut out, number);
+        put_varint(&mut out, parent);
+        put_varint(&mut out, name.len() as u64);
+        out.extend_from_slice(name.as_bytes());
+    }
+    let sum = checksum(&out);
+    out.extend_from_slice(&sum.to_le_bytes());
+    out
+}
+
+/// Writes a cache file for the scanned `path`, see [`VolumeCache::save`].
+fn write(dir: &Path, path: &Path, bytes: &[u8]) -> Result<PathBuf, CacheError> {
+    fs::create_dir_all(dir).map_err(|e| CacheError::Io(dir.to_path_buf(), e))?;
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let target = dir.join(file_name(path));
+    let tmp = target.with_extension(format!("{EXTENSION}.tmp{}-{seq}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| CacheError::Io(tmp.clone(), e))?;
+    fs::rename(&tmp, &target).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        CacheError::Io(target.clone(), e)
+    })?;
+    Ok(target)
 }
 
 /// Checks magic, version and checksum and reads the header. Returns it with the root's
@@ -636,22 +670,23 @@ mod tests {
 
     #[test]
     fn a_walk_of_a_drive_is_kept_by_record_numbers() {
-        use crate::tree::RawEntry;
+        use crate::tree::{FlatEntries, RawEntry};
+        let from_walk = |walked, volume| VolumeCache::decode(&VolumeCache::encode_walk(Path::new("X:\\"), &walked, volume)).unwrap();
         let e = |name: &str, parent, is_dir| RawEntry { name: name.into(), parent, size: 4, is_dir, hidden: false, modified: 1 };
         let walked = |ids: Vec<u128>| Walked {
-            entries: vec![e("X:\\", NO_PARENT, true), e("docs", 0, true), e("a.txt", 1, false)],
+            entries: FlatEntries::from_entries(&[e("X:\\", NO_PARENT, true), e("docs", 0, true), e("a.txt", 1, false)]),
             ids,
             links: vec![(2, 0, "b.txt".into())],
             skipped: 3,
         };
         let position = JournalState { journal_id: 8, next_usn: 9 };
-        let c = VolumeCache::from_walk(Path::new("X:\\"), walked(vec![0, 30 | 7 << 48, 41 | 2 << 48]), Some((77, position)));
+        let c = from_walk(walked(vec![0, 30 | 7 << 48, 41 | 2 << 48]), Some((77, position)));
         assert_eq!((c.header.journal, c.header.volume_serial, c.header.skipped), (Some(position), 77, 3));
         assert_eq!((c.table.root(), c.table.get(41).unwrap().parent, c.table.get(30).unwrap().parent), (5, 30, 5));
         assert_eq!(c.links, [Link { number: 41, parent: 5, name: "b.txt".into() }]);
         // Ids that are not record numbers: kept in walk order, and never brought up to date.
         for ids in [vec![0, 30, 30], vec![0, 30, 0], vec![0, 5, 41], vec![0, 1 << 70, 41], vec![0, 30, 1 << 40]] {
-            let c = VolumeCache::from_walk(Path::new("X:\\"), walked(ids), Some((77, position)));
+            let c = from_walk(walked(ids), Some((77, position)));
             assert_eq!((c.header.journal, c.links.len(), c.table.get(2).unwrap().parent), (None, 0, 1));
             assert_eq!(c.to_result().tree.node(0).size, 4);
         }
@@ -854,12 +889,10 @@ mod tests {
         fs::write(scanned.join("sub/f.bin"), [0u8; 123]).unwrap();
         fs::write(scanned.join("g.txt"), [0u8; 4]).unwrap();
         let (result, walked) = crate::scan::walk::scan_records(&scanned, &crate::scan::Progress::default()).unwrap();
-        let c = VolumeCache::from_walk(&scanned, walked, None);
-        assert!(c.header.journal.is_none());
-        let file = c.save(&dir).unwrap();
+        let file = VolumeCache::save_walk(&dir, &scanned, walked, None).unwrap();
         assert!(file.file_name().unwrap().to_str().unwrap().starts_with("dir-"));
         let (back, header) = load_result_in(&dir, &scanned).unwrap().unwrap();
-        assert_eq!(header.method, Method::Walk);
+        assert_eq!((header.method, header.journal), (Method::Walk, None));
         assert_eq!(shape(&back.tree), shape(&result.tree));
         assert_eq!(back.tree.node(back.tree.root()).size, 127);
         fs::remove_dir_all(&dir).unwrap();

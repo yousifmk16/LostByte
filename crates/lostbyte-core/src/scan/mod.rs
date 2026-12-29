@@ -396,7 +396,7 @@ fn full_scan(path: &Path, progress: &Progress, cache_dir: &Path, notes: &mut Vec
     if !progress.cancel.load(Ordering::Relaxed) {
         let (path, dir) = (path.to_path_buf(), cache_dir.to_path_buf());
         spawn_cache_save(move || {
-            let _ = VolumeCache::from_walk(&path, walked, volume).save(&dir);
+            let _ = VolumeCache::save_walk(&dir, &path, walked, volume);
         });
     }
     Ok(Timed { result, elapsed: start.elapsed(), fast_scan_note })
